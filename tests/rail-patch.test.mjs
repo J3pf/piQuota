@@ -8,11 +8,12 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { runGentlePiCommand } from "../src/cli/commands/gentle-pi.js";
 import {
   GENTLE_PI_PART,
   applyRailPatch,
@@ -20,6 +21,7 @@ import {
   inspectRailPatch,
   resolveGentlePiLayout,
   revertRailPatch,
+  runRailPatchAction,
 } from "../src/gentle-pi/rail-patch.js";
 
 const LAYOUT_RELATIVE = join("lib", "shell-sidebar-layout.ts");
@@ -297,4 +299,105 @@ test("un-chained sections array declaration is recognized", () => {
   assert.deepEqual(inspectRailPatch({ layoutPath }).sections, ["footer", "agents", "todo", "quota"]);
   assert.equal(revertRailPatch({ layoutPath }).ok, true);
   assert.deepEqual(inspectRailPatch({ layoutPath }).sections, ["footer", "agents", "todo"]);
+});
+
+test("trailing-comma allowlists are patched without creating sparse arrays", () => {
+  const singleLine = 'const sections = ["footer", "todo",];\n';
+  const single = fixture(singleLine);
+  const singleApplied = applyRailPatch({ layoutPath: single.layoutPath });
+  assert.equal(singleApplied.ok, true);
+  const singlePatched = readFileSync(single.layoutPath, "utf-8");
+  assert.equal(singlePatched, 'const sections = ["footer", "todo", "quota"];\n');
+  assert.ok(!singlePatched.includes(",,"), "must never produce a double comma");
+  assert.deepEqual(inspectRailPatch({ layoutPath: single.layoutPath }).sections, ["footer", "todo", "quota"]);
+  assert.equal(revertRailPatch({ layoutPath: single.layoutPath }).ok, true);
+  assert.deepEqual(inspectRailPatch({ layoutPath: single.layoutPath }).sections, ["footer", "todo"]);
+
+  const multiLine = `const sections = [\n  'footer',\n  'todo',\n].map((k) => k);\n`;
+  const multi = fixture(multiLine);
+  const multiApplied = applyRailPatch({ layoutPath: multi.layoutPath });
+  assert.equal(multiApplied.ok, true);
+  const multiPatched = readFileSync(multi.layoutPath, "utf-8");
+  assert.ok(!multiPatched.includes(",,"), "multiline trailing comma must never produce a double comma");
+  assert.deepEqual(inspectRailPatch({ layoutPath: multi.layoutPath }).sections, ["footer", "todo", "quota"]);
+  assert.equal(revertRailPatch({ layoutPath: multi.layoutPath }).ok, true);
+  assert.deepEqual(inspectRailPatch({ layoutPath: multi.layoutPath }).sections, ["footer", "todo"]);
+});
+
+test("let and var declarations are preserved across apply and revert", () => {
+  for (const keyword of ["let", "var"]) {
+    const source = `${keyword} sections = ["footer", "todo"];\nsections = sections.filter(Boolean);\n`;
+    const { layoutPath } = fixture(source);
+
+    const applied = applyRailPatch({ layoutPath });
+    assert.equal(applied.ok, true);
+    const patched = readFileSync(layoutPath, "utf-8");
+    assert.equal(patched, `${keyword} sections = ["footer", "todo", "quota"];\nsections = sections.filter(Boolean);\n`);
+
+    const reverted = revertRailPatch({ layoutPath });
+    assert.equal(reverted.ok, true);
+    assert.equal(readFileSync(layoutPath, "utf-8"), source);
+  }
+});
+
+test("backup refreshes after a gentle-pi upgrade and is removed on clean revert", () => {
+  const { layoutPath } = fixture();
+  const backupPath = `${layoutPath}.pi-quota-backup`;
+  const v3Original = readFileSync(layoutPath, "utf-8");
+
+  assert.equal(applyRailPatch({ layoutPath }).ok, true);
+  assert.equal(readFileSync(backupPath, "utf-8"), v3Original);
+
+  // Simulate gentle-pi upgrading in place while the old backup file still exists.
+  const v4Upgraded = 'const sections = ["footer", "agents", "changes", "todo"].map((k) => k);\n';
+  writeFileSync(layoutPath, v4Upgraded, "utf-8");
+
+  const reapplied = applyRailPatch({ layoutPath });
+  assert.equal(reapplied.ok, true);
+  assert.equal(reapplied.changed, true);
+  assert.equal(readFileSync(backupPath, "utf-8"), v4Upgraded, "backup must refresh to the upgraded pre-patch bytes");
+
+  const reverted = revertRailPatch({ layoutPath });
+  assert.equal(reverted.ok, true);
+  assert.equal(reverted.changed, true);
+  assert.equal(reverted.backupPath, undefined);
+  assert.equal(readFileSync(layoutPath, "utf-8"), v4Upgraded);
+  assert.equal(existsSync(backupPath), false, "clean revert must remove the backup file");
+});
+
+test("runRailPatchAction and runGentlePiCommand share CLI behavior without stale auto-repair messaging", () => {
+  const { dir, layoutPath } = fixture();
+  const outLines = [];
+  const errLines = [];
+  const writers = {
+    out: (line) => outLines.push(line),
+    err: (line) => errLines.push(line),
+  };
+
+  assert.equal(runRailPatchAction("bogus", { dir, ...writers }), 2);
+  assert.ok(errLines.some((line) => line.includes("unknown gentle-pi action: bogus")));
+
+  outLines.length = 0;
+  assert.equal(runRailPatchAction("status", { dir, ...writers }), 0);
+  assert.ok(outLines.some((line) => line.includes("piquota gentle-pi apply")));
+  assert.ok(!outLines.some((line) => line.includes("session start")), "must not claim session-start auto-repair");
+
+  outLines.length = 0;
+  assert.equal(runRailPatchAction("apply", { dir, ...writers }), 0);
+  assert.equal(inspectRailPatch({ layoutPath }).state, "patched");
+
+  outLines.length = 0;
+  assert.equal(runRailPatchAction("revert", { dir, ...writers }), 0);
+  assert.equal(inspectRailPatch({ layoutPath }).state, "unpatched");
+  assert.ok(!outLines.some((line) => line.startsWith("backup:")), "clean revert should not advertise a deleted backup");
+
+  // Verify runGentlePiCommand delegates cleanly via PI_QUOTA_GENTLE_PI_DIR.
+  const previous = process.env.PI_QUOTA_GENTLE_PI_DIR;
+  process.env.PI_QUOTA_GENTLE_PI_DIR = dir;
+  try {
+    assert.equal(runGentlePiCommand("bogus"), 2);
+  } finally {
+    if (previous === undefined) delete process.env.PI_QUOTA_GENTLE_PI_DIR;
+    else process.env.PI_QUOTA_GENTLE_PI_DIR = previous;
+  }
 });

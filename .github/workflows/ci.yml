@@ -1,0 +1,42 @@
+---
+name: CI
+
+"on":
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    steps:
+      - name: Checkout repository
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        # actions/setup-node v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Guard against focused tests (.only)
+        run: |
+          if grep -nE '\.only\s*\(' tests/*.test.mjs; then
+            echo "Error: focused test (.only) found in tests/*.test.mjs" >&2
+            exit 1
+          fi
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Verify CLI version output
+        if: matrix.node-version == 22
+        run: node bin/piquota.js --version

@@ -14,7 +14,8 @@
  *   node src/gentle-pi/rail-patch.js --status | --apply | --revert [--dir <path>]
  */
 
-import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,7 +25,6 @@ export const GENTLE_PI_PART = "quota";
 
 const LAYOUT_RELATIVE = join("lib", "shell-sidebar-layout.ts");
 const BACKUP_SUFFIX = ".pi-quota-backup";
-const TEMP_SUFFIX = ".pi-quota-tmp";
 
 /** Default package roots, in the order a Pi installation is likely to have them. */
 const PACKAGE_ROOTS = [
@@ -48,20 +48,21 @@ function reason(error) {
 }
 
 /**
- * Every `const sections = [...]` allowlist in the file, each with its own offsets
- * so a rewrite can replace exactly one of them. Matches both simple `.map()` chains
- * (gentle-pi 3.x) and filtered/chained pipelines like `.filter(...).map()` (gentle-pi 4.x+).
+ * Every `const|let|var sections = [...]` allowlist in the file, each with its own
+ * offsets and declaration keyword so a rewrite can replace exactly one of them.
+ * Matches simple `.map()` chains (gentle-pi 3.x), filtered/chained pipelines like
+ * `.filter(...).map()` (gentle-pi 4.x+), and un-chained declarations.
  *
  * @param {string} text
- * @returns {Array<{ text: string, inner: string, index: number }>}
+ * @returns {Array<{ text: string, keyword: string, inner: string, index: number }>}
  */
 function findSectionAllowlists(text) {
-  const pattern = /(?:const|let|var)\s+sections\s*=\s*\[([^\]]*)\]/g;
-  /** @type {Array<{ text: string, inner: string, index: number }>} */
+  const pattern = /\b(const|let|var)\s+sections\s*=\s*\[([^\]]*)\]/g;
+  /** @type {Array<{ text: string, keyword: string, inner: string, index: number }>} */
   const found = [];
   let match;
   while ((match = pattern.exec(text)) !== null) {
-    found.push({ text: match[0], inner: match[1], index: match.index });
+    found.push({ text: match[0], keyword: match[1], inner: match[2], index: match.index });
   }
   return found;
 }
@@ -80,7 +81,8 @@ function keysOf(inner) {
 }
 
 /**
- * Append a key while preserving the spacing and quote style of the entries already present.
+ * Append a key while preserving the spacing and quote style of the entries already present,
+ * stripping any trailing comma so we never produce a sparse array (`,,`).
  *
  * @param {string} inner
  * @param {string} part
@@ -89,7 +91,7 @@ function keysOf(inner) {
 function appendPart(inner, part) {
   const quote = /'/.test(inner) && !/"/.test(inner) ? "'" : '"';
   const entry = `${quote}${part}${quote}`;
-  const trimmed = inner.replace(/\s+$/, "");
+  const trimmed = inner.replace(/\s+$/, "").replace(/\s*,\s*$/, "");
   return trimmed === "" ? entry : `${trimmed}, ${entry}`;
 }
 
@@ -119,9 +121,10 @@ function dropPart(inner, part) {
  * @param {string} text
  */
 function writeAtomically(layoutPath, text) {
-  const temp = `${layoutPath}.${process.pid}.${Date.now()}.tmp`;
+  const nonce = randomBytes(6).toString("hex");
+  const temp = `${layoutPath}.${process.pid}.${nonce}.tmp`;
   try {
-    writeFileSync(temp, text, "utf-8");
+    writeFileSync(temp, text, { encoding: "utf-8", flag: "wx" });
     renameSync(temp, layoutPath);
   } catch (error) {
     try {
@@ -213,12 +216,20 @@ export function applyRailPatch({ layoutPath }) {
   }
 
   const allowlist = findSectionAllowlists(original)[0];
-  const replacement = `const sections = [${appendPart(allowlist.inner, GENTLE_PI_PART)}]`;
+  const replacement = `${allowlist.keyword} sections = [${appendPart(allowlist.inner, GENTLE_PI_PART)}]`;
   const patched = original.slice(0, allowlist.index) + replacement + original.slice(allowlist.index + allowlist.text.length);
 
   const backupPath = `${layoutPath}${BACKUP_SUFFIX}`;
   try {
-    if (!existsSync(backupPath)) copyFileSync(layoutPath, backupPath);
+    let needsBackup = !existsSync(backupPath);
+    if (!needsBackup) {
+      try {
+        needsBackup = readFileSync(backupPath, "utf-8") !== original;
+      } catch {
+        needsBackup = true;
+      }
+    }
+    if (needsBackup) writeAtomically(backupPath, original);
     writeAtomically(layoutPath, patched);
   } catch (error) {
     return { ok: false, changed: false, state: "unpatched", detail: `could not write ${layoutPath}: ${reason(error)}`, backupPath };
@@ -260,7 +271,7 @@ export function revertRailPatch({ layoutPath }) {
   }
 
   const allowlist = findSectionAllowlists(original)[0];
-  const replacement = `const sections = [${dropPart(allowlist.inner, GENTLE_PI_PART)}]`;
+  const replacement = `${allowlist.keyword} sections = [${dropPart(allowlist.inner, GENTLE_PI_PART)}]`;
   const reverted = original.slice(0, allowlist.index) + replacement + original.slice(allowlist.index + allowlist.text.length);
 
   const backupPath = `${layoutPath}${BACKUP_SUFFIX}`;
@@ -273,18 +284,23 @@ export function revertRailPatch({ layoutPath }) {
   const verified = inspectRailPatch({ layoutPath });
   if (verified.state !== "unpatched") {
     try {
-      copyFileSync(backupPath, layoutPath);
+      writeAtomically(layoutPath, readFileSync(backupPath, "utf-8"));
     } catch {
       // The restore is best effort; the report below is the authoritative outcome.
     }
     return { ok: false, changed: true, state: verified.state, detail: `the revert did not read back as unpatched (${verified.detail}); restored from backup`, backupPath };
   }
-  return { ok: true, changed: true, state: "unpatched", detail: `removed "${GENTLE_PI_PART}" from the rail allowlist`, backupPath };
+  try {
+    if (existsSync(backupPath)) unlinkSync(backupPath);
+  } catch {
+    // Leaving a stale backup behind is non-fatal once the layout file is cleanly reverted.
+  }
+  return { ok: true, changed: true, state: "unpatched", detail: `removed "${GENTLE_PI_PART}" from the rail allowlist` };
 }
 
 /**
- * The validator the extension and the installer both call: report whether the rail
- * renders the part, and repair it when a gentle-pi update wiped the patch.
+ * Report whether the rail renders the part, and repair it when a gentle-pi
+ * update wiped the patch.
  *
  * @param {{ layoutPath: string }} options
  * @returns {RailPatchResult & { repaired: boolean }}
@@ -299,6 +315,49 @@ export function ensureRailPatch({ layoutPath }) {
 }
 
 /**
+ * Execute a gentle-pi rail patch action ("status" | "apply" | "revert") and
+ * write human-readable output via the provided writers.
+ *
+ * @param {string} action
+ * @param {{ dir?: string, out?: (line: string) => void, err?: (line: string) => void }} [options]
+ * @returns {number}
+ */
+export function runRailPatchAction(action, options = {}) {
+  const writeOut = options.out ?? ((line) => process.stdout.write(line.endsWith("\n") ? line : `${line}\n`));
+  const writeErr = options.err ?? ((line) => process.stderr.write(line.endsWith("\n") ? line : `${line}\n`));
+
+  if (action !== "status" && action !== "apply" && action !== "revert") {
+    writeErr(`unknown gentle-pi action: ${action}`);
+    writeErr("expected one of: status, apply, revert");
+    return 2;
+  }
+
+  const layout = resolveGentlePiLayout(options.dir ? { dir: options.dir } : {});
+  if (!layout.present) {
+    writeOut(options.dir ? `gentle-pi not found at ${layout.layoutPath}` : "gentle-pi: not installed");
+    writeOut("nothing to do: piQuota renders its own widget without the rail");
+    return 0;
+  }
+
+  writeOut(`gentle-pi: ${layout.layoutPath}`);
+  if (action === "status") {
+    const inspected = inspectRailPatch({ layoutPath: layout.layoutPath });
+    writeOut(`rail patch: ${inspected.state} (${inspected.detail})`);
+    if (inspected.state !== "patched") {
+      writeOut("run `piquota gentle-pi apply` to add the rail slot");
+    }
+    return inspected.state === "unknown" ? 1 : 0;
+  }
+
+  const result = action === "revert"
+    ? revertRailPatch({ layoutPath: layout.layoutPath })
+    : applyRailPatch({ layoutPath: layout.layoutPath });
+  writeOut(`rail patch: ${result.state} — ${result.detail}`);
+  if (result.backupPath) writeOut(`backup: ${result.backupPath}`);
+  return result.ok ? 0 : 1;
+}
+
+/**
  * @param {string[]} argv
  * @returns {number}
  */
@@ -306,29 +365,7 @@ function runCli(argv) {
   const action = argv.includes("--revert") ? "revert" : argv.includes("--apply") ? "apply" : "status";
   const dirIndex = argv.indexOf("--dir");
   const dir = dirIndex >= 0 ? argv[dirIndex + 1] : undefined;
-
-  const layout = resolveGentlePiLayout(dir ? { dir } : {});
-  if (!layout.present) {
-    process.stdout.write(`gentle-pi not found at ${layout.layoutPath}\n`);
-    process.stdout.write("nothing to do: piQuota renders its own widget without the rail\n");
-    return 0;
-  }
-
-  if (action === "status") {
-    const inspected = inspectRailPatch({ layoutPath: layout.layoutPath });
-    process.stdout.write(`gentle-pi: ${layout.layoutPath}\n`);
-    process.stdout.write(`rail patch: ${inspected.state} (${inspected.detail})\n`);
-    if (inspected.state !== "patched") {
-      process.stdout.write("run `piquota gentle-pi apply`, or let the extension repair it at session start\n");
-    }
-    return inspected.state === "unknown" ? 1 : 0;
-  }
-
-  const result = action === "revert" ? revertRailPatch({ layoutPath: layout.layoutPath }) : applyRailPatch({ layoutPath: layout.layoutPath });
-  process.stdout.write(`gentle-pi: ${layout.layoutPath}\n`);
-  process.stdout.write(`rail patch: ${result.state} — ${result.detail}\n`);
-  if (result.backupPath) process.stdout.write(`backup: ${result.backupPath}\n`);
-  return result.ok ? 0 : 1;
+  return runRailPatchAction(action, { dir });
 }
 
 const invokedDirectly = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

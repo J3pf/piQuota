@@ -21,15 +21,23 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd 2>/dev/null || pwd)
 
 # Detect if running from a pipe/curl (no local repo files present)
 if [[ ! -f "${HERE:-}/package.json" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == "--link" ]]; then
+      echo "Error: --link cannot be used when installing from curl/pipe (temporary directory is removed on exit)." >&2
+      exit 2
+    fi
+  done
   echo "Downloading pi-quota from GitHub..."
   TMP_DIR="$(mktemp -d /tmp/pi-quota-install-XXXXXX)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   if command -v git >/dev/null 2>&1; then
-    git clone --depth 1 https://github.com/J3fp/piQuota.git "$TMP_DIR" >/dev/null 2>&1
+    git clone --depth 1 https://github.com/J3pf/piQuota.git "$TMP_DIR" >/dev/null 2>&1
   else
-    curl -fsSL https://github.com/J3fp/piQuota/archive/refs/heads/master.tar.gz | tar -xz -C "$TMP_DIR" --strip-components=1
+    curl -fsSL https://github.com/J3pf/piQuota/archive/refs/heads/master.tar.gz | tar -xz -C "$TMP_DIR" --strip-components=1
   fi
-  exec bash "$TMP_DIR/install.sh" "$@"
+  status=0
+  bash "$TMP_DIR/install.sh" "$@" || status=$?
+  exit "$status"
 fi
 
 PREFIX="${PI_QUOTA_PREFIX:-$HOME/.local/share/pi-quota}"
@@ -78,21 +86,29 @@ if [[ "$MODE" == "uninstall" ]]; then
   echo "Uninstalling pi-quota..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now piquota-omarchy.timer >/dev/null 2>&1 || true
+    systemctl --user stop piquota-omarchy.service >/dev/null 2>&1 || true
     rm -f "$UNIT_DIR/piquota-omarchy.timer" "$UNIT_DIR/piquota-omarchy.service"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
   fi
   # Only the pi-*.json records piQuota wrote; Omarchy's own records stay.
   OMARCHY_DIR="${PI_QUOTA_OMARCHY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/usage}"
   rm -f "$OMARCHY_DIR"/pi-*.json
-  rm -f "$BIN_DIR/piquota" "$BIN_DIR/shuvquota"
-  rm -f "$EXT_DIR/quota-panel.ts"
   # The rail slot only exists for the extension that reads it, so leaving it behind
-  # would keep a patched third-party package with no consumer.
+  # would keep a patched third-party package with no consumer. Revert before deleting
+  # the CLI shim and installed tree.
   if [[ -f "$PREFIX/src/gentle-pi/rail-patch.js" ]]; then
     if ! node "$PREFIX/src/gentle-pi/rail-patch.js" --revert 2>&1 | sed 's/^/  /'; then
-      warn "the gentle-pi rail slot could not be reverted; run: piquota gentle-pi revert"
+      warn "the gentle-pi rail slot could not be reverted; restore it from its .pi-quota-backup if needed"
     fi
   fi
+  rm -f "$BIN_DIR/piquota"
+  if [[ -L "$BIN_DIR/shuvquota" ]]; then
+    SHUV_TARGET="$(readlink -f "$BIN_DIR/shuvquota" 2>/dev/null || readlink "$BIN_DIR/shuvquota" 2>/dev/null || true)"
+    if [[ "$SHUV_TARGET" == *"pi-quota"* || "$SHUV_TARGET" == "$PREFIX/"* ]]; then
+      rm -f "$BIN_DIR/shuvquota"
+    fi
+  fi
+  rm -f "$EXT_DIR/quota-panel.ts"
   rm -rf "$PREFIX"
   ok "removed the tree, the shims, the Pi extension and background services"
   warn "credentials and settings were left untouched"
@@ -185,10 +201,27 @@ if [[ "$MODE" == "link" ]]; then
   ln -sfn "$HERE" "$PREFIX"
   log "linked $PREFIX -> $HERE"
 else
-  rm -rf "$PREFIX"
-  mkdir -p "$PREFIX"
-  cp -R "$HERE/src" "$HERE/bin" "$PREFIX/"
-  cp "$HERE/package.json" "$HERE/LICENSE" "$PREFIX/"
+  mkdir -p "$(dirname "$PREFIX")"
+  STAGE_DIR="${PREFIX}.staging.$$"
+  OLD_DIR="${PREFIX}.old.$$"
+  rm -rf "$STAGE_DIR" "$OLD_DIR"
+  cleanup_stage() {
+    rm -rf "$STAGE_DIR"
+    if [[ ! -e "$PREFIX" && ! -L "$PREFIX" && -e "$OLD_DIR" ]]; then
+      mv "$OLD_DIR" "$PREFIX" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_stage EXIT
+  mkdir -p "$STAGE_DIR"
+  cp -R "$HERE/src" "$HERE/bin" "$STAGE_DIR/"
+  cp "$HERE/package.json" "$HERE/LICENSE" "$STAGE_DIR/"
+  chmod +x "$STAGE_DIR/bin/piquota.js" 2>/dev/null || true
+  if [[ -e "$PREFIX" || -L "$PREFIX" ]]; then
+    mv "$PREFIX" "$OLD_DIR"
+  fi
+  mv "$STAGE_DIR" "$PREFIX"
+  rm -rf "$OLD_DIR"
+  trap - EXIT
   log "copied project to $PREFIX"
 fi
 
@@ -232,12 +265,11 @@ install_extension() {
 install_extension "quota-panel.ts" "Pi TUI quota extension"
 
 # gentle-pi paints its right rail from a hardcoded allowlist, so the quota card only
-# appears there once piQuota's part is added to it. The extension re-checks and
-# re-applies this on every session start; doing it here means the first Pi run after
-# installing already has the slot instead of waiting for the next session.
+# appears there once piQuota's part is added to it. After a gentle-pi upgrade,
+# re-run `piquota gentle-pi apply` to restore the rail slot.
 if [[ -f "$PREFIX/src/gentle-pi/rail-patch.js" ]]; then
   if ! node "$PREFIX/src/gentle-pi/rail-patch.js" --apply 2>&1 | sed 's/^/  /'; then
-    warn "the gentle-pi rail slot could not be patched; the quota box still renders above the editor"
+    warn "the gentle-pi rail slot could not be patched; run \`piquota gentle-pi apply\` to retry (the quota box still renders above the editor)"
   fi
 fi
 
@@ -248,7 +280,20 @@ if [[ "$OMARCHY_TIMER" == "true" ]]; then
   else
     mkdir -p "$UNIT_DIR"
     # The shipped unit uses %h/.local/bin; follow PI_QUOTA_BIN_DIR when it differs.
-    sed "s|^ExecStart=.*|ExecStart=$BIN_DIR/piquota omarchy|" "$HERE/contrib/systemd/piquota-omarchy.service" > "$UNIT_DIR/piquota-omarchy.service"
+    # Rewrite ExecStart without sed so metacharacters in BIN_DIR (|, &, \) are safe.
+    SERVICE_TMP="$(mktemp "$UNIT_DIR/piquota-omarchy.service.XXXXXX")"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == ExecStart=* ]]; then
+        if [[ "$BIN_DIR" == *[[:space:]]* ]]; then
+          printf 'ExecStart="%s/piquota" omarchy\n' "$BIN_DIR"
+        else
+          printf 'ExecStart=%s/piquota omarchy\n' "$BIN_DIR"
+        fi
+      else
+        printf '%s\n' "$line"
+      fi
+    done < "$HERE/contrib/systemd/piquota-omarchy.service" > "$SERVICE_TMP"
+    mv -f "$SERVICE_TMP" "$UNIT_DIR/piquota-omarchy.service"
     cp "$HERE/contrib/systemd/piquota-omarchy.timer" "$UNIT_DIR/piquota-omarchy.timer"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     if systemctl --user enable --now piquota-omarchy.timer >/dev/null 2>&1; then
