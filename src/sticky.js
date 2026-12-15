@@ -244,15 +244,6 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
     entry?.result?.sourceKind === fresh?.sourceKind &&
     (!fresh?.source || !entry?.result?.source || entry.result.source === fresh.source);
 
-  if (
-    index < storedEntries.length &&
-    !usedIndices.has(index) &&
-    !hasConflictingDistinctAccount(storedEntries[index]) &&
-    hasMatchingStore(storedEntries[index])
-  ) {
-    return index;
-  }
-
   if (fresh?.source) {
     const sourceMatch = storedEntries.findIndex(
       (entry, i) =>

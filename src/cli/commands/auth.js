@@ -182,7 +182,7 @@ export async function authOpenCode(argv, options = {}) {
     return 2;
   }
 
-  const stores = discoverCookieStores({});
+  const stores = discoverCookieStores({ inspectReadability: true });
   out("  browser stores found:");
   if (stores.length === 0) {
     out("    (none)");

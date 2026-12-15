@@ -337,7 +337,7 @@ test("cookie resolution explains why nothing was found", () => {
   const stores = [
     { browser: "chromium", path: "/nope", profile: "windows:Chrome/Default", readability: "encrypted" },
   ];
-  const result = resolveCookie({ env: {}, home: "/nonexistent", stores });
+  const result = resolveCookie({ env: {}, home: "/nonexistent", stores, sqliteAvailable: true });
   assert.equal(result.found, false);
   assert.equal(result.encryptedOnly, true);
   assert.match(result.detail, /DPAPI/);
