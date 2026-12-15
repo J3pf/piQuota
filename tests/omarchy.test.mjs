@@ -5,8 +5,10 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { nativeFamilies, preSkippedFamilies, runOmarchyCommand, skippedFamilies } from "../src/cli/commands/omarchy.js";
+import { collectQuota } from "../src/engine.js";
 import { publishRecords, resolveOmarchyDir, syncOmarchyAssets } from "../src/omarchy/publish.js";
 import { buildRecord, buildRecords, describeError } from "../src/omarchy/record.js";
+import { jsonResponse, routedFetch } from "./helpers.mjs";
 
 const NOW = Date.parse("2026-10-04T05:00:00.000Z");
 
@@ -449,5 +451,142 @@ test("describeError points an agy CLI failure at the CLI, not at /login", () => 
 
   const pi = describeError("antigravity", "Antigravity token rejected; run /login antigravity in Pi", "pi");
   assert.match(pi.authHelpText, /\/login antigravity/);
+});
+
+test("collectQuota with excludeFamilies still auto-discovers copilot and openrouter", async () => {
+  const dir = tempDir();
+  try {
+    const authPath = join(dir, "auth.json");
+    writeFileSync(
+      authPath,
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "sk-ant-oat01-FAKE" },
+        "github-copilot": { type: "oauth", refresh: "ghu_FAKE_TOKEN", access: "tid=1" },
+        openrouter: { type: "api_key", key: "sk-or-fake" },
+      }),
+    );
+    const { fetchFn, calls } = routedFetch([
+      [
+        "api.github.com/copilot_internal/user",
+        () =>
+          jsonResponse({
+            copilot_plan: "individual_pro",
+            quota_reset_date: "2028-02-01T00:00:00.000Z",
+            quota_snapshots: {
+              premium_interactions: { entitlement: 300, remaining: 240, percent_remaining: 80 },
+            },
+          }),
+      ],
+      [
+        "openrouter.ai/api/v1/key",
+        () => jsonResponse({ data: { label: "or-main", limit: 10, limit_remaining: 8, usage: 2, is_free_tier: false } }),
+      ],
+    ]);
+
+    const report = await collectQuota({
+      paths: [authPath],
+      claudeCodePaths: [],
+      excludeFamilies: new Set(["claude"]),
+      now: NOW,
+      fetchFn,
+      env: {},
+      home: dir,
+      stores: [],
+      allowBrowser: false,
+    });
+
+    assert.equal(report.byFamily.claude, undefined, "excluded family is skipped");
+    assert.equal(calls.some((c) => String(c.url).includes("anthropic")), false, "no HTTP call is made for excluded claude");
+    assert.equal(report.byFamily.copilot?.[0]?.ok, true, "copilot is still auto-discovered");
+    assert.equal(report.byFamily.openrouter?.[0]?.ok, true, "openrouter is still auto-discovered");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publishRecords with prune: false updates requested records without deleting unrelated pi-*.json files", () => {
+  const dir = tempDir();
+  try {
+    writeFileSync(join(dir, "pi-claude.json"), '{"id":"pi-claude"}');
+    writeFileSync(join(dir, "pi-antigravity.json"), '{"id":"pi-antigravity"}');
+    const records = buildRecords(/** @type {any} */ ({ providers: [provider({ family: "codex", label: "Codex (Pi)" })] }), { now: NOW });
+
+    const result = publishRecords(records, { dir, prune: false });
+    assert.deepEqual(result.removed, []);
+    assert.ok(existsSync(join(dir, "pi-codex.json")));
+    assert.ok(existsSync(join(dir, "pi-claude.json")), "unrelated pi-claude.json is preserved");
+    assert.ok(existsSync(join(dir, "pi-antigravity.json")), "unrelated pi-antigravity.json is preserved");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("syncOmarchyAssets is strictly additive for non-prefixed SVGs and skipped when redirected without home", () => {
+  const home = tempDir();
+  const redirectDir = tempDir();
+  try {
+    const pluginDir = join(home, ".config", "omarchy", "plugins", "my.agents");
+    const assetsDir = join(pluginDir, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(join(pluginDir, "manifest.json"), "{}");
+    const existingCustomSvg = "<svg>omarchy-owned-claude</svg>";
+    writeFileSync(join(assetsDir, "claude.svg"), existingCustomSvg);
+
+    syncOmarchyAssets({ home });
+    assert.equal(
+      readFileSync(join(assetsDir, "claude.svg"), "utf-8"),
+      existingCustomSvg,
+      "existing non-prefixed claude.svg owned by Omarchy must never be overwritten",
+    );
+    assert.ok(existsSync(join(assetsDir, "pi-claude.svg")), "pi-prefixed SVG is still installed");
+
+    // When PI_QUOTA_OMARCHY_DIR redirects without an explicit home, publishRecords must not touch plugin assets.
+    const isolatedHome = tempDir();
+    try {
+      const isolatedPlugin = join(isolatedHome, ".config", "omarchy", "plugins", "my.agents");
+      mkdirSync(isolatedPlugin, { recursive: true });
+      writeFileSync(join(isolatedPlugin, "manifest.json"), "{}");
+      const records = buildRecords(/** @type {any} */ ({ providers: [provider()] }), { now: NOW });
+      publishRecords(records, { env: { HOME: isolatedHome, PI_QUOTA_OMARCHY_DIR: redirectDir } });
+      assert.equal(
+        existsSync(join(isolatedPlugin, "assets")),
+        false,
+        "redirected PI_QUOTA_OMARCHY_DIR without explicit home must not write into plugins dir",
+      );
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(redirectDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveOmarchyDir prioritizes options.home over ambient XDG_STATE_HOME and preSkippedFamilies honours PI_AUTH_PATH", () => {
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = "/ambient/xdg/state";
+  try {
+    assert.equal(
+      resolveOmarchyDir({ home: "/explicit/home" }),
+      "/explicit/home/.local/state/omarchy/agents/usage",
+    );
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+  }
+
+  const dir = tempDir();
+  try {
+    writeFileSync(join(dir, "claude.json"), '{"id":"claude","limits":[]}');
+    const piAuth = join(dir, "pi-auth.json");
+    writeFileSync(piAuth, JSON.stringify({ anthropic: { type: "oauth", access: "sk-ant-oat01-FAKE" } }));
+    assert.deepEqual(
+      [...preSkippedFamilies({ PI_AUTH_PATH: piAuth }, dir)],
+      [],
+      "PI_AUTH_PATH is inspected by hasPiAnthropicCredential just like PI_QUOTA_AUTH_PATH",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

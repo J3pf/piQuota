@@ -17,6 +17,8 @@
  * @property {boolean} help
  * @property {boolean} version
  * @property {boolean} status
+ * @property {boolean} box
+ * @property {boolean} syncOmarchy
  * @property {boolean} clearCache
  * @property {number} ttlMs
  * @property {number} timeoutMs
@@ -82,6 +84,10 @@ export function parseArgs(argv, defaults = {}) {
 
     if (VALUE_FLAGS.has(arg)) {
       const value = argv[index + 1];
+      if (value === undefined || value.startsWith("-")) {
+        parsed.unknown.push(arg);
+        continue;
+      }
       index += 1;
       const number = Number(value);
       if (!Number.isFinite(number) || number <= 0) {

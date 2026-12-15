@@ -4,6 +4,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 
 import { loadAgyCredential } from "../../auth/agy-auth.js";
 import { describeClaudeCodeSource } from "../../auth/claude-code-auth.js";
@@ -22,10 +23,27 @@ import {
 import { err, out, sleep } from "../output.js";
 
 const OPENCODE_LOGIN_URL = "https://opencode.ai/auth";
-const WINDOWS_FIREFOX = [
+const WSL_WINDOWS_FIREFOX = [
   "/mnt/c/Program Files/Mozilla Firefox/firefox.exe",
   "/mnt/c/Program Files (x86)/Mozilla Firefox/firefox.exe",
 ];
+
+/**
+ * Candidate native Windows Firefox paths.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @returns {string[]}
+ */
+function nativeWindowsFirefoxPaths(env) {
+  const candidates = [
+    "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    "C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe",
+  ];
+  if (env.LOCALAPPDATA) {
+    candidates.push(join(env.LOCALAPPDATA, "Mozilla Firefox", "firefox.exe"));
+  }
+  return candidates;
+}
 
 function spawnDetached(command, args) {
   try {
@@ -39,17 +57,32 @@ function spawnDetached(command, args) {
 }
 
 /**
- * Launch Firefox at the login URL. Returns how it was launched.
+ * Launch Firefox (or the native Windows browser) at the login URL. Returns how it was launched.
  *
  * @param {string} url
+ * @param {{ platform?: string, env?: Record<string, string | undefined> }} [options]
  * @returns {{ launched: boolean, via: string, error?: string }}
  */
-export function openLogin(url) {
-  for (const candidate of WINDOWS_FIREFOX) {
+export function openLogin(url, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+
+  if (platform === "win32") {
+    for (const candidate of nativeWindowsFirefoxPaths(env)) {
+      if (!existsSync(candidate)) continue;
+      if (spawnDetached(candidate, [url])) return { launched: true, via: `Windows Firefox (${candidate})` };
+    }
+    if (spawnDetached("cmd", ["/c", "start", "", url])) {
+      return { launched: true, via: "Windows default browser (cmd /c start)" };
+    }
+    return { launched: false, via: "none", error: "could not launch a Windows browser" };
+  }
+
+  for (const candidate of WSL_WINDOWS_FIREFOX) {
     if (!existsSync(candidate)) continue;
     if (spawnDetached(candidate, [url])) return { launched: true, via: `Windows Firefox (${candidate})` };
   }
-  if (process.platform === "darwin" || existsSync("/Applications/Firefox.app")) {
+  if (platform === "darwin" || existsSync("/Applications/Firefox.app")) {
     const launched = spawnSync("open", ["-a", "Firefox", url], { stdio: "ignore", detached: true, timeout: 5000 });
     if (!launched.error && launched.status === 0) return { launched: true, via: "macOS Firefox (open -a Firefox)" };
   }

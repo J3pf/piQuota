@@ -13,15 +13,21 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { parseArgs } from "../src/cli/args.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
-import { resolveFamilies } from "../src/cli/explain.js";
+import { explainLines, resolveFamilies } from "../src/cli/explain.js";
+import { sanitizeReportForExport } from "../src/model.js";
+import { recordBackoff } from "../src/providers/backoff.js";
 
 const CLI = fileURLToPath(new URL("../bin/piquota.js", import.meta.url));
+const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version;
 
 test("own value flags are consumed with their value", () => {
   const ttl = parseArgs(["--ttl", "300", "--compact"]);
@@ -108,13 +114,51 @@ test("enabledFamilies keeps the default set stable and adds GitHub Actions only 
   assert.deepEqual(enabledFamilies({ env: {}, requested: [...explicit.families], explicit: explicit.explicit }), ["github-actions"]);
 });
 
+test("missing values for --ttl or --timeout do not swallow the next flag", () => {
+  const withHelp = parseArgs(["--ttl", "--help"]);
+  assert.equal(withHelp.help, true, "--help must still be recognized");
+  assert.deepEqual(withHelp.unknown, ["--ttl"]);
+
+  const withCompact = parseArgs(["--timeout", "--compact"]);
+  assert.equal(withCompact.compact, true, "--compact must still be recognized");
+  assert.deepEqual(withCompact.unknown, ["--timeout"]);
+
+  const trailing = parseArgs(["--ttl"]);
+  assert.deepEqual(trailing.unknown, ["--ttl"]);
+});
+
 /**
+ * Run the CLI in an isolated temporary HOME/XDG sandbox so tests never inspect
+ * the host user's real credential stores or browser SQLite databases.
+ *
  * @param {string[]} argv
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
  * @returns {{ status: number, stdout: string, stderr: string }}
  */
-function runCli(argv) {
-  const result = spawnSync(process.execPath, [CLI, ...argv], { encoding: "utf-8", timeout: 60_000 });
-  return { status: result.status ?? -1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+function runCli(argv, options = {}) {
+  const ownsHome = !options.home;
+  const home = options.home ?? mkdtempSync(join(tmpdir(), "pi-quota-cli-hermetic-"));
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_STATE_HOME: join(home, ".local", "state"),
+    PI_AUTH_PATH: join(home, ".pi", "agent", "auth.json"),
+    PI_QUOTA_CLAUDE_CODE_CREDENTIALS: join(home, ".claude", ".credentials.json"),
+    PI_QUOTA_CODEX_AUTH_PATH: join(home, ".codex", "auth.json"),
+    ...options.env,
+  };
+  try {
+    const result = spawnSync(process.execPath, [CLI, ...argv], {
+      encoding: "utf-8",
+      timeout: 60_000,
+      env,
+    });
+    return { status: result.status ?? -1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+  } finally {
+    if (ownsHome) rmSync(home, { recursive: true, force: true });
+  }
 }
 
 test("the CLI rejects an unknown flag instead of running anyway", () => {
@@ -135,4 +179,174 @@ test("a valid report still exits zero and prints one line", () => {
   const result = runCli(["auth", "status"]);
   assert.equal(result.status, 0);
   assert.match(result.stdout, /Credential sources/);
+});
+
+test("--version reads package.json dynamically and --help documents --sync-omarchy", () => {
+  const version = runCli(["--version"]);
+  assert.equal(version.status, 0);
+  assert.equal(version.stdout.trim(), `piquota ${PKG_VERSION}`);
+
+  const help = runCli(["--help"]);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--sync-omarchy/);
+  assert.ok(help.stdout.includes(`piquota ${PKG_VERSION}`));
+});
+
+test("--json redacts raw emails while preserving non-email identifiers and --status exits non-zero when all fail", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-json-"));
+  try {
+    // Empty home with no credentials: --status must exit 1 consistently with other modes.
+    const failedStatus = runCli(["codex", "--status", "--no-cache"], { home });
+    assert.equal(failedStatus.status, 1);
+
+    // Seed a fresh cache containing a raw email and non-email identifiers to verify
+    // bin/piquota.js sanitizes before emitting JSON.
+    const cacheDir = join(home, ".cache", "pi-quota");
+    mkdirSync(cacheDir, { recursive: true });
+    const now = Date.now();
+    const rawReport = {
+      engine: "pi-quota",
+      schemaVersion: 1,
+      readOnly: true,
+      generatedAt: new Date(now).toISOString(),
+      sources: [],
+      warnings: ["codex: email leak alice@example.com"],
+      providers: [
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "alice@example.com",
+          plan: "plus",
+          windows: [
+            {
+              id: "5h",
+              label: "5h window",
+              usedPercent: 20,
+              remainingPercent: 80,
+              resetsAt: null,
+              resetsInSec: 3600,
+              windowSeconds: 18000,
+              note: "for alice@example.com",
+            },
+          ],
+          error: null,
+          ok: true,
+          updatedAt: new Date(now).toISOString(),
+          source: "/tmp/auth.json",
+          expiresInMin: 60,
+        },
+        {
+          family: "antigravity",
+          label: "Antigravity (agy CLI)",
+          account: "agy CLI",
+          plan: null,
+          windows: [],
+          error: null,
+          ok: true,
+          updatedAt: new Date(now).toISOString(),
+          source: "/opt/agy",
+          sourceKind: "agy-cli",
+          expiresInMin: null,
+        },
+      ],
+      byFamily: {},
+    };
+    rawReport.byFamily = {
+      codex: [rawReport.providers[0]],
+      antigravity: [rawReport.providers[1]],
+    };
+    writeFileSync(join(cacheDir, "usage.json"), JSON.stringify({ savedAt: now, report: rawReport }));
+
+    const jsonRes = runCli(["codex", "antigravity", "--json"], { home });
+    assert.equal(jsonRes.status, 0, `stderr was: ${jsonRes.stderr}`);
+    assert.equal(jsonRes.stdout.includes("alice@example.com"), false, "--json output must never leak raw emails");
+    const parsed = JSON.parse(jsonRes.stdout);
+    assert.equal(parsed.providers[0].account, "<email>");
+    assert.equal(parsed.providers[1].account, "agy CLI");
+    assert.match(parsed.warnings[0], /<email>/);
+
+    const okStatus = runCli(["codex", "--status"], { home });
+    assert.equal(okStatus.status, 0);
+
+    // Also verify sanitizeReportForExport preserves non-email identifiers intact.
+    const sanitized = sanitizeReportForExport({
+      providers: [
+        { account: "acct_1234…", error: null, windows: [] },
+        { account: "KoralisFut, J3pf", error: "fail for bob@corp.io", note: "owner bob@corp.io", windows: [] },
+      ],
+      byFamily: {},
+      warnings: [],
+    });
+    assert.equal(sanitized.providers[0].account, "acct_1234…");
+    assert.equal(sanitized.providers[1].account, "KoralisFut, J3pf");
+    assert.equal(sanitized.providers[1].error, "fail for <email>");
+    assert.equal(sanitized.providers[1].note, "owner <email>");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("explainLines surfaces active backoff pauses, stale Claude refresh lock, and Codex/Antigravity source preferences", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-explain-"));
+  try {
+    const now = 1_800_000_000_000;
+    const claudeDir = join(home, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(
+      join(claudeDir, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: { accessToken: "sk-ant-oat01-FAKE-explain", expiresAt: now + 3_600_000, subscriptionType: "max" },
+      }),
+    );
+    const lockDir = join(claudeDir, ".oauth_refresh.lock");
+    mkdirSync(lockDir, { recursive: true });
+    const staleDate = new Date(now - 300_000);
+    utimesSync(lockDir, staleDate, staleDate);
+
+    recordBackoff("claude", { now, retryAfterSec: 420, home, env: {} });
+
+    const lines = explainLines(["claude", "codex", "antigravity"], {
+      home,
+      now,
+      paths: [],
+      usersRoot: join(home, "no-win"),
+      env: {
+        PI_QUOTA_CODEX_SOURCE: "codex-cli",
+        PI_QUOTA_ANTIGRAVITY_SOURCE: "agy",
+      },
+      allowBrowser: false,
+      stores: [],
+    });
+    const output = lines.join("\n");
+    assert.match(output, /Codex source preference: codex-cli \(PI_QUOTA_CODEX_SOURCE=codex-cli\)/);
+    assert.match(output, /Antigravity source preference: agy \(PI_QUOTA_ANTIGRAVITY_SOURCE=agy\)/);
+    assert.match(output, /stale OAuth refresh lock detected \(300s old\)/);
+    assert.match(output, /PI_QUOTA_RECOVER_STALE_LOCK=1/);
+    assert.match(output, /backoff: .*active: claude \(420s left\)/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("partial-family --sync-omarchy without a full cache never prunes unrelated pi-*.json records", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-sync-omarchy-"));
+  const omarchyDir = join(home, "omarchy-usage");
+  try {
+    mkdirSync(omarchyDir, { recursive: true });
+    const existingClaude = join(omarchyDir, "pi-claude.json");
+    writeFileSync(existingClaude, '{"id":"pi-claude","ready":true}');
+
+    const res = runCli(["codex", "--sync-omarchy", "--no-cache"], {
+      home,
+      env: { PI_QUOTA_OMARCHY_DIR: omarchyDir },
+    });
+    assert.equal(res.status, 1, "unconfigured codex exits 1");
+    assert.equal(
+      readFileSync(existingClaude, "utf-8"),
+      '{"id":"pi-claude","ready":true}',
+      "partial --sync-omarchy without a full cache must not delete unrelated pi-*.json records",
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

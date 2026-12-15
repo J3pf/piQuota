@@ -17,15 +17,6 @@ export function err(text) {
 }
 
 /**
- * A non-fatal problem worth showing without hiding the rest of the output.
- *
- * @param {string} text
- */
-export function warn(text) {
-  process.stderr.write(`warning: ${text.endsWith("\n") ? text : `${text}\n`}`);
-}
-
-/**
  * @param {number} seconds
  * @returns {Promise<void>}
  */

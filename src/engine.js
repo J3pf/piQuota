@@ -66,9 +66,10 @@ function isTruthyFlag(value) {
  * Claude has two possible sources, and a user may have either or both.
  *
  * `auto` prefers the Claude Code CLI, because the plugin that drives it is what a
- * user reaches for when Pi's own `anthropic` token cannot serve requests. The
- * choice is a preference, never a fallback: only the selected source is tried, so
- * a broken preferred source is reported instead of silently masked by the other.
+ * user reaches for when Pi's own `anthropic` token cannot serve requests. If the
+ * preferred Claude Code token fails authentication (`401`/`403`) in `auto` mode,
+ * Pi's `anthropic` entry is tried as a runtime fallback; explicit source pins
+ * (`claude-code` or `pi`) never fall back to the other store.
  */
 export const CLAUDE_SOURCE_MODES = ["auto", "claude-code", "pi"];
 
@@ -93,8 +94,17 @@ export function normalizeClaudeSourceMode(value) {
  *   platform?: string,
  *   usersRoot?: string,
  *   claudeCodePaths?: string[] | null,
+ *   now?: number,
  * }} input
- * @returns {{ credentials: import("./auth/pi-auth.js").PiCredential[], mode: string, unavailable: string | null, claudeCodePaths: string[] }}
+ * @returns {{
+ *   credentials: import("./auth/pi-auth.js").PiCredential[],
+ *   fallbackCredentials: import("./auth/pi-auth.js").PiCredential[],
+ *   mode: string,
+ *   unavailable: string | null,
+ *   claudeCodePaths: string[],
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ * }}
  */
 export function resolveClaudeCredentials(input) {
   const mode = normalizeClaudeSourceMode(input.env.PI_QUOTA_CLAUDE_SOURCE);
@@ -109,6 +119,7 @@ export function resolveClaudeCredentials(input) {
       unavailable: null,
       claudeCodePaths: claudeCodePaths ?? [],
       recoveredLock: null,
+      staleLock: null,
     };
   }
 
@@ -119,6 +130,7 @@ export function resolveClaudeCredentials(input) {
     usersRoot: input.usersRoot,
     paths: claudeCodePaths ?? undefined,
     now: input.now,
+    recoverStaleLock: isTruthyFlag(input.env.PI_QUOTA_RECOVER_STALE_LOCK),
   });
 
   if (claudeCode.ok) {
@@ -129,6 +141,7 @@ export function resolveClaudeCredentials(input) {
       unavailable: null,
       claudeCodePaths: claudeCode.paths,
       recoveredLock: claudeCode.recoveredLock ?? null,
+      staleLock: claudeCode.staleLock ?? null,
     };
   }
   if (mode === "claude-code") {
@@ -139,6 +152,7 @@ export function resolveClaudeCredentials(input) {
       unavailable: claudeCode.error,
       claudeCodePaths: claudeCode.paths,
       recoveredLock: claudeCode.recoveredLock ?? null,
+      staleLock: claudeCode.staleLock ?? null,
     };
   }
   return {
@@ -148,6 +162,7 @@ export function resolveClaudeCredentials(input) {
     unavailable: null,
     claudeCodePaths: claudeCode.paths,
     recoveredLock: claudeCode.recoveredLock ?? null,
+    staleLock: claudeCode.staleLock ?? null,
   };
 }
 
@@ -183,6 +198,7 @@ function providerFor(credential) {
  * @property {true} readOnly
  * @property {string} generatedAt
  * @property {string[]} sources               Pi auth stores that were read.
+ * @property {{ mode: string, paths: string[], unavailable: string | null }} [claudeSource]
  * @property {string[]} warnings
  * @property {import("./model.js").QuotaResult[]} providers   Flattened, family-ordered.
  * @property {Record<string, import("./model.js").QuotaResult[]>} byFamily
@@ -191,12 +207,15 @@ function providerFor(credential) {
 /**
  * @param {{
  *   families?: string[],
+ *   excludeFamilies?: Set<string> | string[],
  *   explicit?: boolean,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
  *   platform?: string,
  *   usersRoot?: string,
  *   paths?: string[],
+ *   codexAuthPath?: string | null,
+ *   agyBin?: string,
  *   now?: number,
  *   fetchFn?: typeof fetch,
  *   runCommand?: typeof import("./exec.js").runCommand,
@@ -212,7 +231,7 @@ function providerFor(credential) {
 export async function collectQuota(options = {}) {
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now();
-  const families = enabledFamilies({ env, requested: options.families, explicit: options.explicit });
+  let families = enabledFamilies({ env, requested: options.families, explicit: options.explicit });
 
   const loaded = loadPiCredentials({
     env,
@@ -234,8 +253,15 @@ export async function collectQuota(options = {}) {
     }
   }
 
-  // Claude is the one family with a second, non-Pi source, so it is resolved
-  // before the per-family loop only when `claude` is among the requested families.
+  if (options.excludeFamilies) {
+    const excludeSet = new Set(Array.from(options.excludeFamilies, (family) => String(family).trim().toLowerCase()));
+    if (excludeSet.size > 0) {
+      families = families.filter((family) => !excludeSet.has(family));
+    }
+  }
+
+  // Multi-source families (Claude Code CLI, Codex CLI, Antigravity `agy` CLI)
+  // are resolved before the per-family loop only when their family is requested.
   const claude = families.includes("claude")
     ? resolveClaudeCredentials({
         credentials: loaded.credentials,
@@ -253,6 +279,7 @@ export async function collectQuota(options = {}) {
         unavailable: null,
         claudeCodePaths: options.claudeCodePaths ?? [],
         recoveredLock: null,
+        staleLock: null,
       };
 
   const codexSource = normalizeCodexSourceMode(env.PI_QUOTA_CODEX_SOURCE);
@@ -345,6 +372,10 @@ export async function collectQuota(options = {}) {
   if (claude.recoveredLock) {
     warnings.push(
       `claude: removed abandoned OAuth refresh lock (${Math.round((claude.recoveredLock.ageMs ?? 0) / 1000)}s old) at ${claude.recoveredLock.lockPath}`,
+    );
+  } else if (claude.staleLock) {
+    warnings.push(
+      `claude: detected abandoned OAuth refresh lock (${Math.round((claude.staleLock.ageMs ?? 0) / 1000)}s old) at ${claude.staleLock.lockPath}; set PI_QUOTA_RECOVER_STALE_LOCK=1 or remove the directory manually`,
     );
   }
   /** @type {Record<string, string[]>} */
@@ -543,7 +574,7 @@ export async function collectQuota(options = {}) {
 
 /**
  * @param {string} family
- * @param {{ hasOpenAi?: boolean, hasOpenAiChatGptOAuth?: boolean }} [context]
+ * @param {{ hasOpenAi?: boolean, hasOpenAiChatGptOAuth?: boolean, codexSource?: string }} [context]
  * @returns {string}
  */
 function missingCredentialMessage(family, context = {}) {

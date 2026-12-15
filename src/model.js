@@ -6,6 +6,8 @@
  * canonical shape.
  */
 
+import { redact } from "./http.js";
+
 /**
  * @typedef {Object} QuotaWindow
  * @property {string} id                   Stable id, e.g. "5h", "weekly", "monthly".
@@ -29,7 +31,10 @@
  * @property {boolean} ok
  * @property {string} updatedAt            ISO timestamp.
  * @property {string} source               Credential source description.
- * @property {"pi" | "claude-code"} [sourceKind]  Which kind of store produced it.
+ * @property {"pi" | "claude-code" | "codex-cli" | "agy-cli"} [sourceKind]  Which kind of store produced it.
+ * @property {boolean} [notConfigured]     True when no credential exists for the family.
+ * @property {string | null} [primaryWindowId]  Canonical window id representing this provider.
+ * @property {string | null} [note]        Optional status note (e.g. sticky snapshot age).
  * @property {number | null} expiresInMin  Credential freshness, when known.
  */
 
@@ -98,12 +103,6 @@ export function parseReset(value, now = Date.now()) {
   }
   const text = stringValue(value);
   if (text) {
-    if (/^\d+(\.\d+)?$/.test(text)) {
-      const num = Number(text);
-      if (num >= 0 && num <= 1e9) {
-        return parseResetSeconds(num, now);
-      }
-    }
     const parsed = Date.parse(text);
     if (!Number.isNaN(parsed)) {
       return { resetsAt: new Date(parsed).toISOString(), resetsInSec: Math.max(0, Math.round((parsed - now) / 1000)) };
@@ -247,6 +246,8 @@ export function humanReset(seconds) {
  *   plan?: string | null,
  *   error: string,
  *   source: string,
+ *   sourceKind?: "pi" | "claude-code" | "codex-cli" | "agy-cli",
+ *   notConfigured?: boolean,
  *   now?: number,
  *   expiresInMin?: number | null,
  *   windows?: QuotaWindow[],
@@ -331,4 +332,69 @@ export function selectPrimaryWindow(windows) {
     if (rank !== bestRank) return rank < bestRank ? window : best;
     return /** @type {number} */ (window.remainingPercent) < /** @type {number} */ (best.remainingPercent) ? window : best;
   });
+}
+
+/**
+ * Clone one quota result with emails and secret-looking substrings redacted.
+ * Non-email display identifiers (e.g. `"agy CLI"`, `"acct_1234…"`, `"KoralisFut, J3pf"`)
+ * remain intact.
+ *
+ * @param {QuotaResult} result
+ * @returns {QuotaResult}
+ */
+export function sanitizeQuotaResultForExport(result) {
+  if (!result || typeof result !== "object") return result;
+  const sanitized = {
+    ...result,
+    account: typeof result.account === "string" ? redact(result.account) : result.account,
+    error: typeof result.error === "string" ? redact(result.error) : result.error,
+    windows: Array.isArray(result.windows)
+      ? result.windows.map((win) =>
+          win && typeof win === "object"
+            ? { ...win, note: typeof win.note === "string" ? redact(win.note) : win.note }
+            : win,
+        )
+      : result.windows,
+  };
+  if ("note" in result) {
+    sanitized.note = typeof result.note === "string" ? redact(result.note) : result.note;
+  }
+  return sanitized;
+}
+
+/**
+ * Clone a report for JSON export or on-disk persistence with raw emails and
+ * secret-looking tokens redacted across providers and warnings.
+ *
+ * @template {Record<string, any>} T
+ * @param {T} report
+ * @returns {T}
+ */
+export function sanitizeReportForExport(report) {
+  if (!report || typeof report !== "object") return report;
+  const seen = new Map();
+  const sanitizeOne = (item) => {
+    if (!item || typeof item !== "object") return item;
+    if (!seen.has(item)) seen.set(item, sanitizeQuotaResultForExport(item));
+    return seen.get(item);
+  };
+  const providers = Array.isArray(report.providers) ? report.providers.map(sanitizeOne) : report.providers;
+  const byFamily =
+    report.byFamily && typeof report.byFamily === "object"
+      ? Object.fromEntries(
+          Object.entries(report.byFamily).map(([family, list]) => [
+            family,
+            Array.isArray(list) ? list.map(sanitizeOne) : list,
+          ]),
+        )
+      : report.byFamily;
+  const warnings = Array.isArray(report.warnings)
+    ? report.warnings.map((warning) => (typeof warning === "string" ? redact(warning) : warning))
+    : report.warnings;
+  return {
+    ...report,
+    providers,
+    byFamily,
+    warnings,
+  };
 }

@@ -6,9 +6,12 @@
  * display identity the renderers already print.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+
+import { writeFileAtomically } from "./fs-utils.js";
+import { sanitizeReportForExport } from "./model.js";
 
 export const DEFAULT_TTL_MS = 60_000;
 
@@ -66,6 +69,7 @@ export function resolveCachePath(options = {}) {
  * @param {{
  *   path?: string,
  *   ttlMs?: number,
+ *   ignoreTtl?: boolean,
  *   now?: number,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
@@ -99,7 +103,7 @@ export function readCache(options = {}) {
     : null;
   if (savedAt === null) return null;
   const ageMs = now - savedAt;
-  if (ageMs > ttlMs) return null;
+  if (!options.ignoreTtl && ageMs > ttlMs) return null;
 
   for (const provider of report.providers) {
     for (const win of provider.windows ?? []) {
@@ -120,6 +124,8 @@ export function readCache(options = {}) {
  * @param {{
  *   path?: string,
  *   now?: number,
+ *   merge?: boolean,
+ *   existingReport?: import("./engine.js").PiQuotaReport | null,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
  * }} [options]
@@ -131,23 +137,15 @@ export function writeCache(report, options = {}) {
   let finalReport = report;
   if (options.merge) {
     const existingReport =
-      options.existingReport ?? readCache({ ...options, path, ttlMs: Number.POSITIVE_INFINITY })?.report;
+      options.existingReport ?? readCache({ ...options, path, ignoreTtl: true })?.report;
     if (existingReport) {
       finalReport = mergeReportIntoCache(existingReport, report);
     }
   }
-  const payload = JSON.stringify({ savedAt: now, report: finalReport }, null, 2);
+  const payload = JSON.stringify({ savedAt: now, report: sanitizeReportForExport(finalReport) }, null, 2);
 
   try {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, payload, { encoding: "utf-8", mode: 0o600 });
-    try {
-      chmodSync(temporary, 0o600);
-    } catch {
-      // Best-effort in environments where chmod is not supported.
-    }
-    renameSync(temporary, path);
+    writeFileAtomically(path, payload, { mode: 0o600, dirMode: 0o700 });
     return { ok: true, path };
   } catch (error) {
     return { ok: false, path, error: /** @type {{ message?: string }} */ (error)?.message ?? String(error) };
@@ -221,10 +219,12 @@ export async function withCache(options, loader) {
     }
   }
   const report = await loader();
+  const shouldMerge = isPartial || Boolean(options.merge);
+  const freshExisting = shouldMerge ? readCache({ ...options, ignoreTtl: true })?.report : undefined;
   writeCache(report, {
     ...options,
-    merge: isPartial || options.merge,
-    existingReport: existingHit?.report,
+    merge: shouldMerge,
+    existingReport: freshExisting,
   });
   return { report, cached: false, ageMs: 0 };
 }

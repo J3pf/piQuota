@@ -6,9 +6,9 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { resolveAuthPaths } from "../../auth/pi-auth.js";
 import { redact } from "../../http.js";
 import { publishRecords, resolveOmarchyDir } from "../../omarchy/publish.js";
 import { buildRecords } from "../../omarchy/record.js";
@@ -46,21 +46,42 @@ function inspectNativeRecords(targetDir) {
 }
 
 /**
- * Check whether `~/.pi/agent/auth.json` (or `PI_QUOTA_AUTH_PATH`) contains a distinct
- * `anthropic` entry that Omarchy's native Claude collector does not inspect.
+ * Check whether any resolvable Pi auth store (`PI_QUOTA_AUTH_PATH`, `PI_AUTH_PATH`,
+ * `~/.pi/agent/auth.json`, or WSL stores) contains a distinct `anthropic` entry
+ * that Omarchy's native Claude collector does not inspect.
  *
  * @param {Record<string, string | undefined>} [env]
  * @returns {boolean}
  */
 function hasPiAnthropicCredential(env = process.env) {
-  try {
-    const authPath = env.PI_QUOTA_AUTH_PATH || join(env.HOME || homedir(), ".pi", "agent", "auth.json");
-    if (!existsSync(authPath)) return false;
-    const parsed = JSON.parse(readFileSync(authPath, { encoding: "utf-8", flag: "r" }));
-    return Boolean(parsed && typeof parsed === "object" && parsed.anthropic);
-  } catch {
-    return false;
+  for (const authPath of resolveAuthPaths({ env })) {
+    try {
+      if (!existsSync(authPath)) continue;
+      const parsed = JSON.parse(readFileSync(authPath, { encoding: "utf-8", flag: "r" }));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.anthropic) {
+        return true;
+      }
+    } catch {
+      // Continue inspecting remaining candidate stores.
+    }
   }
+  return false;
+}
+
+/**
+ * Parse an explicit `PI_QUOTA_OMARCHY_SKIP` override, or return null when unset.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @returns {Set<string> | null}
+ */
+function parseExplicitSkip(env) {
+  if (env.PI_QUOTA_OMARCHY_SKIP === undefined) return null;
+  return new Set(
+    String(env.PI_QUOTA_OMARCHY_SKIP)
+      .split(",")
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean),
+  );
 }
 
 /**
@@ -86,14 +107,8 @@ export function nativeFamilies(dir, env = process.env) {
  * @returns {Set<string>}
  */
 export function preSkippedFamilies(env = process.env, dir) {
-  if (env.PI_QUOTA_OMARCHY_SKIP !== undefined) {
-    return new Set(
-      String(env.PI_QUOTA_OMARCHY_SKIP)
-        .split(",")
-        .map((value) => value.trim().toLowerCase())
-        .filter(Boolean),
-    );
-  }
+  const explicit = parseExplicitSkip(env);
+  if (explicit) return explicit;
   const targetDir = dir ?? resolveOmarchyDir({ env });
   const { native, hasLimits, emptyLimits } = inspectNativeRecords(targetDir);
   const skip = new Set();
@@ -124,14 +139,8 @@ export function preSkippedFamilies(env = process.env, dir) {
  * @returns {Set<string>}
  */
 export function skippedFamilies(env, dir, providers, inspected) {
-  if (env.PI_QUOTA_OMARCHY_SKIP !== undefined) {
-    return new Set(
-      String(env.PI_QUOTA_OMARCHY_SKIP)
-        .split(",")
-        .map((value) => value.trim().toLowerCase())
-        .filter(Boolean),
-    );
-  }
+  const explicit = parseExplicitSkip(env);
+  if (explicit) return explicit;
   const skip = new Set();
   const targetDir = dir ?? resolveOmarchyDir({ env });
   const { native, hasLimits, emptyLimits } = inspected ?? inspectNativeRecords(targetDir);
@@ -150,7 +159,14 @@ export function skippedFamilies(env, dir, providers, inspected) {
 }
 
 /**
- * @param {{ load: () => Promise<import("../../engine.js").PiQuotaReport>, dir?: string, env?: Record<string, string | undefined>, quiet?: boolean, notify?: boolean }} options
+ * @param {{
+ *   load: () => Promise<import("../../engine.js").PiQuotaReport>,
+ *   dir?: string,
+ *   env?: Record<string, string | undefined>,
+ *   quiet?: boolean,
+ *   notify?: boolean,
+ *   prune?: boolean,
+ * }} options
  * @returns {Promise<number>}
  */
 export async function runOmarchyCommand(options) {
@@ -175,6 +191,7 @@ export async function runOmarchyCommand(options) {
     result = publishRecords(records, {
       dir: options.dir,
       env: options.env,
+      prune: options.prune,
       notify: options.notify ?? (!options.dir && !env.PI_QUOTA_OMARCHY_DIR),
     });
   } catch (error) {

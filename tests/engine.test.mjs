@@ -3,7 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -833,4 +833,130 @@ test("claude auto mode falls back from rejected Claude Code token to Pi when Pi 
   });
   assert.equal(pinned.byFamily.claude[0].ok, false);
   assert.equal(pinned.byFamily.claude[0].sourceKind, "claude-code");
+});
+
+test("writeCache redacts raw emails in usage.json and withCache merges against fresh disk cache", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-quota-cache-redact-merge-"));
+  const path = join(directory, "usage.json");
+  try {
+    const { fetchFn } = fullRoutes();
+    const initial = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude"],
+      now: NOW,
+      fetchFn,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    initial.providers[0].account = "private.person@example.com";
+    initial.warnings.push("claude: note for private.person@example.com");
+
+    assert.equal(writeCache(initial, { path, now: NOW }).ok, true);
+    const raw = readFileSync(path, "utf-8");
+    assert.equal(raw.includes("private.person@example.com"), false, "usage.json must redact raw emails");
+    assert.equal(raw.includes("<email>"), true);
+
+    // readCache with ignoreTtl reads even an expired cache.
+    assert.equal(readCache({ path, now: NOW + 120_000, ttlMs: 60_000 }), null);
+    const staleHit = readCache({ path, now: NOW + 120_000, ttlMs: 60_000, ignoreTtl: true });
+    assert.ok(staleHit);
+    assert.equal(staleHit.report.byFamily.claude.length, 1);
+
+    // Simulate a concurrent writer adding `antigravity` to usage.json WHILE `codex` loader is in-flight.
+    const result = await withCache(
+      { path, now: NOW + 1000, ttlMs: 60_000, families: ["codex"] },
+      async () => {
+        const concurrent = await collectQuota({
+          paths: [FIXTURE],
+          claudeCodePaths: [],
+          families: ["antigravity"],
+          now: NOW + 500,
+          fetchFn,
+          env: {},
+          stores: [],
+          allowBrowser: false,
+        });
+        writeCache(concurrent, { path, now: NOW + 500, merge: true });
+        return collectQuota({
+          paths: [FIXTURE],
+          claudeCodePaths: [],
+          families: ["codex"],
+          now: NOW + 1000,
+          fetchFn,
+          env: {},
+          stores: [],
+          allowBrowser: false,
+        });
+      },
+    );
+    assert.deepEqual(result.report.providers.map((p) => p.family), ["codex"]);
+
+    const merged = readCache({ path, now: NOW + 1000, ttlMs: 60_000 });
+    assert.ok(merged);
+    assert.deepEqual(
+      Object.keys(merged.report.byFamily).sort(),
+      ["antigravity", "claude", "codex"],
+      "withCache must re-read disk after loader finishes so concurrent writes are not clobbered",
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("collectQuota leaves stale Claude .oauth_refresh.lock untouched by default and cleans only with PI_QUOTA_RECOVER_STALE_LOCK=1", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-stale-lock-"));
+  const usersRoot = join(home, "no-windows-profiles");
+  try {
+    const claudeDir = join(home, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(
+      join(claudeDir, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: { accessToken: "sk-ant-oat01-FAKE-lock", expiresAt: NOW + 3_600_000, subscriptionType: "pro" },
+      }),
+    );
+    const lockDir = join(claudeDir, ".oauth_refresh.lock");
+    mkdirSync(lockDir, { recursive: true });
+    const staleDate = new Date(NOW - 300_000);
+    utimesSync(lockDir, staleDate, staleDate);
+
+    const { fetchFn } = fullRoutes();
+    const defaultReport = await collectQuota({
+      paths: [FIXTURE],
+      now: NOW,
+      fetchFn,
+      families: ["claude"],
+      env: {},
+      home,
+      usersRoot,
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(existsSync(lockDir), true, "default run must remain read-only and keep stale lock untouched");
+    assert.ok(
+      defaultReport.warnings.some((w) => /detected abandoned OAuth refresh lock.*PI_QUOTA_RECOVER_STALE_LOCK=1/.test(w)),
+      "default run warns with opt-in recovery instruction",
+    );
+
+    const optInReport = await collectQuota({
+      paths: [FIXTURE],
+      now: NOW,
+      fetchFn,
+      families: ["claude"],
+      env: { PI_QUOTA_RECOVER_STALE_LOCK: "1" },
+      home,
+      usersRoot,
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(existsSync(lockDir), false, "opt-in PI_QUOTA_RECOVER_STALE_LOCK=1 removes stale lock");
+    assert.ok(
+      optInReport.warnings.some((w) => /removed abandoned OAuth refresh lock/.test(w)),
+      "opt-in recovery reports lock removal",
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

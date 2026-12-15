@@ -369,3 +369,24 @@ test("an agy CLI antigravity result names the CLI it actually read", () => {
   assert.equal(rendered.includes("Antigravity (Pi)"), false, "there is no Pi entry to point the user at");
 });
 
+test("renderPanel applies ANSI warn color (\\u001b[33m) to error lines", async () => {
+  const { ansiPalette } = await import("../src/render/theme.js");
+  const ansiPaint = ansiPalette({ color: true });
+  const lines = renderPanel(
+    [
+      providerFixture({
+        ok: false,
+        windows: [],
+        error: "upstream request failed: HTTP 503 service temporarily unavailable for a long enough message to wrap cleanly",
+      }),
+    ],
+    ansiPaint,
+    { generatedAt: "2030-01-01T00:00:00.000Z", maxWidth: 64 },
+  );
+  const errorLines = lines.filter((line) => line.includes("upstream request failed") || line.includes("wrap cleanly"));
+  assert.ok(errorLines.length >= 2, "expected wrapped error lines");
+  for (const line of errorLines) {
+    assert.equal(line.includes("\u001b[33m"), true, `expected ANSI warn escape in error line: ${JSON.stringify(line)}`);
+  }
+});
+

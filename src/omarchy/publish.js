@@ -8,16 +8,18 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { writeFileAtomically } from "../fs-utils.js";
 import { isPiRecordId, RECORD_PREFIX } from "./record.js";
 
 /**
  * `PI_QUOTA_OMARCHY_DIR` wins; otherwise Omarchy's own location under
- * `$XDG_STATE_HOME` (default `~/.local/state`).
+ * `$XDG_STATE_HOME` (default `~/.local/state`). An explicit `options.home`
+ * takes precedence over ambient `process.env.XDG_STATE_HOME`.
  *
  * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
  * @returns {string}
@@ -25,7 +27,10 @@ import { isPiRecordId, RECORD_PREFIX } from "./record.js";
 export function resolveOmarchyDir(options = {}) {
   const env = options.env ?? process.env;
   if (env.PI_QUOTA_OMARCHY_DIR) return env.PI_QUOTA_OMARCHY_DIR;
-  const state = env.XDG_STATE_HOME || join(options.home ?? homedir(), ".local", "state");
+  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
+  const state =
+    explicitXdg ||
+    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(homedir(), ".local", "state"));
   return join(state, "omarchy", "agents", "usage");
 }
 
@@ -68,16 +73,9 @@ function writeRecord(dir, id, record) {
       }
     } catch {}
   }
-  // The temp name does not end in `.json`, so Omarchy's `*.json` watcher never
-  // sees a half-written file.
-  const temp = join(dir, `.${id}.${process.pid}.${Date.now()}.tmp`);
-  try {
-    writeFileSync(temp, content, { mode: 0o644 });
-    renameSync(temp, target);
-  } catch (error) {
-    rmSync(temp, { force: true });
-    throw error;
-  }
+  // The dot-prefixed temp name does not end in `.json`, so Omarchy's `*.json`
+  // watcher never sees a half-written file.
+  writeFileAtomically(target, content, { mode: 0o644, dirMode: 0o755, dotfile: true });
   return { path: target, created: !existed };
 }
 
@@ -114,7 +112,6 @@ function loadBundledSvgAssets() {
  * @returns {boolean} Whether the file was written.
  */
 function writeBufferIfChanged(srcBuf, dstPath) {
-  const tempPath = join(dirname(dstPath), `.${basename(dstPath)}.${process.pid}.${Date.now()}.tmp`);
   try {
     try {
       const dstStat = statSync(dstPath);
@@ -123,13 +120,9 @@ function writeBufferIfChanged(srcBuf, dstPath) {
         if (srcBuf.equals(dstBuf)) return false;
       }
     } catch {}
-    writeFileSync(tempPath, srcBuf, { mode: 0o644 });
-    renameSync(tempPath, dstPath);
+    writeFileAtomically(dstPath, srcBuf, { mode: 0o644, dirMode: 0o755, dotfile: true });
     return true;
   } catch {
-    try {
-      rmSync(tempPath, { force: true });
-    } catch {}
     return false;
   }
 }
@@ -164,7 +157,8 @@ export function syncOmarchyAssets(options = {}) {
       for (const { file, buf } of svgAssets) {
         const dstPath = join(targetAssetsDir, file);
         const piDstPath = join(targetAssetsDir, `pi-${file}`);
-        if (writeBufferIfChanged(buf, dstPath)) copied.push(dstPath);
+        // Non-prefixed SVGs are strictly additive-only so Omarchy's own plugin icons are never overwritten.
+        if (!existsSync(dstPath) && writeBufferIfChanged(buf, dstPath)) copied.push(dstPath);
         if (writeBufferIfChanged(buf, piDstPath)) copied.push(piDstPath);
       }
     }
@@ -189,14 +183,22 @@ function notifyOmarchyShell() {
 }
 
 /**
- * Write the given records and remove stale `pi-*.json` files whose provider is
- * no longer present.
+ * Write the given records and optionally remove stale `pi-*.json` files whose
+ * provider is no longer present.
  *
  * @param {Array<{ id: string, record: Record<string, unknown> }>} records
- * @param {{ dir?: string, env?: Record<string, string | undefined>, home?: string, notify?: boolean, notifyFn?: (info: { dir: string, created: string[], removed: string[] }) => void }} [options]
+ * @param {{
+ *   dir?: string,
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   prune?: boolean,
+ *   notify?: boolean,
+ *   notifyFn?: (info: { dir: string, created: string[], removed: string[] }) => void,
+ * }} [options]
  * @returns {{ dir: string, written: string[], created: string[], removed: string[] }}
  */
 export function publishRecords(records, options = {}) {
+  const env = options.env ?? process.env;
   const dir = options.dir ?? resolveOmarchyDir(options);
   mkdirSync(dir, { recursive: true });
 
@@ -209,16 +211,21 @@ export function publishRecords(records, options = {}) {
     if (outcome.created) created.push(outcome.path);
   }
 
-  const keep = new Set(records.map(({ id }) => `${id}.json`));
   const removed = [];
-  for (const name of readdirSync(dir)) {
-    if (!name.startsWith(RECORD_PREFIX) || !name.endsWith(".json")) continue;
-    if (!isPiRecordId(name.slice(0, -".json".length)) || keep.has(name)) continue;
-    rmSync(join(dir, name), { force: true });
-    removed.push(join(dir, name));
+  if (options.prune !== false) {
+    const keep = new Set(records.map(({ id }) => `${id}.json`));
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(RECORD_PREFIX) || !name.endsWith(".json")) continue;
+      if (!isPiRecordId(name.slice(0, -".json".length)) || keep.has(name)) continue;
+      rmSync(join(dir, name), { force: true });
+      removed.push(join(dir, name));
+    }
   }
 
-  syncOmarchyAssets(options);
+  const redirectedWithoutHome = Boolean((options.dir || env.PI_QUOTA_OMARCHY_DIR) && !options.home);
+  if (!redirectedWithoutHome) {
+    syncOmarchyAssets(options);
+  }
 
   if (created.length > 0 || removed.length > 0) {
     if (typeof options.notifyFn === "function") {

@@ -3,7 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -187,4 +187,86 @@ test("carrying a snapshot never reorders the providers", () => {
   const viaLastGood = mergeLastGood(next, { path: join(dir, "last-good.json"), now: NOW + 60_000 });
   assert.deepEqual(viaLastGood.report.providers.map((p) => p.family), ["claude", "codex", "opencode-go"]);
   assert.deepEqual(viaLastGood.restored, ["claude"]);
+});
+
+test("multi-account family restores transiently failing account 1 while preserving healthy account 2", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-multi-acct-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const acc1Healthy = provider({
+      family: "codex",
+      account: "acct_1111…",
+      source: "/store/a/auth.json",
+      windows: [{ id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, windowSeconds: 18000, note: null }],
+    });
+    const acc2Healthy = provider({
+      family: "codex",
+      account: "acct_2222…",
+      source: "/store/b/auth.json",
+      windows: [{ id: "5h", label: "5h window", usedPercent: 40, remainingPercent: 60, resetsAt: null, resetsInSec: 3600, windowSeconds: 18000, note: null }],
+    });
+
+    const first = mergeLastGood(
+      { ...report([acc1Healthy, acc2Healthy]), byFamily: { codex: [acc1Healthy, acc2Healthy] } },
+      { path, now: baseNow },
+    );
+    assert.deepEqual(first.saved, ["codex"]);
+
+    // On the next poll, account 1 fails transiently while account 2 returns fresh live data (25% used).
+    const acc1Throttled = provider({
+      family: "codex",
+      account: "acct_1111…",
+      source: "/store/a/auth.json",
+      ok: false,
+      windows: [],
+      error: "rate limited (HTTP 429)",
+    });
+    const acc2Fresh = provider({
+      family: "codex",
+      account: "acct_2222…",
+      source: "/store/b/auth.json",
+      updatedAt: new Date(baseNow + 120_000).toISOString(),
+      windows: [{ id: "5h", label: "5h window", usedPercent: 25, remainingPercent: 75, resetsAt: null, resetsInSec: 3000, windowSeconds: 18000, note: null }],
+    });
+
+    const second = mergeLastGood(
+      { ...report([acc1Throttled, acc2Fresh]), byFamily: { codex: [acc1Throttled, acc2Fresh] } },
+      { path, now: baseNow + 120_000 },
+    );
+
+    assert.deepEqual(second.restored, ["codex"]);
+    assert.equal(second.report.providers.length, 2);
+    assert.equal(second.report.byFamily.codex.length, 2);
+    assert.equal(second.report.providers[0].account, "acct_1111…");
+    assert.equal(second.report.providers[0].windows[0].remainingPercent, 90, "account 1 restores its cached snapshot");
+    assert.match(second.report.providers[0].note ?? "", /last known values, 2 min old/);
+    assert.equal(second.report.providers[1].account, "acct_2222…");
+    assert.equal(second.report.providers[1].windows[0].remainingPercent, 75, "healthy account 2 keeps its live data");
+    assert.equal(second.report.providers[1].note, undefined, "healthy account 2 is not stamped with stale note");
+    assert.deepEqual(second.report.providers, second.report.byFamily.codex, "providers stays 100% consistent with byFamily");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("persisted last-good.json redacts raw emails while preserving non-email identifiers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-redact-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const withEmail = provider({ family: "claude", label: "Claude (Pi)", account: "secret.user@example.com" });
+    const withId = provider({ family: "codex", label: "Codex (Pi)", account: "acct_9999…" });
+    mergeLastGood(
+      { ...report([withEmail, withId]), byFamily: { claude: [withEmail], codex: [withId] } },
+      { path, now: baseNow },
+    );
+
+    const raw = readFileSync(path, "utf-8");
+    assert.equal(raw.includes("secret.user@example.com"), false, "last-good.json must never persist raw email addresses");
+    assert.equal(raw.includes("<email>"), true);
+    assert.equal(raw.includes("acct_9999…"), true, "non-email identifiers remain intact");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

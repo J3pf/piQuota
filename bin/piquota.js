@@ -12,7 +12,9 @@
  *                                the rail slot gentle-pi needs to paint the quota card
  */
 
-import { clearCache, readCache, withCache } from "../src/cache.js";
+import { readFileSync } from "node:fs";
+
+import { clearCache, mergeReportIntoCache, readCache, withCache } from "../src/cache.js";
 import { parseArgs } from "../src/cli/args.js";
 import { runAuthCommand } from "../src/cli/commands/auth.js";
 import { runGentlePiCommand } from "../src/cli/commands/gentle-pi.js";
@@ -21,11 +23,12 @@ import { explainLines, resolveFamilies } from "../src/cli/explain.js";
 import { err, out } from "../src/cli/output.js";
 import { collectQuota, enabledFamilies } from "../src/engine.js";
 import { redact } from "../src/http.js";
+import { sanitizeReportForExport } from "../src/model.js";
 import { mergeLastGood } from "../src/sticky.js";
 import { renderBoxWidget, renderCompact, renderPanel, renderStatusLine } from "../src/render/panel.js";
 import { ansiPalette } from "../src/render/theme.js";
 
-const VERSION = "0.14.0";
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version;
 
 const HELP = `piquota ${VERSION} — read-only quota from Pi's provider credentials
 
@@ -40,6 +43,7 @@ Quota:
   --compact, -c      One line per provider
   --status           Single line with rings
   --box              Compact right-aligned 5-row box widget
+  --sync-omarchy     Also publish Omarchy pi-*.json records in the same run
   --no-color         Disable ANSI colors
   --no-cache         Skip the local cache
   --force            Ignore a still-fresh cache entry
@@ -115,14 +119,13 @@ async function main() {
 
   if (command === "omarchy") {
     const preSkip = preSkippedFamilies(process.env);
-    const omarchyFamilies =
-      preSkip.size > 0 ? enabledFamilies({ env: process.env }).filter((f) => !preSkip.has(f)) : undefined;
+    const excludeFamilies = preSkip.size > 0 ? preSkip : undefined;
     const load = async () => {
       const loadFresh = () =>
-        collectQuota({ families: omarchyFamilies, timeoutMs: args.timeoutMs, refresh, force: args.force });
+        collectQuota({ excludeFamilies, timeoutMs: args.timeoutMs, refresh, force: args.force });
       const fresh = args.noCache
         ? await loadFresh()
-        : (await withCache({ ttlMs: args.ttlMs, force: args.force, families: omarchyFamilies }, loadFresh)).report;
+        : (await withCache({ ttlMs: args.ttlMs, force: args.force, merge: Boolean(excludeFamilies) }, loadFresh)).report;
       return mergeLastGood(fresh, {}).report;
     };
     return runOmarchyCommand({ load });
@@ -146,6 +149,9 @@ async function main() {
   const requestedFamilies = families.length > 0 ? selected : undefined;
   const load = () => collectQuota({ families: requestedFamilies, explicit, timeoutMs: args.timeoutMs, refresh, force: args.force });
 
+  const preExistingCache =
+    args.syncOmarchy && requestedFamilies ? readCache({ ignoreTtl: true })?.report ?? null : null;
+
   let report;
   let cached = false;
   let ageMs = 0;
@@ -163,13 +169,18 @@ async function main() {
   if (args.syncOmarchy) {
     try {
       let mergedForOmarchy = report;
+      let prune = true;
       if (requestedFamilies) {
-        const cachedFull = readCache({})?.report;
-        if (cachedFull) {
-          mergedForOmarchy = mergeLastGood(cachedFull, {}).report;
+        if (preExistingCache) {
+          const defaultFamilies = enabledFamilies({ env: process.env });
+          const hasFullCache = defaultFamilies.every((family) => family in (preExistingCache.byFamily ?? {}));
+          mergedForOmarchy = mergeLastGood(mergeReportIntoCache(preExistingCache, report), {}).report;
+          prune = hasFullCache;
+        } else {
+          prune = false;
         }
       }
-      await runOmarchyCommand({ load: async () => mergedForOmarchy, quiet: true });
+      await runOmarchyCommand({ load: async () => mergedForOmarchy, quiet: true, prune });
     } catch {
       // Best-effort background Omarchy sync; never fail the primary CLI output.
     }
@@ -181,12 +192,12 @@ async function main() {
   const paint = ansiPalette({ color: args.color });
 
   if (args.json) {
-    out(JSON.stringify({ ...report, cache: { used: cached, ageMs } }, null, 2));
+    out(JSON.stringify({ ...sanitizeReportForExport(report), cache: { used: cached, ageMs } }, null, 2));
     return report.providers.some((provider) => provider.ok) ? 0 : 1;
   }
   if (args.status) {
     out(renderStatusLine(report.providers, paint));
-    return 0;
+    return report.providers.some((provider) => provider.ok) ? 0 : 1;
   }
   if (args.box) {
     for (const line of renderBoxWidget(report.providers, paint)) out(line);

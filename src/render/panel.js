@@ -6,8 +6,9 @@
  * can paint through its own theme.
  */
 
+import { LABEL_BY_FAMILY } from "../auth/pi-auth.js";
 import { bar, percentText, ringGlyph, thresholdKey } from "./theme.js";
-import { errorCaption, errorKind } from "../providers/error-kind.js";
+import { errorCaption, errorGlyph, errorKind } from "../providers/error-kind.js";
 import { humanDuration, humanReset, selectPrimaryWindow } from "../model.js";
 
 const FAMILY_SHORT = {
@@ -18,16 +19,6 @@ const FAMILY_SHORT = {
   copilot: "CP",
   openrouter: "OR",
   "github-actions": "GH",
-};
-
-const FAMILY_TITLE = {
-  claude: "Claude (Pi)",
-  codex: "Codex (Pi)",
-  antigravity: "Antigravity (Pi)",
-  "opencode-go": "OpenCode Go (Pi)",
-  copilot: "GitHub Copilot (Pi)",
-  openrouter: "OpenRouter (Pi)",
-  "github-actions": "GitHub Actions",
 };
 
 const MIN_WIDTH = 52;
@@ -46,23 +37,6 @@ const BOX_PADDING = 4;
 export function headlineWindow(provider) {
   const byId = (provider.windows ?? []).find((window) => window.id === provider.primaryWindowId);
   return byId ?? selectPrimaryWindow(provider.windows ?? []);
-}
-
-/** @param {string} kind @returns {string} */
-function statusGlyphForKind(kind) {
-  switch (kind) {
-    case "transient":
-      return "~";
-    case "throttle":
-      return "…";
-    case "expired":
-    case "auth":
-      return "!";
-    case "missing":
-      return "·";
-    default:
-      return "?";
-  }
 }
 
 /** @param {string} kind @returns {string} */
@@ -92,7 +66,7 @@ export function renderStatusLine(providers, paint) {
 
     if (!provider.ok) {
       const kind = errorKind(provider.error);
-      parts.push(paint(statusPaintKeyForKind(kind), `${short} ${statusGlyphForKind(kind)} ${errorCaption(provider.error)}`));
+      parts.push(paint(statusPaintKeyForKind(kind), `${short} ${errorGlyph(provider.error)} ${errorCaption(provider.error)}`));
       continue;
     }
 
@@ -181,7 +155,7 @@ function wrapPlain(text, width) {
 export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
   // The title names the source that answered: a bridge/ACP install has no Pi
   // entry, so "Antigravity (Pi)" would send the user to /login for nothing.
-  const title = provider.sourceKind === "agy-cli" ? provider.label : FAMILY_TITLE[provider.family] ?? provider.label;
+  const title = provider.sourceKind === "agy-cli" ? provider.label : LABEL_BY_FAMILY[provider.family] ?? provider.label;
   /** @type {string[]} */
   const lines = [];
 
@@ -198,8 +172,8 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
 
   if (!provider.ok) {
     const wrapped = wrapPlain(provider.error ?? "unavailable", contentWidth - 6);
-    lines.push(`  ${paint("danger", "!")} ${paint("warning", wrapped[0])}`);
-    for (const extra of wrapped.slice(1)) lines.push(`    ${paint("warning", extra)}`);
+    lines.push(`  ${paint("danger", "!")} ${paint("warn", wrapped[0])}`);
+    for (const extra of wrapped.slice(1)) lines.push(`    ${paint("warn", extra)}`);
     for (const window of provider.windows ?? []) {
       lines.push(`  ${paint("dim", window.label)} ${renderWindow(window, paint, contentWidth)}`);
     }

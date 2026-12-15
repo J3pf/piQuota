@@ -6,30 +6,40 @@
  * are passed through, because hiding them would be misleading.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
+import { writeFileAtomically } from "./fs-utils.js";
+import { redact } from "./http.js";
+import { sanitizeQuotaResultForExport } from "./model.js";
 import { isAuthFailure } from "./providers/backoff.js";
 
 /** Maximum age for a sticky / last-good snapshot before it is considered stale (4 hours). */
 export const DEFAULT_MAX_STICKY_AGE_MS = 4 * 60 * 60 * 1000;
 
 /**
- * Rebuild the provider list in the report's own order, falling back to the
- * byFamily grouping when a caller passed an inconsistent report (empty
- * `providers`).
+ * Rebuild the provider list in the report's own order, keeping multi-account
+ * families aligned 1:1 with `byFamily` and falling back to `byFamily` when a
+ * caller passed an inconsistent report (empty `providers`).
  *
  * @param {import("./engine.js").PiQuotaReport} report
- * @param {Map<string, import("./model.js").QuotaResult>} replacements
  * @param {Record<string, import("./model.js").QuotaResult[]>} byFamily
  * @returns {import("./model.js").QuotaResult[]}
  */
-function orderedProviders(report, replacements, byFamily) {
+function orderedProviders(report, byFamily) {
   if (report.providers.length === 0) {
     return Object.values(byFamily).flat();
   }
-  return report.providers.map((provider) => replacements.get(provider.family) ?? provider);
+  /** @type {Map<string, number>} */
+  const cursor = new Map();
+  return report.providers.map((provider) => {
+    const familyList = byFamily[provider.family];
+    if (!Array.isArray(familyList) || familyList.length === 0) return provider;
+    const index = cursor.get(provider.family) ?? 0;
+    cursor.set(provider.family, index + 1);
+    return familyList[index] ?? provider;
+  });
 }
 
 /**
@@ -73,8 +83,18 @@ export function resolveLastGoodPath(options = {}) {
 }
 
 /**
+ * @typedef {{ result: import("./model.js").QuotaResult, savedAt: number }} StoredAccountEntry
+ * @typedef {{
+ *   results?: import("./model.js").QuotaResult[],
+ *   result: import("./model.js").QuotaResult,
+ *   savedAt: number,
+ *   entries?: StoredAccountEntry[],
+ * }} StoredFamilyState
+ */
+
+/**
  * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
- * @returns {Record<string, { results?: import("./model.js").QuotaResult[], result: import("./model.js").QuotaResult, savedAt: number }>}
+ * @returns {Record<string, StoredFamilyState>}
  */
 export function readLastGood(options = {}) {
   try {
@@ -86,33 +106,133 @@ export function readLastGood(options = {}) {
 }
 
 /**
- * @param {Record<string, { results?: import("./model.js").QuotaResult[], result: import("./model.js").QuotaResult, savedAt: number }>} state
+ * @param {Record<string, StoredFamilyState>} state
+ * @returns {Record<string, StoredFamilyState>}
+ */
+function sanitizeLastGoodState(state) {
+  /** @type {Record<string, StoredFamilyState>} */
+  const sanitized = {};
+  for (const [family, entry] of Object.entries(state)) {
+    if (!entry || typeof entry !== "object") continue;
+    const nextResults = Array.isArray(entry.results)
+      ? entry.results.map((item) => sanitizeQuotaResultForExport(item))
+      : undefined;
+    const nextResult = entry.result ? sanitizeQuotaResultForExport(entry.result) : nextResults?.[0];
+    const nextEntries = Array.isArray(entry.entries)
+      ? entry.entries.map((item) => ({
+          result: sanitizeQuotaResultForExport(item.result),
+          savedAt: item.savedAt,
+        }))
+      : undefined;
+    sanitized[family] = {
+      ...(nextResults ? { results: nextResults } : {}),
+      result: nextResult,
+      savedAt: entry.savedAt,
+      ...(nextEntries ? { entries: nextEntries } : {}),
+    };
+  }
+  return sanitized;
+}
+
+/**
+ * @param {Record<string, StoredFamilyState>} state
  * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
  * @returns {boolean}
  */
 function writeLastGood(state, options = {}) {
   const path = resolveLastGoodPath(options);
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
   try {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: "utf-8", mode: 0o600 });
-    try {
-      chmodSync(temporary, 0o600);
-    } catch {
-      // Best-effort in environments where chmod is not supported.
-    }
-    renameSync(temporary, path);
+    writeFileAtomically(path, JSON.stringify(sanitizeLastGoodState(state), null, 2), {
+      mode: 0o600,
+      dirMode: 0o700,
+    });
     return true;
   } catch {
-    try {
-      rmSync(temporary, { force: true });
-    } catch {}
     return false;
   }
 }
 
 /**
- * Update the store from a report and restore transiently-failed families.
+ * Normalize legacy or multi-account stored family state into per-account entries.
+ *
+ * @param {StoredFamilyState | undefined} stored
+ * @returns {StoredAccountEntry[]}
+ */
+function storedEntriesFor(stored) {
+  if (!stored || typeof stored !== "object") return [];
+  if (Array.isArray(stored.entries)) {
+    return stored.entries.filter((entry) => entry && typeof entry === "object" && entry.result);
+  }
+  if (Array.isArray(stored.results)) {
+    return stored.results.filter(Boolean).map((result) => ({ result, savedAt: stored.savedAt }));
+  }
+  if (stored.result) {
+    return [{ result: stored.result, savedAt: stored.savedAt }];
+  }
+  return [];
+}
+
+/**
+ * Match a live account result to its corresponding stored snapshot within the
+ * same family without letting one account overwrite a sibling account.
+ *
+ * @param {StoredAccountEntry[]} storedEntries
+ * @param {import("./model.js").QuotaResult} fresh
+ * @param {number} index
+ * @param {Set<number>} usedIndices
+ * @returns {number} Matched index in `storedEntries`, or -1 when none matches.
+ */
+function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
+  if (storedEntries.length === 0) return -1;
+  const sanitizedAccount = typeof fresh?.account === "string" ? redact(fresh.account) : fresh?.account;
+  const hasDistinctAccount =
+    typeof sanitizedAccount === "string" &&
+    sanitizedAccount !== "" &&
+    sanitizedAccount !== "unknown" &&
+    !sanitizedAccount.includes("<email>");
+
+  if (hasDistinctAccount) {
+    const exactMatch = storedEntries.findIndex(
+      (entry, i) =>
+        !usedIndices.has(i) &&
+        entry.result?.account === sanitizedAccount &&
+        entry.result?.source === fresh.source &&
+        entry.result?.sourceKind === fresh.sourceKind,
+    );
+    if (exactMatch >= 0) return exactMatch;
+
+    const accountMatch = storedEntries.findIndex(
+      (entry, i) => !usedIndices.has(i) && entry.result?.account === sanitizedAccount,
+    );
+    if (accountMatch >= 0) return accountMatch;
+  }
+
+  if (
+    index < storedEntries.length &&
+    !usedIndices.has(index) &&
+    (!fresh?.source || !storedEntries[index].result?.source || storedEntries[index].result.source === fresh.source)
+  ) {
+    return index;
+  }
+
+  if (fresh?.source) {
+    const sourceMatch = storedEntries.findIndex(
+      (entry, i) =>
+        !usedIndices.has(i) &&
+        entry.result?.source === fresh.source &&
+        entry.result?.sourceKind === fresh.sourceKind,
+    );
+    if (sourceMatch >= 0) return sourceMatch;
+  }
+
+  if (index < storedEntries.length && !usedIndices.has(index)) {
+    return index;
+  }
+  return -1;
+}
+
+/**
+ * Update the store from a report and restore transiently-failed accounts.
  *
  * @param {import("./engine.js").PiQuotaReport} report
  * @param {{
@@ -135,74 +255,116 @@ export function mergeLastGood(report, options = {}) {
   const saved = [];
   /** @type {Record<string, import("./model.js").QuotaResult[]>} */
   const byFamily = {};
-  /** @type {Map<string, import("./model.js").QuotaResult>} */
-  const replacements = new Map();
   /** @type {string[]} */
   const warnings = [...report.warnings];
 
   let dirty = false;
   for (const [family, results] of Object.entries(report.byFamily)) {
-    const fresh = results[0];
-    if (fresh?.ok && fresh.windows.length > 0) {
-      const existing = state[family];
-      const unchangedFromCache =
-        Boolean(existing?.result?.updatedAt && existing.result.updatedAt === fresh.updatedAt) &&
-        Math.abs(now - (existing?.savedAt ?? 0)) < 60_000;
-      if (!unchangedFromCache) {
-        state[family] = { results, result: fresh, savedAt: now };
-        dirty = true;
+    const storedEntries = storedEntriesFor(state[family]);
+    /** @type {Set<number>} */
+    const usedIndices = new Set();
+    /** @type {import("./model.js").QuotaResult[]} */
+    const reconciledResults = [];
+    /** @type {StoredAccountEntry[]} */
+    const nextStoredEntries = [];
+    /** @type {number[]} */
+    const restoredAges = [];
+    let familySaved = false;
+    let familyDirty = false;
+    let staleWarningEmitted = false;
+
+    for (let index = 0; index < results.length; index += 1) {
+      const fresh = results[index];
+      const matchIndex = matchStoredEntryIndex(storedEntries, fresh, index, usedIndices);
+      const storedEntry = matchIndex >= 0 ? storedEntries[matchIndex] : undefined;
+      if (matchIndex >= 0) usedIndices.add(matchIndex);
+
+      if (fresh?.ok && (fresh.windows?.length ?? 0) > 0) {
+        const unchangedFromCache =
+          Boolean(storedEntry?.result?.updatedAt && storedEntry.result.updatedAt === fresh.updatedAt) &&
+          Math.abs(now - (storedEntry?.savedAt ?? 0)) < 60_000;
+        if (!unchangedFromCache) {
+          nextStoredEntries.push({ result: sanitizeQuotaResultForExport(fresh), savedAt: now });
+          familyDirty = true;
+          dirty = true;
+        } else if (storedEntry) {
+          nextStoredEntries.push(storedEntry);
+        }
+        familySaved = true;
+        reconciledResults.push(fresh);
+        continue;
       }
-      saved.push(family);
-      byFamily[family] = results;
-      continue;
+
+      const ageMs = storedEntry ? now - storedEntry.savedAt : Infinity;
+      const isStoredFresh = ageMs <= maxAgeMs;
+      const hasExpiredToken =
+        fresh?.expiresInMin !== null && fresh?.expiresInMin !== undefined && fresh.expiresInMin <= 0;
+      const canRestore =
+        Boolean(storedEntry?.result?.ok) &&
+        (storedEntry.result.windows?.length ?? 0) > 0 &&
+        !hasExpiredToken &&
+        !isAuthFailure(fresh?.error ?? null) &&
+        isStoredFresh &&
+        isTransientError(fresh?.error ?? null);
+
+      if (!canRestore) {
+        if (
+          !staleWarningEmitted &&
+          storedEntry?.result?.ok &&
+          !isStoredFresh &&
+          isTransientError(fresh?.error ?? null)
+        ) {
+          staleWarningEmitted = true;
+          warnings.push(
+            `${family}: discarded last known values because they are stale (${Math.round(ageMs / 60000)} min old, limit ${Math.round(maxAgeMs / 60000)} min)`,
+          );
+        }
+        reconciledResults.push(fresh);
+        if (storedEntry && isStoredFresh) {
+          nextStoredEntries.push(storedEntry);
+        }
+        continue;
+      }
+
+      const ageMinutes = Math.max(0, Math.round(ageMs / 60000));
+      const carried = {
+        ...storedEntry.result,
+        error: null,
+        note: `last known values, ${ageMinutes} min old (upstream temporarily unavailable)`,
+        windows: (storedEntry.result.windows ?? []).map((win) => {
+          if (!win.resetsAt) return win;
+          const parsedMs = Date.parse(win.resetsAt);
+          if (Number.isNaN(parsedMs)) return win;
+          return { ...win, resetsInSec: Math.max(0, Math.round((parsedMs - now) / 1000)) };
+        }),
+      };
+      restoredAges.push(ageMinutes);
+      reconciledResults.push(carried);
+      nextStoredEntries.push(storedEntry);
     }
 
-    const stored = state[family];
-    const ageMs = stored ? now - stored.savedAt : Infinity;
-    const isStoredFresh = ageMs <= maxAgeMs;
-    const hasExpiredToken = fresh?.expiresInMin !== null && fresh?.expiresInMin !== undefined && fresh.expiresInMin <= 0;
-    const canRestore =
-      stored?.result?.ok &&
-      stored.result.windows.length > 0 &&
-      !hasExpiredToken &&
-      !isAuthFailure(fresh?.error ?? null) &&
-      isStoredFresh &&
-      isTransientError(fresh?.error ?? null);
-    if (!canRestore) {
-      if (stored?.result?.ok && !isStoredFresh && isTransientError(fresh?.error ?? null)) {
-        warnings.push(
-          `${family}: discarded last known values because they are stale (${Math.round(ageMs / 60000)} min old, limit ${Math.round(maxAgeMs / 60000)} min)`,
-        );
-      }
-      byFamily[family] = results;
-      continue;
+    if (familySaved) saved.push(family);
+    if (restoredAges.length > 0) {
+      restored.push(family);
+      warnings.push(
+        `${family}: showing the last known values (${Math.max(...restoredAges)} min old) because the upstream call failed transiently`,
+      );
     }
-
-    const ageMinutes = Math.max(0, Math.round((now - stored.savedAt) / 60000));
-    const storedList = stored.results || (stored.result ? [stored.result] : []);
-    const carriedList = storedList.map((item) => ({
-      ...item,
-      error: null,
-      note: `last known values, ${ageMinutes} min old (upstream temporarily unavailable)`,
-      windows: (item.windows ?? []).map((win) => {
-        if (!win.resetsAt) return win;
-        const parsedMs = Date.parse(win.resetsAt);
-        if (Number.isNaN(parsedMs)) return win;
-        return { ...win, resetsInSec: Math.max(0, Math.round((parsedMs - now) / 1000)) };
-      }),
-    }));
-    restored.push(family);
-    warnings.push(
-      `${family}: showing the last known values (${ageMinutes} min old) because the upstream call failed transiently`,
-    );
-    byFamily[family] = carriedList;
-    if (carriedList[0]) replacements.set(family, carriedList[0]);
+    if (familyDirty && nextStoredEntries.length > 0) {
+      state[family] = {
+        results: nextStoredEntries.map((entry) => entry.result),
+        result: nextStoredEntries[0].result,
+        savedAt: Math.max(...nextStoredEntries.map((entry) => entry.savedAt)),
+        entries: nextStoredEntries,
+      };
+    }
+    byFamily[family] = reconciledResults;
   }
 
   if (dirty) writeLastGood(state, options);
 
-  // Same reason as above: keep the canonical order.
-  const providers = orderedProviders(report, replacements, byFamily);
+  // Keep canonical provider order and 1:1 alignment with byFamily.
+  const providers = orderedProviders(report, byFamily);
 
   return {
     report: { ...report, providers, byFamily, warnings },
