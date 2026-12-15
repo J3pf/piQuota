@@ -10,11 +10,12 @@
  *   3. a local browser's cookie store, read read-only (see src/browser/cookies.js).
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { discoverCookieStores, findCookiesInStore } from "../browser/cookies.js";
+import { discoverCookieStores, findCookiesInStore, isSqliteAvailable } from "../browser/cookies.js";
 import { findRecentWorkspaceIds } from "../browser/history.js";
 import { redact, requestJson } from "../http.js";
 import { parseGoDashboard, parseGoMeters, findWorkspaceIds } from "./dashboard.js";
@@ -33,7 +34,10 @@ const USER_AGENT =
  */
 export function configPaths(options = {}) {
   const env = options.env ?? process.env;
-  const base = join(env.XDG_CONFIG_HOME || join(options.home ?? homedir(), ".config"), "pi-quota");
+  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_CONFIG_HOME : undefined;
+  const configRoot =
+    explicitXdg || (options.home ? join(options.home, ".config") : (env.XDG_CONFIG_HOME || join(homedir(), ".config")));
+  const base = join(configRoot, "pi-quota");
   return {
     path: join(base, "opencode-cookie"),
     workspacePath: join(base, "opencode-workspace"),
@@ -59,10 +63,10 @@ function readTrimmed(path) {
  * @returns {{ ok: boolean, error?: string }}
  */
 export function writeSecretFile(path, value) {
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const temporary = `${path}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(temporary, value.trim() + "\n", { encoding: "utf-8", mode: 0o600 });
+    writeFileSync(temporary, value.trim() + "\n", { encoding: "utf-8", mode: 0o600, flag: "wx" });
     try {
       chmodSync(temporary, 0o600);
     } catch {
@@ -114,19 +118,26 @@ export function resolveCookie(options = {}) {
   }
 
   const stores = options.stores ?? discoverCookieStores(options);
-  let lastHit = null;
+  const sqliteAvailable = isSqliteAvailable();
+  let readableScanned = 0;
+  let encryptedSeen = false;
+  let sqliteUnavailable = false;
   let partialMatch = null;
   for (const store of stores) {
     if (store.readability === "encrypted") {
-      lastHit = { found: false, candidates: 0, encryptedOnly: true };
+      encryptedSeen = true;
       continue;
     }
+    if (!sqliteAvailable) {
+      sqliteUnavailable = true;
+      continue;
+    }
+    readableScanned += 1;
     const hits = findCookiesInStore(store, {
       host: OPENCODE_COOKIE_HOST,
       names: OPENCODE_COOKIE_NAMES,
       secretTool: options.secretTool,
     });
-    lastHit = { found: Object.keys(hits).length > 0, candidates: 1, encryptedOnly: false };
     if (hits[OPENCODE_COOKIE_NAME] && hits["__Host-console_session"]) {
       return {
         found: true,
@@ -152,17 +163,19 @@ export function resolveCookie(options = {}) {
   }
   if (partialMatch) return partialMatch;
 
-  const hit = lastHit ?? { encryptedOnly: false, candidates: 0 };
+  const encryptedOnly = readableScanned === 0 && !sqliteUnavailable && encryptedSeen;
   return {
     found: false,
     origin: null,
     detail:
       stores.length === 0
         ? "no browser cookie store found"
-        : hit.encryptedOnly
-          ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
-          : `no "${OPENCODE_COOKIE_NAMES.join("\" or \"")}" cookie for ${OPENCODE_COOKIE_HOST} in ${hit.candidates} readable store(s)`,
-    encryptedOnly: hit.encryptedOnly,
+        : readableScanned === 0 && sqliteUnavailable
+          ? "node:sqlite requires Node >= 22.5"
+          : encryptedOnly
+            ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
+            : `no "${OPENCODE_COOKIE_NAMES.join("\" or \"")}" cookie for ${OPENCODE_COOKIE_HOST} in ${readableScanned} readable store(s)`,
+    encryptedOnly,
     storeCount: stores.length,
   };
 }
@@ -503,5 +516,3 @@ export async function readGoPlan(options = {}) {
     error: null,
   };
 }
-
-export { fetchPage as fetchOpenCodePage, requestJson };

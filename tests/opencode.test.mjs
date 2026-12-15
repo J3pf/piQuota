@@ -3,16 +3,32 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createCipheriv, pbkdf2Sync } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { findWorkspaceIds, htmlToText, parseGoDashboard, parseGoMeters, parsePercent, parseResetSeconds } from "../src/opencode/dashboard.js";
-import { decryptLinuxChromiumCookie, discoverCookieStores, findCookie, readFirefoxCookies } from "../src/browser/cookies.js";
+import { decryptLinuxChromiumCookie, discoverCookieStores, findCookie, findCookiesInStore, firefoxRoots, readFirefoxCookies } from "../src/browser/cookies.js";
+import { extractWorkspaceIds, findRecentWorkspaceIds, pathOnly, readVisitedUrls } from "../src/browser/history.js";
 import { configPaths, fetchGoStatusApi, resolveCookie, toCookieHeader, writeSecretFile } from "../src/opencode/session.js";
+import { fetchQuota as fetchOpenCodeGo } from "../src/providers/opencode-go.js";
+import { isThrottled } from "../src/providers/backoff.js";
+import { errorKind } from "../src/providers/error-kind.js";
+import { isTransientError } from "../src/sticky.js";
+
+const require = createRequire(import.meta.url);
+const DatabaseSync = (() => {
+  try {
+    return require("node:sqlite").DatabaseSync ?? null;
+  } catch {
+    return null;
+  }
+})();
+const SQLITE_SKIP = DatabaseSync ? false : "node:sqlite requires Node >= 22.5";
 
 const NOW = 1_800_000_000_000;
 
@@ -34,7 +50,7 @@ test("Linux Chromium cookies decrypt v10 peanuts and v11 keyring payloads", () =
   assert.equal(decryptLinuxChromiumCookie(v11, { app: "chromium", password: "" }), null);
 });
 
-test("Linux Chromium v11 lookup resolves Safe Storage through Secret Service", () => {
+test("Linux Chromium v11 lookup resolves Safe Storage through Secret Service", { skip: SQLITE_SKIP }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-chromium-v11-"));
   const db = join(dir, "Cookies");
   const writer = new DatabaseSync(db);
@@ -62,13 +78,13 @@ test("Linux Chromium v11 lookup resolves Safe Storage through Secret Service", (
   ]);
 });
 
-test("resolveCookie combines __Host-console_session and auth cookies when both are present in the same store", () => {
+test("resolveCookie combines __Host-console_session and auth cookies when both are present in the same store", { skip: SQLITE_SKIP }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-multi-cookie-"));
   const db = join(dir, "Cookies");
   const writer = new DatabaseSync(db);
   writer.exec("create table cookies (host_key text, name text, value text, encrypted_value blob, path text)");
   writer.prepare("insert into cookies values (?, ?, ?, ?, ?)").run(".opencode.ai", "auth", "auth-token-val", null, "/");
-  writer.prepare("insert into cookies values (?, ?, ?, ?, ?)").run(".opencode.ai", "__Host-console_session", "session-val", null, "/");
+  writer.prepare("insert into cookies values (?, ?, ?, ?, ?)").run("opencode.ai", "__Host-console_session", "session-val", null, "/");
   writer.close();
 
   const store = { browser: "chromium", path: db, profile: "linux:Microsoft Edge/Default", readability: "plaintext" };
@@ -77,7 +93,7 @@ test("resolveCookie combines __Host-console_session and auth cookies when both a
   assert.equal(res.value, "__Host-console_session=session-val; auth=auth-token-val");
 });
 
-test("Linux Chromium discovery reports unreadable v11 stores and marks resolvable stores plaintext", () => {
+test("Linux Chromium discovery reports unreadable v11 stores and marks resolvable stores plaintext", { skip: SQLITE_SKIP }, () => {
   const home = mkdtempSync(join(tmpdir(), "pi-quota-linux-v11-"));
   const config = join(home, "xdg");
   const db = join(config, "chromium", "Default", "Network", "Cookies");
@@ -101,7 +117,7 @@ test("Linux Chromium discovery reports unreadable v11 stores and marks resolvabl
   assert.equal(available.readability, "plaintext");
 });
 
-test("Linux Chromium cookie lookup decrypts encrypted rows from a copied database", () => {
+test("Linux Chromium cookie lookup decrypts encrypted rows from a copied database", { skip: SQLITE_SKIP }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-chromium-"));
   const db = join(dir, "Cookies");
   const writer = new DatabaseSync(db);
@@ -339,7 +355,7 @@ test("macOS Firefox profile discovery resolves ~/Library/Application Support/Fir
   assert.equal(stores[0].path, join(profileDir, "cookies.sqlite"));
 });
 
-test("the Firefox reader works on a copied database and is read-only", () => {
+test("the Firefox reader works on a copied database and is read-only", { skip: SQLITE_SKIP }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-ff-"));
   const db = join(dir, "cookies.sqlite");
   const writer = new DatabaseSync(db);
@@ -365,9 +381,7 @@ test("a malformed browser database does not break the lookup", () => {
   assert.deepEqual(readFirefoxCookies(db, { hostLike: "%" }), []);
 });
 
-test("workspace ids are recovered from browser history, newest first", async () => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { extractWorkspaceIds, findRecentWorkspaceIds, pathOnly, readVisitedUrls } = await import("../src/browser/history.js");
+test("workspace ids are recovered from browser history, newest first", { skip: SQLITE_SKIP }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-places-"));
   const db = join(dir, "places.sqlite");
   const writer = new DatabaseSync(db);
@@ -519,4 +533,273 @@ test("readGoPlan sends already-formatted Cookie header without double-prefixing 
   const ssrCall = seenCookieHeaders.find((entry) => entry.url.endsWith("/go"));
   assert.ok(ssrCall);
   assert.equal(ssrCall.cookie, "__Host-console_session=sess_1; auth=Fe26.2*1*abc");
+});
+
+test("cookie host boundary rejects lookalike hosts and dot-prefixed __Host- cookies", { skip: SQLITE_SKIP }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-host-boundary-"));
+
+  // Firefox database with lookalikes and an invalid dot-prefixed __Host- cookie.
+  const ffDb = join(dir, "cookies.sqlite");
+  const ffWriter = new DatabaseSync(ffDb);
+  ffWriter.exec("create table moz_cookies (host text, name text, value text, path text)");
+  const ffInsert = ffWriter.prepare("insert into moz_cookies values (?, ?, ?, ?)");
+  ffInsert.run("opencode.ai.evil.com", "auth", "evil-suffix", "/");
+  ffInsert.run("staging-opencode.ai", "auth", "evil-prefix", "/");
+  ffInsert.run(".opencode.ai", "__Host-console_session", "dot-prefixed-host-cookie", "/");
+  ffWriter.close();
+
+  const ffStore = { browser: "firefox", path: ffDb, profile: "linux:default", readability: "plaintext" };
+  assert.equal(findCookie({ host: "opencode.ai", name: "auth", stores: [ffStore] }).found, false);
+  assert.equal(findCookie({ host: "opencode.ai", name: "__Host-console_session", stores: [ffStore] }).found, false);
+  assert.deepEqual(
+    findCookiesInStore(ffStore, { host: "opencode.ai", names: ["__Host-console_session", "auth"] }),
+    {},
+  );
+
+  // Add legitimate cookies and verify only they match.
+  const ffWriter2 = new DatabaseSync(ffDb);
+  ffWriter2.prepare("insert into moz_cookies values (?, ?, ?, ?)").run(".opencode.ai", "auth", "legit-auth", "/");
+  ffWriter2.prepare("insert into moz_cookies values (?, ?, ?, ?)").run("opencode.ai", "__Host-console_session", "legit-host", "/");
+  ffWriter2.close();
+
+  assert.equal(findCookie({ host: "opencode.ai", name: "auth", stores: [ffStore] }).value, "legit-auth");
+  assert.equal(findCookie({ host: "opencode.ai", name: "__Host-console_session", stores: [ffStore] }).value, "legit-host");
+  assert.deepEqual(
+    findCookiesInStore(ffStore, { host: "opencode.ai", names: ["__Host-console_session", "auth"] }),
+    { auth: "legit-auth", "__Host-console_session": "legit-host" },
+  );
+
+  // Chromium database with the same boundary checks.
+  const chDb = join(dir, "Cookies");
+  const chWriter = new DatabaseSync(chDb);
+  chWriter.exec("create table cookies (host_key text, name text, value text, encrypted_value blob, path text)");
+  const chInsert = chWriter.prepare("insert into cookies values (?, ?, ?, ?, ?)");
+  chInsert.run("opencode.ai.evil.com", "auth", "evil-suffix", null, "/");
+  chInsert.run("staging-opencode.ai", "auth", "evil-prefix", null, "/");
+  chInsert.run(".opencode.ai", "__Host-console_session", "dot-prefixed-host-cookie", null, "/");
+  chWriter.close();
+
+  const chStore = { browser: "chromium", path: chDb, profile: "linux:Chromium/Default", readability: "plaintext" };
+  assert.equal(findCookie({ host: "opencode.ai", name: "auth", stores: [chStore] }).found, false);
+  assert.equal(findCookie({ host: "opencode.ai", name: "__Host-console_session", stores: [chStore] }).found, false);
+  assert.deepEqual(
+    findCookiesInStore(chStore, { host: "opencode.ai", names: ["__Host-console_session", "auth"] }),
+    {},
+  );
+});
+
+test("extractWorkspaceIds enforces exact opencode.ai hostname", () => {
+  const ids = extractWorkspaceIds([
+    "https://opencode.ai.evil.com/workspace/wrk_evil_suffix",
+    "https://staging-opencode.ai/workspace/wrk_evil_prefix",
+    "https://evil.com/console/wrk_evil_other",
+    "not-a-valid-url/workspace/wrk_invalid",
+    "https://opencode.ai/workspace/wrk_good",
+    "https://opencode.ai/console/wrk_good_console",
+  ]);
+  assert.deepEqual(ids, ["wrk_good", "wrk_good_console"]);
+});
+
+test("firefoxRoots honors custom usersRoot even when default Windows mount is absent", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-ff-usersroot-"));
+  const usersRoot = join(home, "fake-mnt-c-users");
+  const ffRoot = join(usersRoot, "Alice", "AppData", "Roaming", "Mozilla", "Firefox");
+  mkdirSync(ffRoot, { recursive: true });
+  writeFileSync(join(ffRoot, "profiles.ini"), "[Profile0]\nPath=Profiles/default\nIsRelative=1\nDefault=1\n");
+
+  const roots = firefoxRoots({ home, usersRoot, platform: "linux", env: {} });
+  assert.equal(roots.includes(ffRoot), true);
+});
+
+test("options.home takes precedence over ambient process.env.XDG_CONFIG_HOME", () => {
+  const previous = process.env.XDG_CONFIG_HOME;
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-home-pref-"));
+  try {
+    process.env.XDG_CONFIG_HOME = "/ambient/xdg-config";
+    const paths = configPaths({ home });
+    assert.equal(paths.path, join(home, ".config", "pi-quota", "opencode-cookie"));
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previous;
+  }
+});
+
+test("htmlToText and parseGoDashboard handle out-of-range numeric HTML entities without throwing", () => {
+  assert.equal(htmlToText("<span>&#99999999; &#x110000; &#65; &#x42;</span>"), "&#99999999; &#x110000; A B");
+
+  const html = `
+    <div data-slot="usage-item">
+      <span data-slot="usage-label">5-hour Usage &#99999999;</span>
+      <span data-slot="usage-value">25% &#x110000;</span>
+      <span data-slot="reset-time">Resets in 1 hour</span>
+    </div>`;
+  const parsed = parseGoDashboard(html, { now: NOW });
+  assert.equal(parsed.windows.length, 1);
+  assert.equal(parsed.windows[0].id, "5h");
+  assert.equal(parsed.windows[0].usedPercent, 25);
+});
+
+test("opencode-go preserves HTTP 429 and 503 errors from /zen/go/v1/usage when no cookie fallback exists", async () => {
+  const credential = {
+    provider: "opencode-go",
+    family: "opencode-go",
+    label: "OpenCode Go (Pi)",
+    source: "/tmp/auth.json",
+    identity: "user",
+    key: "sk-FAKE-opencode",
+    kind: "api_key",
+  };
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-oc-upstream-"));
+
+  const res429 = await fetchOpenCodeGo(credential, {
+    now: NOW,
+    home,
+    env: {},
+    stores: [],
+    allowBrowser: false,
+    fetchFn: async () => new Response("rate limited", { status: 429, headers: { "retry-after": "45" } }),
+  });
+  assert.equal(res429.ok, false);
+  assert.equal(res429.updatedAt, new Date(NOW).toISOString());
+  assert.match(res429.error ?? "", /429/);
+  assert.doesNotMatch(res429.error ?? "", /no auth cookie/i);
+  assert.equal(isThrottled(res429.error), true);
+  assert.equal(isTransientError(res429.error), true);
+  assert.equal(errorKind(res429.error), "throttle");
+
+  const res503 = await fetchOpenCodeGo(credential, {
+    now: NOW,
+    home,
+    env: {},
+    stores: [],
+    allowBrowser: false,
+    fetchFn: async () => new Response("service unavailable", { status: 503 }),
+  });
+  assert.equal(res503.ok, false);
+  assert.equal(res503.updatedAt, new Date(NOW).toISOString());
+  assert.match(res503.error ?? "", /503/);
+  assert.doesNotMatch(res503.error ?? "", /no auth cookie/i);
+  assert.equal(isTransientError(res503.error), true);
+  assert.equal(errorKind(res503.error), "transient");
+});
+
+test("opencode-go reads API key from XDG_DATA_HOME/opencode/auth.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-oc-xdg-data-"));
+  const xdgData = join(dir, "xdg-data");
+  const authDir = join(xdgData, "opencode");
+  mkdirSync(authDir, { recursive: true });
+  writeFileSync(join(authDir, "auth.json"), JSON.stringify({ "opencode-go": { key: "sk-from-xdg-data" } }));
+
+  let authHeader = null;
+  const result = await fetchOpenCodeGo(
+    {
+      provider: "opencode-go",
+      family: "opencode-go",
+      label: "OpenCode Go (Pi)",
+      source: "/tmp/auth.json",
+      identity: "user",
+      kind: "api_key",
+    },
+    {
+      now: NOW,
+      env: { XDG_DATA_HOME: xdgData },
+      stores: [],
+      allowBrowser: false,
+      fetchFn: async (_url, init) => {
+        authHeader = init?.headers?.Authorization ?? null;
+        return new Response(
+          JSON.stringify({
+            usage: {
+              rolling: { usagePercent: 12, resetInSec: 3600 },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(authHeader, "Bearer sk-from-xdg-data");
+  assert.equal(result.windows[0].usedPercent, 12);
+});
+
+test("resolveCookie accurately reports the count of readable stores scanned", { skip: SQLITE_SKIP }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-store-count-"));
+  const makeEmptyDb = (name) => {
+    const db = join(dir, name);
+    const writer = new DatabaseSync(db);
+    writer.exec("create table moz_cookies (host text, name text, value text, path text)");
+    writer.close();
+    return db;
+  };
+  const stores = [
+    { browser: "firefox", path: makeEmptyDb("a.sqlite"), profile: "linux:a", readability: "plaintext" },
+    { browser: "firefox", path: makeEmptyDb("b.sqlite"), profile: "linux:b", readability: "plaintext" },
+    { browser: "chromium", path: "/nope", profile: "windows:Chrome/Default", readability: "encrypted" },
+  ];
+  const res = resolveCookie({ home: dir, env: {}, stores, allowBrowser: true });
+  assert.equal(res.found, false);
+  assert.equal(res.encryptedOnly, false);
+  assert.match(res.detail, /in 2 readable store\(s\)/);
+});
+
+test("cookies.js and history.js leave zero lingering SIGINT/SIGTERM listeners after reads", { skip: SQLITE_SKIP }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-signals-"));
+  const cookieDb = join(dir, "cookies.sqlite");
+  const cookieWriter = new DatabaseSync(cookieDb);
+  cookieWriter.exec("create table moz_cookies (host text, name text, value text, path text)");
+  cookieWriter.prepare("insert into moz_cookies values (?, ?, ?, ?)").run("opencode.ai", "auth", "tok", "/");
+  cookieWriter.close();
+
+  const historyDb = join(dir, "places.sqlite");
+  const historyWriter = new DatabaseSync(historyDb);
+  historyWriter.exec("create table moz_places (url text, title text, last_visit_date integer)");
+  historyWriter.prepare("insert into moz_places values (?, ?, ?)").run("https://opencode.ai/workspace/wrk_sig", "go", 1000);
+  historyWriter.close();
+
+  const sigintBefore = process.listenerCount("SIGINT");
+  const sigtermBefore = process.listenerCount("SIGTERM");
+
+  const hit = findCookie({
+    host: "opencode.ai",
+    name: "auth",
+    stores: [{ browser: "firefox", path: cookieDb, profile: "linux:default", readability: "plaintext" }],
+  });
+  assert.equal(hit.found, true);
+  assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+  assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+
+  // Also check missing-file error path cleans up signal listeners.
+  assert.deepEqual(readFirefoxCookies(join(dir, "does-not-exist.sqlite"), { host: "opencode.ai" }), []);
+  assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+  assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+
+  const urls = readVisitedUrls(historyDb, { urlLike: "%opencode.ai/%" });
+  assert.equal(urls.length, 1);
+  assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+  assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+
+  assert.deepEqual(readVisitedUrls(join(dir, "missing-places.sqlite"), { urlLike: "%opencode.ai/%" }), []);
+  assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+  assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+});
+
+test("importing cookies.js and history.js attaches zero SIGINT/SIGTERM listeners at module load time", () => {
+  const output = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      [
+        'const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];',
+        'await import("./src/browser/cookies.js");',
+        'await import("./src/browser/history.js");',
+        'const after = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];',
+        'console.log(JSON.stringify({ before, after }));',
+      ].join("\n"),
+    ],
+    { encoding: "utf8" },
+  );
+  const { before, after } = JSON.parse(output.trim());
+  assert.deepEqual(after, before);
 });

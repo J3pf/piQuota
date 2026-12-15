@@ -14,12 +14,42 @@
 
 import { execFileSync } from "node:child_process";
 import { createDecipheriv, createHash, pbkdf2Sync } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
+const require = createRequire(import.meta.url);
+let cachedDatabaseSync;
+
+/**
+ * Lazily load `DatabaseSync` from `node:sqlite` so Node 20.x can import this
+ * module without throwing `ERR_UNKNOWN_BUILTIN_MODULE`.
+ *
+ * @returns {typeof import("node:sqlite").DatabaseSync | null}
+ */
+function loadDatabaseSync() {
+  if (cachedDatabaseSync !== undefined) return cachedDatabaseSync;
+  try {
+    cachedDatabaseSync = require("node:sqlite").DatabaseSync ?? null;
+  } catch {
+    cachedDatabaseSync = null;
+  }
+  return cachedDatabaseSync;
+}
+
+/**
+ * Whether `node:sqlite` is available in the current Node.js runtime.
+ *
+ * @returns {boolean}
+ */
+export function isSqliteAvailable() {
+  return loadDatabaseSync() !== null;
+}
+
 const WINDOWS_USERS_ROOT = "/mnt/c/Users";
+const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
+let sweptStaleCookieDirs = false;
 
 /**
  * @typedef {Object} CookieStore
@@ -57,20 +87,23 @@ export function firefoxRoots(options = {}) {
       join(home, ".config", "mozilla", "firefox"),
       join(home, "Library", "Application Support", "Firefox"),
     );
-    if (env.XDG_CONFIG_HOME) {
-      roots.push(join(env.XDG_CONFIG_HOME, "mozilla", "firefox"));
+    const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_CONFIG_HOME : undefined;
+    const xdgConfigHome = explicitXdg || (options.home ? undefined : env.XDG_CONFIG_HOME);
+    if (xdgConfigHome) {
+      roots.push(join(xdgConfigHome, "mozilla", "firefox"));
     }
-    if (existsSync(WINDOWS_USERS_ROOT)) {
+    const usersRoot = options.usersRoot ?? WINDOWS_USERS_ROOT;
+    if (existsSync(usersRoot)) {
       let entries = [];
       try {
-        entries = readdirSync(options.usersRoot ?? WINDOWS_USERS_ROOT, { withFileTypes: true });
+        entries = readdirSync(usersRoot, { withFileTypes: true });
       } catch {
         entries = [];
       }
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         if (["Default", "Default User", "All Users", "Public"].includes(entry.name)) continue;
-        roots.push(join(options.usersRoot ?? WINDOWS_USERS_ROOT, entry.name, "AppData", "Roaming", "Mozilla", "Firefox"));
+        roots.push(join(usersRoot, entry.name, "AppData", "Roaming", "Mozilla", "Firefox"));
       }
     }
   }
@@ -188,9 +221,10 @@ const LINUX_CHROMIUM_BROWSERS = [
  * @returns {CookieStore[]}
  */
 function linuxChromiumStores(options = {}) {
-  const home = options.home ?? homedir();
   const env = options.env ?? process.env;
-  const configRoot = env.XDG_CONFIG_HOME || join(home, ".config");
+  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_CONFIG_HOME : undefined;
+  const configRoot =
+    explicitXdg || (options.home ? join(options.home, ".config") : (env.XDG_CONFIG_HOME || join(homedir(), ".config")));
   /** @type {CookieStore[]} */
   const stores = [];
   const seen = new Set();
@@ -425,6 +459,13 @@ const readabilityCache = new Map();
  * @returns {{ readability: "plaintext" | "encrypted", note?: string }}
  */
 function chromiumStoreReadability(dbPath, app, options = {}) {
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) {
+    return {
+      readability: "encrypted",
+      note: "node:sqlite requires Node >= 22.5 to inspect Chromium cookie stores.",
+    };
+  }
   const canCache = typeof options.secretTool !== "function";
   const cacheKey = `${app}:${dbPath}`;
   let st = null;
@@ -439,11 +480,12 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
       st = null;
     }
   }
-  const copy = withCopy(dbPath);
+  let copy = null;
   let database;
   /** @type {{ readability: "plaintext" | "encrypted", note?: string }} */
   let status;
   try {
+    copy = withCopy(dbPath);
     try {
       database = new DatabaseSync(copy.db, { readOnly: true });
     } catch {
@@ -471,7 +513,7 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
     };
   } finally {
     try { database?.close(); } catch {}
-    copy.cleanup();
+    copy?.cleanup();
   }
   if (canCache && st) {
     readabilityCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, status });
@@ -480,22 +522,62 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
 }
 
 const activeCookieCleanups = new Set();
-if (typeof process !== "undefined" && typeof process.on === "function") {
-  const runCleanups = () => {
-    for (const fn of activeCookieCleanups) {
-      try { fn(); } catch {}
+let signalHandlersAttached = false;
+
+function runCookieCleanups() {
+  for (const fn of [...activeCookieCleanups]) {
+    try { fn(); } catch {}
+  }
+  activeCookieCleanups.clear();
+  detachSignalHandlers();
+}
+
+function onCookieSigInt() {
+  runCookieCleanups();
+  process.exit(130);
+}
+
+function onCookieSigTerm() {
+  runCookieCleanups();
+  process.exit(143);
+}
+
+function attachSignalHandlers() {
+  if (signalHandlersAttached || typeof process === "undefined" || typeof process.on !== "function") return;
+  signalHandlersAttached = true;
+  process.once("exit", runCookieCleanups);
+  process.once("SIGINT", onCookieSigInt);
+  process.once("SIGTERM", onCookieSigTerm);
+}
+
+function detachSignalHandlers() {
+  if (!signalHandlersAttached || typeof process === "undefined" || typeof process.off !== "function") return;
+  signalHandlersAttached = false;
+  process.off("exit", runCookieCleanups);
+  process.off("SIGINT", onCookieSigInt);
+  process.off("SIGTERM", onCookieSigTerm);
+}
+
+function sweepStaleCookieTempDirs() {
+  if (sweptStaleCookieDirs) return;
+  sweptStaleCookieDirs = true;
+  try {
+    const cutoff = Date.now() - STALE_TEMP_AGE_MS;
+    const base = tmpdir();
+    for (const entry of readdirSync(base, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith("pi-quota-cookies-")) continue;
+      const fullPath = join(base, entry.name);
+      try {
+        if (statSync(fullPath).mtimeMs < cutoff) {
+          rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort stale cleanup.
+      }
     }
-    activeCookieCleanups.clear();
-  };
-  process.once("exit", runCleanups);
-  process.once("SIGINT", () => {
-    runCleanups();
-    process.exit(130);
-  });
-  process.once("SIGTERM", () => {
-    runCleanups();
-    process.exit(143);
-  });
+  } catch {
+    // Best-effort stale cleanup.
+  }
 }
 
 /**
@@ -506,20 +588,12 @@ if (typeof process !== "undefined" && typeof process.on === "function") {
  * @returns {{ dir: string, db: string, cleanup: () => void }}
  */
 function withCopy(dbPath) {
+  sweepStaleCookieTempDirs();
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-cookies-"));
   const target = join(dir, "cookies.sqlite");
-  for (const suffix of ["", "-wal", "-shm"]) {
-    const source = `${dbPath}${suffix}`;
-    if (existsSync(source)) {
-      try {
-        copyFileSync(source, `${target}${suffix}`);
-      } catch {
-        // A locked sidecar is not fatal: the main database copy is usually enough.
-      }
-    }
-  }
   const cleanupFn = () => {
     activeCookieCleanups.delete(cleanupFn);
+    if (activeCookieCleanups.size === 0) detachSignalHandlers();
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -527,6 +601,26 @@ function withCopy(dbPath) {
     }
   };
   activeCookieCleanups.add(cleanupFn);
+  attachSignalHandlers();
+
+  try {
+    copyFileSync(dbPath, target);
+  } catch (error) {
+    cleanupFn();
+    throw error;
+  }
+
+  for (const suffix of ["-wal", "-shm"]) {
+    const source = `${dbPath}${suffix}`;
+    if (existsSync(source)) {
+      try {
+        copyFileSync(source, `${target}${suffix}`);
+      } catch {
+        // A locked or vanished sidecar is not fatal: the main database copy is usually enough.
+      }
+    }
+  }
+
   return {
     dir,
     db: target,
@@ -535,28 +629,66 @@ function withCopy(dbPath) {
 }
 
 /**
+ * Normalize a cookie host for exact/parent-domain matching.
+ *
+ * @param {string} host
+ * @returns {string}
+ */
+function normalizeCookieHost(host) {
+  return String(host).trim().toLowerCase().replace(/^\./, "");
+}
+
+/**
  * Query Firefox's `moz_cookies`.
  *
  * @param {string} dbPath
- * @param {{ hostLike: string, name?: string }} query
+ * @param {{ host?: string, hostLike?: string, name?: string }} query
  * @returns {Array<{ host: string, name: string, value: string, path: string }>}
  */
 export function readFirefoxCookies(dbPath, query) {
-  const copy = withCopy(dbPath);
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return [];
+  let copy = null;
   let database;
   try {
+    copy = withCopy(dbPath);
     try {
       database = new DatabaseSync(copy.db, { readOnly: true });
     } catch {
       database = new DatabaseSync(copy.db);
     }
-    const sql = query.name
-      ? "select host, name, value, path from moz_cookies where host like ? and name = ?"
-      : "select host, name, value, path from moz_cookies where host like ?";
-    const statement = database.prepare(sql);
-    const rows = query.name
-      ? statement.all(query.hostLike, query.name)
-      : statement.all(query.hostLike);
+    /** @type {unknown[]} */
+    let rows;
+    if (typeof query.host === "string" && query.host.length > 0) {
+      const bareHost = normalizeCookieHost(query.host);
+      if (query.name) {
+        if (query.name.startsWith("__Host-")) {
+          rows = database
+            .prepare("select host, name, value, path from moz_cookies where lower(host) = ? and name = ?")
+            .all(bareHost, query.name);
+        } else {
+          rows = database
+            .prepare("select host, name, value, path from moz_cookies where lower(host) in (?, ?) and name = ?")
+            .all(bareHost, `.${bareHost}`, query.name);
+        }
+      } else {
+        rows = database
+          .prepare("select host, name, value, path from moz_cookies where lower(host) in (?, ?)")
+          .all(bareHost, `.${bareHost}`)
+          .filter((row) => {
+            const r = /** @type {{ host?: string, name?: string }} */ (row);
+            return !r.name?.startsWith("__Host-") || String(r.host ?? "").toLowerCase() === bareHost;
+          });
+      }
+    } else {
+      const sql = query.name
+        ? "select host, name, value, path from moz_cookies where host like ? and name = ?"
+        : "select host, name, value, path from moz_cookies where host like ?";
+      const statement = database.prepare(sql);
+      rows = query.name
+        ? statement.all(query.hostLike, query.name)
+        : statement.all(query.hostLike);
+    }
     return /** @type {Array<{ host: string, name: string, value: string, path: string }>} */ (rows);
   } catch {
     return [];
@@ -566,7 +698,7 @@ export function readFirefoxCookies(dbPath, query) {
     } catch {
       // Ignore.
     }
-    copy.cleanup();
+    copy?.cleanup();
   }
 }
 
@@ -574,30 +706,58 @@ export function readFirefoxCookies(dbPath, query) {
  * Query Chromium's `cookies` table from a private database copy.
  *
  * @param {string} dbPath
- * @param {{ hostLike: string, name?: string }} query
+ * @param {{ host?: string, hostLike?: string, name?: string }} query
  * @returns {Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>}
  */
 function readChromiumCookies(dbPath, query) {
-  const copy = withCopy(dbPath);
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return [];
+  let copy = null;
   let database;
   try {
+    copy = withCopy(dbPath);
     try {
       database = new DatabaseSync(copy.db, { readOnly: true });
     } catch {
       database = new DatabaseSync(copy.db);
     }
-    const sql = query.name
-      ? "select host_key as host, name, value, encrypted_value, path from cookies where host_key like ? and name = ?"
-      : "select host_key as host, name, value, encrypted_value, path from cookies where host_key like ?";
-    const rows = query.name
-      ? database.prepare(sql).all(query.hostLike, query.name)
-      : database.prepare(sql).all(query.hostLike);
+    /** @type {unknown[]} */
+    let rows;
+    if (typeof query.host === "string" && query.host.length > 0) {
+      const bareHost = normalizeCookieHost(query.host);
+      if (query.name) {
+        if (query.name.startsWith("__Host-")) {
+          rows = database
+            .prepare("select host_key as host, name, value, encrypted_value, path from cookies where lower(host_key) = ? and name = ?")
+            .all(bareHost, query.name);
+        } else {
+          rows = database
+            .prepare("select host_key as host, name, value, encrypted_value, path from cookies where lower(host_key) in (?, ?) and name = ?")
+            .all(bareHost, `.${bareHost}`, query.name);
+        }
+      } else {
+        rows = database
+          .prepare("select host_key as host, name, value, encrypted_value, path from cookies where lower(host_key) in (?, ?)")
+          .all(bareHost, `.${bareHost}`)
+          .filter((row) => {
+            const r = /** @type {{ host?: string, name?: string }} */ (row);
+            return !r.name?.startsWith("__Host-") || String(r.host ?? "").toLowerCase() === bareHost;
+          });
+      }
+    } else {
+      const sql = query.name
+        ? "select host_key as host, name, value, encrypted_value, path from cookies where host_key like ? and name = ?"
+        : "select host_key as host, name, value, encrypted_value, path from cookies where host_key like ?";
+      rows = query.name
+        ? database.prepare(sql).all(query.hostLike, query.name)
+        : database.prepare(sql).all(query.hostLike);
+    }
     return /** @type {Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>} */ (rows);
   } catch {
     return [];
   } finally {
     try { database?.close(); } catch {}
-    copy.cleanup();
+    copy?.cleanup();
   }
 }
 
@@ -628,7 +788,7 @@ export function findCookie(options) {
 
   for (const store of readable) {
     scanned += 1;
-    const query = { hostLike: `%${options.host}%`, name: options.name };
+    const query = { host: options.host, name: options.name };
     const rows = store.browser === "firefox"
       ? readFirefoxCookies(store.path, query)
       : readChromiumCookies(store.path, query);
@@ -667,12 +827,14 @@ export function findCookiesInStore(store, options) {
   const hits = {};
   if (store.readability !== "plaintext") return hits;
   const targetNames = new Set(options.names);
-  const query = { hostLike: `%${options.host}%` };
+  const bareHost = normalizeCookieHost(options.host);
+  const query = { host: options.host };
   const rows = store.browser === "firefox"
     ? readFirefoxCookies(store.path, query)
     : readChromiumCookies(store.path, query);
   for (const row of rows) {
     if (!targetNames.has(row.name) || hits[row.name]) continue;
+    if (row.name.startsWith("__Host-") && String(row.host).toLowerCase() !== bareHost) continue;
     if (row.value && row.value.length > 0) {
       hits[row.name] = row.value;
       continue;

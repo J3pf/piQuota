@@ -14,7 +14,7 @@
  *      `resetInSec`/`resetSeconds` next to a recognizable window keyword.
  */
 
-import { buildWindow, clampPercent, finiteNumber, stringValue } from "../model.js";
+import { buildWindow, clampPercent, stringValue } from "../model.js";
 
 /**
  * Convert Console API meter values into canonical quota windows.
@@ -95,8 +95,11 @@ export function htmlToText(value) {
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<[^>]*>/g, " ")
     .replace(/&(?:#(\d+)|#x([\da-f]+)|(amp|lt|gt|quot|apos|nbsp));/gi, (match, dec, hex, named) => {
-      if (dec) return String.fromCodePoint(Number(dec));
-      if (hex) return String.fromCodePoint(Number.parseInt(hex, 16));
+      if (dec || hex) {
+        const code = dec ? Number(dec) : Number.parseInt(hex, 16);
+        if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return match;
+        return String.fromCodePoint(code);
+      }
       const table = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
       return table[String(named).toLowerCase()] ?? match;
     })
@@ -334,5 +337,3 @@ export function findWorkspaceIds(html) {
   for (const match of text.matchAll(/"(?:workspaceId|workspace_id|id)"\s*:\s*"([A-Za-z0-9_-]{4,})"/g)) ids.add(match[1]);
   return [...ids].filter((id) => id !== "settings" && id !== "usage" && id !== "go" && id !== "keys" && id !== "members" && id !== "billing");
 }
-
-export { finiteNumber };

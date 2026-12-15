@@ -11,12 +11,34 @@
  * returned to callers.
  */
 
-import { DatabaseSync } from "node:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { firefoxRoots, parseFirefoxProfiles } from "./cookies.js";
+
+const require = createRequire(import.meta.url);
+let cachedDatabaseSync;
+
+/**
+ * Lazily load `DatabaseSync` from `node:sqlite` so Node 20.x can import this
+ * module without throwing `ERR_UNKNOWN_BUILTIN_MODULE`.
+ *
+ * @returns {typeof import("node:sqlite").DatabaseSync | null}
+ */
+function loadDatabaseSync() {
+  if (cachedDatabaseSync !== undefined) return cachedDatabaseSync;
+  try {
+    cachedDatabaseSync = require("node:sqlite").DatabaseSync ?? null;
+  } catch {
+    cachedDatabaseSync = null;
+  }
+  return cachedDatabaseSync;
+}
+
+const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
+let sweptStaleHistoryDirs = false;
 
 /**
  * @param {{ home?: string, usersRoot?: string, platform?: string }} [options]
@@ -66,12 +88,78 @@ export function extractWorkspaceIds(urls) {
   const ids = [];
   const ignored = new Set(["settings", "usage", "go", "keys", "members", "billing", "new", "login", "auth"]);
   for (const url of urls) {
-    const match = pathOnly(url).match(/\/(?:workspace|console)\/([A-Za-z0-9_-]{4,})/);
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      continue;
+    }
+    if (parsed.hostname.toLowerCase() !== "opencode.ai") continue;
+    const match = parsed.pathname.match(/\/(?:workspace|console)\/([A-Za-z0-9_-]{4,})/);
     if (!match) continue;
     if (ignored.has(match[1])) continue;
     if (!ids.includes(match[1])) ids.push(match[1]);
   }
   return ids;
+}
+
+const activeHistoryCleanups = new Set();
+let signalHandlersAttached = false;
+
+function runHistoryCleanups() {
+  for (const fn of [...activeHistoryCleanups]) {
+    try { fn(); } catch {}
+  }
+  activeHistoryCleanups.clear();
+  detachSignalHandlers();
+}
+
+function onHistorySigInt() {
+  runHistoryCleanups();
+  process.exit(130);
+}
+
+function onHistorySigTerm() {
+  runHistoryCleanups();
+  process.exit(143);
+}
+
+function attachSignalHandlers() {
+  if (signalHandlersAttached || typeof process === "undefined" || typeof process.on !== "function") return;
+  signalHandlersAttached = true;
+  process.once("exit", runHistoryCleanups);
+  process.once("SIGINT", onHistorySigInt);
+  process.once("SIGTERM", onHistorySigTerm);
+}
+
+function detachSignalHandlers() {
+  if (!signalHandlersAttached || typeof process === "undefined" || typeof process.off !== "function") return;
+  signalHandlersAttached = false;
+  process.off("exit", runHistoryCleanups);
+  process.off("SIGINT", onHistorySigInt);
+  process.off("SIGTERM", onHistorySigTerm);
+}
+
+function sweepStaleHistoryTempDirs() {
+  if (sweptStaleHistoryDirs) return;
+  sweptStaleHistoryDirs = true;
+  try {
+    const cutoff = Date.now() - STALE_TEMP_AGE_MS;
+    const base = tmpdir();
+    for (const entry of readdirSync(base, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith("pi-quota-history-")) continue;
+      const fullPath = join(base, entry.name);
+      try {
+        if (statSync(fullPath).mtimeMs < cutoff) {
+          rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort stale cleanup.
+      }
+    }
+  } catch {
+    // Best-effort stale cleanup.
+  }
 }
 
 /**
@@ -81,30 +169,16 @@ export function extractWorkspaceIds(urls) {
  * @param {{ urlLike: string, limit?: number }} query
  * @returns {string[]}
  */
-const activeHistoryCleanups = new Set();
-if (typeof process !== "undefined" && typeof process.on === "function") {
-  const runCleanups = () => {
-    for (const fn of activeHistoryCleanups) {
-      try { fn(); } catch {}
-    }
-    activeHistoryCleanups.clear();
-  };
-  process.once("exit", runCleanups);
-  process.once("SIGINT", () => {
-    runCleanups();
-    process.exit(130);
-  });
-  process.once("SIGTERM", () => {
-    runCleanups();
-    process.exit(143);
-  });
-}
-
 export function readVisitedUrls(dbPath, query) {
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return [];
+
+  sweepStaleHistoryTempDirs();
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-history-"));
   const target = join(dir, "places.sqlite");
   const cleanupFn = () => {
     activeHistoryCleanups.delete(cleanupFn);
+    if (activeHistoryCleanups.size === 0) detachSignalHandlers();
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -112,15 +186,17 @@ export function readVisitedUrls(dbPath, query) {
     }
   };
   activeHistoryCleanups.add(cleanupFn);
+  attachSignalHandlers();
 
   try {
-    for (const suffix of ["", "-wal", "-shm"]) {
+    copyFileSync(dbPath, target);
+    for (const suffix of ["-wal", "-shm"]) {
       const source = `${dbPath}${suffix}`;
       if (existsSync(source)) {
         try {
           copyFileSync(source, `${target}${suffix}`);
         } catch {
-          // A locked sidecar is not fatal.
+          // A locked or vanished sidecar is not fatal.
         }
       }
     }

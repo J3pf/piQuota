@@ -49,8 +49,10 @@ function resolveOpenCodeApiKey(credential, options = {}) {
   const fromEnv = stringValue(env.OPENCODE_API_KEY);
   if (fromEnv) return fromEnv;
 
-  const home = options.home ?? homedir();
-  const cliAuthPath = join(home, ".local", "share", "opencode", "auth.json");
+  const explicitXdgData = options.env && options.env !== process.env ? options.env.XDG_DATA_HOME : undefined;
+  const dataHome =
+    explicitXdgData || (options.home ? join(options.home, ".local", "share") : (env.XDG_DATA_HOME || join(homedir(), ".local", "share")));
+  const cliAuthPath = join(dataHome, "opencode", "auth.json");
   if (!existsSync(cliAuthPath)) return null;
   try {
     const parsed = record(JSON.parse(readFileSync(cliAuthPath, { encoding: "utf-8", flag: "r" })));
@@ -121,7 +123,7 @@ function parseGoApiWindow(rawWindow, id, label, windowSeconds, fallbackResetAt, 
  *
  * @param {string} key
  * @param {{ fetchFn?: typeof fetch, timeoutMs?: number, now: number }} options
- * @returns {Promise<{ ok: boolean, windows: import("../model.js").QuotaWindow[], authError: boolean, error: string | null }>}
+ * @returns {Promise<{ ok: boolean, windows: import("../model.js").QuotaWindow[], authError: boolean, status: number, error: string | null }>}
  */
 async function fetchGoUsageByKey(key, options) {
   const response = await requestJson(ZEN_GO_USAGE_URL, {
@@ -141,6 +143,7 @@ async function fetchGoUsageByKey(key, options) {
       ok: false,
       windows: [],
       authError: Boolean(response.authError),
+      status: response.status,
       error: response.authError
         ? `Pi OpenCode key${detail} was rejected by OpenCode Zen; reconnect OpenCode in Pi`
         : `OpenCode Go usage request failed: ${response.error}`,
@@ -166,9 +169,9 @@ async function fetchGoUsageByKey(key, options) {
   if (monthly) windows.push(monthly);
 
   if (windows.length === 0) {
-    return { ok: false, windows: [], authError: false, error: null };
+    return { ok: false, windows: [], authError: false, status: response.status, error: null };
   }
-  return { ok: true, windows, authError: false, error: null };
+  return { ok: true, windows, authError: false, status: response.status, error: null };
 }
 
 /**
@@ -223,7 +226,7 @@ export async function fetchQuota(credential, options = {}) {
 
   // 1. Primary path: query `GET https://opencode.ai/zen/go/v1/usage` directly with the API key.
   const apiKey = resolveOpenCodeApiKey(credential, { env: options.env, home: options.home });
-  /** @type {{ ok: boolean, windows: import("../model.js").QuotaWindow[], authError: boolean, error: string | null } | null} */
+  /** @type {{ ok: boolean, windows: import("../model.js").QuotaWindow[], authError: boolean, status: number, error: string | null } | null} */
   let direct = null;
   if (apiKey) {
     direct = await fetchGoUsageByKey(apiKey, {
@@ -283,6 +286,14 @@ export async function fetchQuota(credential, options = {}) {
     };
   }
 
+  if (direct && !direct.ok && !direct.authError && direct.error && !session.found && direct.status !== 404) {
+    return degradedResult({
+      ...base,
+      error: direct.error,
+      now,
+    });
+  }
+
   const zen =
     direct?.authError && direct.error
       ? direct.error
@@ -297,5 +308,6 @@ export async function fetchQuota(credential, options = {}) {
   return degradedResult({
     ...base,
     error: `${zen}. Go plan windows unavailable: ${plan.error}. ${hint}`,
+    now,
   });
 }
