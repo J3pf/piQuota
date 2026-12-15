@@ -10,7 +10,7 @@
  * @property {string[]} positionals
  * @property {boolean} json
  * @property {boolean} compact
- * @property {boolean} color
+ * @property {boolean | undefined} color
  * @property {boolean} noCache
  * @property {boolean} force
  * @property {boolean} explain
@@ -49,7 +49,7 @@ const SUBCOMMAND_FLAGS = new Set(["--paste", "--no-browser", "--no-refresh"]);
  * @returns {string[]}
  */
 function flagWithValue(flag, value) {
-  return value !== undefined && value !== "" && !value.startsWith("-") ? [flag, value] : [flag];
+  return value !== undefined && value.trim() !== "" && !value.startsWith("-") ? [flag, value] : [flag];
 }
 
 /**
@@ -63,7 +63,7 @@ export function parseArgs(argv, defaults = {}) {
     positionals: [],
     json: false,
     compact: false,
-    color: true,
+    color: undefined,
     noCache: false,
     force: false,
     explain: false,
@@ -89,7 +89,7 @@ export function parseArgs(argv, defaults = {}) {
         continue;
       }
       index += 1;
-      const number = Number(value);
+      const number = value.trim() === "" ? NaN : Number(value);
       if (!Number.isFinite(number) || number <= 0) {
         parsed.unknown.push(...flagWithValue(arg, value));
         continue;
@@ -103,11 +103,16 @@ export function parseArgs(argv, defaults = {}) {
       // The value is consumed here only so it cannot be mistaken for a
       // positional; the subcommand reads it from `raw` itself.
       const value = argv[index + 1];
-      if (value === undefined || value.startsWith("-") || Number.isNaN(Number(value))) {
-        parsed.unknown.push(...flagWithValue(arg, value));
+      if (value === undefined || value.startsWith("-")) {
+        parsed.unknown.push(arg);
         continue;
       }
       index += 1;
+      const number = value.trim() === "" ? NaN : Number(value);
+      if (!Number.isFinite(number) || number <= 0) {
+        parsed.unknown.push(...flagWithValue(arg, value));
+        continue;
+      }
       continue;
     }
 

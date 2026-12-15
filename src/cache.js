@@ -15,6 +15,46 @@ import { sanitizeReportForExport } from "./model.js";
 
 export const DEFAULT_TTL_MS = 60_000;
 
+/** Extra families auto-discovered by collectQuota when no explicit family subset is requested. */
+const AUTO_DISCOVERED_FAMILIES = new Set(["copilot", "openrouter"]);
+
+/** Known canonical family names used to distinguish family-prefixed warnings from global warnings. */
+const KNOWN_FAMILIES = new Set([
+  "claude",
+  "codex",
+  "antigravity",
+  "opencode-go",
+  "github-actions",
+  "copilot",
+  "openrouter",
+]);
+
+/**
+ * Filter report warnings to those belonging to `allowedFamilies` plus unprefixed
+ * global warnings (anything without a known family prefix).
+ *
+ * @param {string[] | undefined} warnings
+ * @param {Set<string>} allowedFamilies
+ * @param {Iterable<string>} [extraKnownFamilies]
+ * @returns {string[]}
+ */
+function filterWarningsForFamilies(warnings, allowedFamilies, extraKnownFamilies = []) {
+  if (!Array.isArray(warnings)) return [];
+  const known = new Set(KNOWN_FAMILIES);
+  for (const family of extraKnownFamilies) {
+    if (family) known.add(family);
+  }
+  return warnings.filter((warning) => {
+    const text = String(warning);
+    const colon = text.indexOf(":");
+    if (colon <= 0) return true;
+    const prefix = text.slice(0, colon);
+    if (allowedFamilies.has(prefix)) return true;
+    if (known.has(prefix)) return false;
+    return true;
+  });
+}
+
 /**
  * Merge a partial report into an existing cached report so partial family queries
  * do not clobber other cached providers.
@@ -256,16 +296,12 @@ export function writeCache(report, options = {}) {
     ? Boolean(options.partial) && (!existing || Boolean(existing.partial))
     : Boolean(options.partial);
 
-  const payload = JSON.stringify(
-    {
-      savedAt: now,
-      partial: finalPartial,
-      familySavedAt,
-      report: sanitizeReportForExport(finalReport),
-    },
-    null,
-    2,
-  );
+  const payload = JSON.stringify({
+    savedAt: now,
+    partial: finalPartial,
+    familySavedAt,
+    report: sanitizeReportForExport(finalReport),
+  });
 
   try {
     writeFileAtomically(path, payload, { mode: 0o600, dirMode: 0o700 });
@@ -326,28 +362,34 @@ export async function withCache(options, loader) {
   const now = options.now ?? Date.now();
   const requested = options.families;
   const isPartial = Array.isArray(requested) && requested.length > 0;
-  const hasExclusions =
-    options.excludeFamilies instanceof Set
-      ? options.excludeFamilies.size > 0
-      : Array.isArray(options.excludeFamilies) && options.excludeFamilies.length > 0;
+  const excludeSet = new Set(
+    options.excludeFamilies
+      ? Array.from(options.excludeFamilies, (fam) => String(fam).trim().toLowerCase()).filter(Boolean)
+      : [],
+  );
+  const hasExclusions = excludeSet.size > 0;
   const required =
     Array.isArray(options.requiredFamilies) && options.requiredFamilies.length > 0
-      ? options.requiredFamilies
+      ? options.requiredFamilies.filter((fam) => !excludeSet.has(fam))
       : null;
+  const hasRequired = Array.isArray(required) && required.length > 0;
 
   if (!options.force) {
     const existingHit = readCache({ ...options, now });
     if (existingHit) {
       const cachedByFamily = existingHit.report.byFamily ?? {};
+      const cachedFamilies = Object.keys(cachedByFamily);
       if (isPartial) {
         const allPresent = requested.every((fam) => fam in cachedByFamily);
         if (allPresent) {
+          const requestedSet = new Set(requested);
           const filteredReport = {
             ...existingHit.report,
-            providers: existingHit.report.providers.filter((p) => requested.includes(p.family)),
+            providers: existingHit.report.providers.filter((p) => requestedSet.has(p.family)),
             byFamily: Object.fromEntries(
-              Object.entries(cachedByFamily).filter(([fam]) => requested.includes(fam)),
+              Object.entries(cachedByFamily).filter(([fam]) => requestedSet.has(fam)),
             ),
+            warnings: filterWarningsForFamilies(existingHit.report.warnings, requestedSet, cachedFamilies),
           };
           const requestedTimestamps = requested
             .map((fam) => existingHit.familySavedAt?.[fam])
@@ -359,8 +401,33 @@ export async function withCache(options, loader) {
           return { report: filteredReport, cached: true, ageMs };
         }
       } else {
-        const hasAllRequired = !required || required.every((fam) => fam in cachedByFamily);
-        if (!existingHit.partial && hasAllRequired) {
+        const hasAllRequired = !hasRequired || required.every((fam) => fam in cachedByFamily);
+        const canUseHit = hasRequired ? hasAllRequired : !existingHit.partial;
+        if (canUseHit) {
+          if (hasRequired || hasExclusions) {
+            const allowedSet = hasRequired
+              ? new Set([...required, ...AUTO_DISCOVERED_FAMILIES])
+              : new Set(cachedFamilies);
+            for (const excluded of excludeSet) allowedSet.delete(excluded);
+            const filteredByFamily = Object.fromEntries(
+              Object.entries(cachedByFamily).filter(([fam]) => allowedSet.has(fam)),
+            );
+            const filteredReport = {
+              ...existingHit.report,
+              providers: existingHit.report.providers.filter((p) => allowedSet.has(p.family)),
+              byFamily: filteredByFamily,
+              warnings: filterWarningsForFamilies(existingHit.report.warnings, allowedSet, cachedFamilies),
+            };
+            const ageFamilies = hasRequired ? required : Object.keys(filteredByFamily);
+            const requiredTimestamps = ageFamilies
+              .map((fam) => existingHit.familySavedAt?.[fam])
+              .filter((ts) => typeof ts === "number");
+            const ageMs =
+              requiredTimestamps.length > 0
+                ? now - Math.min(...requiredTimestamps)
+                : existingHit.ageMs;
+            return { report: filteredReport, cached: true, ageMs };
+          }
           return { report: existingHit.report, cached: true, ageMs: existingHit.ageMs };
         }
       }

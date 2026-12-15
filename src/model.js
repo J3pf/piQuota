@@ -154,7 +154,8 @@ export function buildWindow(input) {
   let resets = { resetsAt: null, resetsInSec: null };
   if (input.resetsAt !== undefined && input.resetsAt !== null) {
     resets = parseReset(input.resetsAt, now);
-  } else if (input.resetsInSec !== undefined && input.resetsInSec !== null) {
+  }
+  if (resets.resetsAt === null && input.resetsInSec !== undefined && input.resetsInSec !== null) {
     resets = parseResetSeconds(input.resetsInSec, now);
   }
 

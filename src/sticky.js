@@ -112,15 +112,27 @@ export function readLastGood(options = {}) {
 function sanitizeLastGoodState(state) {
   /** @type {Record<string, StoredFamilyState>} */
   const sanitized = {};
+  /** @type {Map<import("./model.js").QuotaResult, import("./model.js").QuotaResult>} */
+  const seen = new Map();
+  /** @param {import("./model.js").QuotaResult | undefined} item */
+  const sanitizeOne = (item) => {
+    if (!item || typeof item !== "object") return item;
+    let cached = seen.get(item);
+    if (!cached) {
+      cached = sanitizeQuotaResultForExport(item);
+      seen.set(item, cached);
+    }
+    return cached;
+  };
   for (const [family, entry] of Object.entries(state)) {
     if (!entry || typeof entry !== "object") continue;
     const nextResults = Array.isArray(entry.results)
-      ? entry.results.map((item) => sanitizeQuotaResultForExport(item))
+      ? entry.results.map((item) => sanitizeOne(item))
       : undefined;
-    const nextResult = entry.result ? sanitizeQuotaResultForExport(entry.result) : nextResults?.[0];
+    const nextResult = entry.result ? sanitizeOne(entry.result) : nextResults?.[0];
     const nextEntries = Array.isArray(entry.entries)
       ? entry.entries.map((item) => ({
-          result: sanitizeQuotaResultForExport(item.result),
+          result: sanitizeOne(item.result),
           savedAt: item.savedAt,
         }))
       : undefined;
@@ -142,7 +154,7 @@ function sanitizeLastGoodState(state) {
 function writeLastGood(state, options = {}) {
   const path = resolveLastGoodPath(options);
   try {
-    writeFileAtomically(path, JSON.stringify(sanitizeLastGoodState(state), null, 2), {
+    writeFileAtomically(path, JSON.stringify(sanitizeLastGoodState(state)), {
       mode: 0o600,
       dirMode: 0o700,
     });
@@ -227,11 +239,16 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
     if (accountMatch >= 0) return accountMatch;
   }
 
+  /** @param {StoredAccountEntry | undefined} entry */
+  const hasMatchingStore = (entry) =>
+    entry?.result?.sourceKind === fresh?.sourceKind &&
+    (!fresh?.source || !entry?.result?.source || entry.result.source === fresh.source);
+
   if (
     index < storedEntries.length &&
     !usedIndices.has(index) &&
     !hasConflictingDistinctAccount(storedEntries[index]) &&
-    (!fresh?.source || !storedEntries[index].result?.source || storedEntries[index].result.source === fresh.source)
+    hasMatchingStore(storedEntries[index])
   ) {
     return index;
   }
@@ -247,7 +264,12 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
     if (sourceMatch >= 0) return sourceMatch;
   }
 
-  if (index < storedEntries.length && !usedIndices.has(index) && !hasConflictingDistinctAccount(storedEntries[index])) {
+  if (
+    index < storedEntries.length &&
+    !usedIndices.has(index) &&
+    !hasConflictingDistinctAccount(storedEntries[index]) &&
+    hasMatchingStore(storedEntries[index])
+  ) {
     return index;
   }
   return -1;
@@ -302,9 +324,9 @@ export function mergeLastGood(report, options = {}) {
       if (matchIndex >= 0) usedIndices.add(matchIndex);
 
       if (fresh?.ok && (fresh.windows?.length ?? 0) > 0) {
-        const unchangedFromCache =
-          Boolean(storedEntry?.result?.updatedAt && storedEntry.result.updatedAt === fresh.updatedAt) &&
-          Math.abs(now - (storedEntry?.savedAt ?? 0)) < 60_000;
+        const unchangedFromCache = Boolean(
+          storedEntry?.result?.updatedAt && storedEntry.result.updatedAt === fresh.updatedAt,
+        );
         if (!unchangedFromCache) {
           nextStoredEntries.push({ result: sanitizeQuotaResultForExport(fresh), savedAt: now });
           familyDirty = true;
@@ -363,6 +385,14 @@ export function mergeLastGood(report, options = {}) {
       restoredAges.push(ageMinutes);
       reconciledResults.push(carried);
       nextStoredEntries.push(storedEntry);
+    }
+
+    for (let i = 0; i < storedEntries.length; i += 1) {
+      if (usedIndices.has(i)) continue;
+      const unmatched = storedEntries[i];
+      if (unmatched && now - unmatched.savedAt <= maxAgeMs) {
+        nextStoredEntries.push(unmatched);
+      }
     }
 
     if (familySaved) saved.push(family);

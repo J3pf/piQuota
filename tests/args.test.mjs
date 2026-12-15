@@ -21,10 +21,12 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { parseArgs } from "../src/cli/args.js";
+import { authOpenCode } from "../src/cli/commands/auth.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
 import { explainLines, resolveFamilies } from "../src/cli/explain.js";
 import { sanitizeReportForExport } from "../src/model.js";
 import { recordBackoff } from "../src/providers/backoff.js";
+import { ansiPalette } from "../src/render/theme.js";
 
 const CLI = fileURLToPath(new URL("../bin/piquota.js", import.meta.url));
 const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version;
@@ -66,9 +68,45 @@ test("subcommand booleans stay out of unknown", () => {
   }
 });
 
-test("a subcommand value flag without a usable value is reported", () => {
+test("a subcommand value flag without a usable value is reported", async () => {
   assert.deepEqual(parseArgs(["auth", "opencode", "--wait"]).unknown, ["--wait"]);
   assert.deepEqual(parseArgs(["auth", "opencode", "--wait", "--no-browser"]).unknown, ["--wait"]);
+
+  for (const bad of ["0", "", "   ", "Infinity", "NaN", "abc"]) {
+    const parsed = parseArgs(["auth", "opencode", "--wait", bad]);
+    assert.deepEqual(parsed.positionals, ["auth", "opencode"], `bad --wait value ${JSON.stringify(bad)} must not leak into positionals`);
+    assert.ok(parsed.unknown.includes("--wait"), `bad --wait value ${JSON.stringify(bad)} must be rejected`);
+  }
+  const neg = parseArgs(["auth", "opencode", "--wait", "-5"]);
+  assert.deepEqual(neg.positionals, ["auth", "opencode"]);
+  assert.deepEqual(neg.unknown, ["--wait", "-5"]);
+
+  for (const argv of [
+    ["auth", "opencode", "--wait"],
+    ["auth", "opencode", "--wait", "0"],
+    ["auth", "opencode", "--wait", ""],
+    ["auth", "opencode", "--wait", "Infinity"],
+    ["auth", "opencode", "--wait", "-10"],
+  ]) {
+    assert.equal(await authOpenCode(argv, { sqliteAvailable: false }), 2, `authOpenCode rejects ${argv.join(" ")}`);
+  }
+});
+
+test("parseArgs defaults color to undefined so ansiPalette honors NO_COLOR, TERM=dumb, and non-TTY (L-H4)", () => {
+  assert.equal(parseArgs([]).color, undefined);
+  assert.equal(parseArgs(["--no-color"]).color, false);
+
+  // Per no-color.org, non-empty NO_COLOR disables color while empty NO_COLOR="" does not.
+  assert.equal(ansiPalette({ isTty: true, env: {} })("ok", "hi"), "\u001b[32mhi\u001b[0m");
+  assert.equal(ansiPalette({ isTty: true, env: { NO_COLOR: "" } })("ok", "hi"), "\u001b[32mhi\u001b[0m");
+  assert.equal(ansiPalette({ isTty: true, env: { NO_COLOR: "1" } })("ok", "hi"), "hi");
+  assert.equal(ansiPalette({ isTty: true, env: { TERM: "dumb" } })("ok", "hi"), "hi");
+  assert.equal(ansiPalette({ isTty: false, env: {} })("ok", "hi"), "hi");
+  assert.equal(ansiPalette({ color: false, isTty: true, env: {} })("ok", "hi"), "hi");
+
+  // Non-TTY piped CLI run emits zero ANSI escapes even without --no-color.
+  const piped = runCli(["codex", "--status", "--no-cache"]);
+  assert.equal(piped.stdout.includes("\u001b["), false, "piped CLI output must not contain ANSI escapes");
 });
 
 test("--box enables the compact box widget", () => {
@@ -305,7 +343,7 @@ test("explainLines surfaces active backoff pauses, stale Claude refresh lock, an
 
     recordBackoff("claude", { now, retryAfterSec: 420, home, env: {} });
 
-    const lines = explainLines(["claude", "codex", "antigravity"], {
+    const lines = explainLines(["claude", "codex", "antigravity", "opencode-go"], {
       home,
       now,
       paths: [],
@@ -313,16 +351,30 @@ test("explainLines surfaces active backoff pauses, stale Claude refresh lock, an
       env: {
         PI_QUOTA_CODEX_SOURCE: "codex-cli",
         PI_QUOTA_ANTIGRAVITY_SOURCE: "agy",
+        OPENCODE_API_KEY: "sk-FAKE-opencode-env",
       },
       allowBrowser: false,
       stores: [],
     });
     const output = lines.join("\n");
+    assert.match(output, /credentials: .*claude=1.*opencode-go=1/);
     assert.match(output, /Codex source preference: codex-cli \(PI_QUOTA_CODEX_SOURCE=codex-cli\)/);
     assert.match(output, /Antigravity source preference: agy \(PI_QUOTA_ANTIGRAVITY_SOURCE=agy\)/);
     assert.match(output, /stale OAuth refresh lock detected \(300s old\)/);
     assert.match(output, /PI_QUOTA_RECOVER_STALE_LOCK=1/);
     assert.match(output, /backoff: .*active: claude \(420s left\)/);
+
+    // Pinning Claude to Pi excludes Claude Code from the credentials summary count.
+    const pinnedPiOutput = explainLines(["claude"], {
+      home,
+      now,
+      paths: [],
+      usersRoot: join(home, "no-win"),
+      env: { PI_QUOTA_CLAUDE_SOURCE: "pi" },
+      allowBrowser: false,
+      stores: [],
+    }).join("\n");
+    assert.match(pinnedPiOutput, /credentials: .*claude=0/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

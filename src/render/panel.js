@@ -171,11 +171,12 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
   lines.push(clip(`${paint("bold", title)} ${paint("dim", `· ${meta.join(" · ")}`)}`, contentWidth));
 
   if (!provider.ok) {
-    const wrapped = wrapPlain(provider.error ?? "unavailable", contentWidth - 6);
+    const wrapped = wrapPlain(provider.error ?? "unavailable", Math.max(1, contentWidth - 4));
     lines.push(`  ${paint("danger", "!")} ${paint("warn", wrapped[0])}`);
     for (const extra of wrapped.slice(1)) lines.push(`    ${paint("warn", extra)}`);
     for (const window of provider.windows ?? []) {
-      lines.push(`  ${paint("dim", window.label)} ${renderWindow(window, paint, contentWidth)}`);
+      const windowBudget = Math.max(1, contentWidth - window.label.length - 3);
+      lines.push(`  ${paint("dim", window.label)} ${renderWindow(window, paint, windowBudget)}`);
     }
     return lines;
   }
@@ -186,8 +187,9 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
   }
 
   const labelWidth = Math.max(...provider.windows.map((window) => window.label.length));
+  const windowBudget = Math.max(1, contentWidth - labelWidth - 4);
   for (const window of provider.windows) {
-    lines.push(`  ${paint("dim", window.label.padEnd(labelWidth))}  ${renderWindow(window, paint, contentWidth)}`);
+    lines.push(`  ${paint("dim", window.label.padEnd(labelWidth))}  ${renderWindow(window, paint, windowBudget)}`);
   }
   return lines;
 }
@@ -200,7 +202,7 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
  */
 function renderWindow(window, paint, contentWidth) {
   if (window.remainingPercent === null) {
-    return paint("dim", clip(window.note ?? "no percentage reported", NOTE_MAX));
+    return paint("dim", clip(window.note ?? "no percentage reported", Math.min(NOTE_MAX, contentWidth)));
   }
   const key = thresholdKey(window.remainingPercent);
   const parts = [
@@ -267,15 +269,14 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
   const isWeekly = (window) =>
     window?.id === "weekly" || /week|7d|7-day|seven/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
     (typeof window?.windowSeconds === "number" && window.windowSeconds >= 5 * 86_400 && window.windowSeconds <= 8 * 86_400);
-  const providerFor = (family) => providers.find((provider) => provider.family === family);
+  const providersFor = (family) => providers.filter((provider) => provider.family === family);
   const usedOf = (win) => {
     if (!win) return null;
     if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) return win.usedPercent;
     if (typeof win.remainingPercent === "number" && Number.isFinite(win.remainingPercent)) return 100 - win.remainingPercent;
     return null;
   };
-  const windowFor = (family, matchFiveHour = isFiveHour, matchWeekly = isWeekly) => {
-    const provider = providerFor(family);
+  const windowForProvider = (provider, matchFiveHour = isFiveHour, matchWeekly = isWeekly, fallbackToFirst = true) => {
     const fiveHour = provider?.windows?.find(matchFiveHour) ?? null;
     const weekly = provider?.windows?.find(matchWeekly) ?? null;
     const fiveUsed = usedOf(fiveHour);
@@ -287,52 +288,98 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
     ) {
       return { provider, window: weekly, windowTag: "7d" };
     }
-    return { provider, window: fiveHour ?? provider?.windows?.[0] ?? null, windowTag: null };
+    const fallback = fallbackToFirst ? (provider?.windows?.[0] ?? null) : null;
+    return { provider, window: fiveHour ?? fallback, windowTag: null };
   };
-  const allRows = [
-    { label: "Claude: ", ...windowFor("claude") },
-    { label: "Codex:  ", ...windowFor("codex") },
-    {
-      label: "Agy:    ",
-      ...windowFor(
-        "antigravity",
-        (window) => window.id === "gemini-5h" || (/gemini/i.test(window.id) && isFiveHour(window)),
-        (window) => window.id === "gemini-weekly" || (/gemini/i.test(window.id) && isWeekly(window)),
-      ),
-    },
-    {
-      label: "Agy C/G:",
-      ...windowFor(
-        "antigravity",
-        (window) => window.id === "claude-gpt-5h" || (/(claude|gpt|3p)/i.test(window.id) && isFiveHour(window)),
-        (window) => window.id === "claude-gpt-weekly" || (/(claude|gpt|3p)/i.test(window.id) && isWeekly(window)),
-      ),
-    },
-    { label: "OP-Go:  ", ...windowFor("opencode-go") },
+  const isAgyGeminiFiveHour = (window) => window.id === "gemini-5h" || (/gemini/i.test(window.id) && isFiveHour(window));
+  const isAgyGeminiWeekly = (window) => window.id === "gemini-weekly" || (/gemini/i.test(window.id) && isWeekly(window));
+  const isAgyClaudeGptFiveHour = (window) =>
+    window.id === "claude-gpt-5h" || (/(claude|gpt|3p)/i.test(window.id) && isFiveHour(window));
+  const isAgyClaudeGptWeekly = (window) =>
+    window.id === "claude-gpt-weekly" || (/(claude|gpt|3p)/i.test(window.id) && isWeekly(window));
+
+  /** @type {Array<{ label: string, provider: import("../model.js").QuotaResult | undefined, window: import("../model.js").QuotaWindow | null, windowTag: string | null }>} */
+  const presentRows = [];
+  const pushRowsForProvider = (family, provider) => {
+    if (family === "claude") {
+      presentRows.push({ label: "Claude: ", ...windowForProvider(provider) });
+      return;
+    }
+    if (family === "codex") {
+      presentRows.push({ label: "Codex:  ", ...windowForProvider(provider) });
+      return;
+    }
+    if (family === "antigravity") {
+      if (!provider.ok) {
+        presentRows.push({ label: "Agy:    ", provider, window: null, windowTag: null });
+        return;
+      }
+      const gemini = windowForProvider(provider, isAgyGeminiFiveHour, isAgyGeminiWeekly, false);
+      const claudeGpt = windowForProvider(provider, isAgyClaudeGptFiveHour, isAgyClaudeGptWeekly, false);
+      if (gemini.window) presentRows.push({ label: "Agy:    ", ...gemini });
+      if (claudeGpt.window) presentRows.push({ label: "Agy C/G:", ...claudeGpt });
+      if (!gemini.window && !claudeGpt.window) {
+        presentRows.push({ label: "Agy:    ", ...windowForProvider(provider) });
+      }
+      return;
+    }
+    if (family === "opencode-go") {
+      presentRows.push({ label: "OP-Go:  ", ...windowForProvider(provider) });
+      return;
+    }
+    if (family === "copilot") {
+      presentRows.push({ label: "Copilot:", ...windowForProvider(provider) });
+      return;
+    }
+    if (family === "openrouter") {
+      presentRows.push({ label: "OpenRtr:", ...windowForProvider(provider) });
+      return;
+    }
+    if (family === "github-actions") {
+      presentRows.push({
+        label: "GH Actions:",
+        provider,
+        window: provider.windows?.find((window) => window.id === "monthly") ?? null,
+        windowTag: null,
+      });
+      return;
+    }
+    const label = `${(FAMILY_SHORT[family] ?? family).slice(0, 7)}:`.padEnd(8);
+    presentRows.push({ label, ...windowForProvider(provider) });
+  };
+
+  const canonicalFamilies = ["claude", "codex", "antigravity", "opencode-go", "copilot", "openrouter", "github-actions"];
+  const seenFamilies = new Set(canonicalFamilies);
+  for (const family of canonicalFamilies) {
+    for (const provider of providersFor(family)) {
+      pushRowsForProvider(family, provider);
+    }
+  }
+  for (const provider of providers) {
+    if (!seenFamilies.has(provider.family)) {
+      seenFamilies.add(provider.family);
+      for (const extra of providersFor(provider.family)) {
+        pushRowsForProvider(provider.family, extra);
+      }
+    }
+  }
+
+  const configuredRows = presentRows.filter(({ provider }) => Boolean(provider && provider.notConfigured !== true));
+  const emptyFallbackRows = [
+    { label: "Claude: ", provider: undefined, window: null, windowTag: null },
+    { label: "Codex:  ", provider: undefined, window: null, windowTag: null },
+    { label: "Agy:    ", provider: undefined, window: null, windowTag: null },
+    { label: "OP-Go:  ", provider: undefined, window: null, windowTag: null },
   ];
-  if (providerFor("copilot")) {
-    allRows.push({ label: "Copilot:", ...windowFor("copilot") });
-  }
-  if (providerFor("openrouter")) {
-    allRows.push({ label: "OpenRtr:", ...windowFor("openrouter") });
-  }
-  const ghProvider = providerFor("github-actions");
-  if (ghProvider) {
-    allRows.push({
-      label: "GH Actions:",
-      provider: ghProvider,
-      window: ghProvider.windows?.find((window) => window.id === "monthly") ?? null,
-      windowTag: null,
-    });
-  }
-  const configuredRows = allRows.filter(({ provider }) => Boolean(provider && provider.notConfigured !== true));
-  const rows = configuredRows.length > 0 ? configuredRows : allRows;
+  const rows = configuredRows.length > 0 ? configuredRows : presentRows.length > 0 ? presentRows : emptyFallbackRows;
 
   const content = rows.map(({ label, provider, window, windowTag }) => {
     const name = paint("bold", label);
     if (!provider || !provider.ok) {
-      const error = provider ? errorCaption(provider.error) : "not configured";
-      return { left: `${name} ${paint("danger", `! ${error}`)}`, right: "" };
+      const kind = provider ? errorKind(provider.error) : "missing";
+      const glyph = provider ? errorGlyph(provider.error) : "·";
+      const caption = provider ? errorCaption(provider.error) : "not configured";
+      return { left: `${name} ${paint(statusPaintKeyForKind(kind), `${glyph} ${caption}`)}`, right: "" };
     }
     const used = usedOf(window);
     let mid = paint("unknown", "? n/a");
@@ -383,17 +430,15 @@ export function renderPanel(providers, paint, meta = {}) {
   // Top border: "╭─" + title + dashes + "╮" must equal the content lines' width.
   out.push(paint("accent", `╭─${title}${"─".repeat(Math.max(0, contentWidth - 9))}╮`));
 
-  for (const provider of providers) {
-    for (const line of renderProviderLines(provider, paint, contentWidth)) {
-      out.push(`${paint("accent", "│")} ${padVisible(clip(line, contentWidth), contentWidth)} ${paint("accent", "│")}`);
-    }
+  for (const line of firstPass) {
+    out.push(`${paint("accent", "│")} ${padVisible(clip(line, contentWidth), contentWidth)} ${paint("accent", "│")}`);
   }
 
   out.push(paint("accent", `├${"─".repeat(contentWidth + 2)}┤`));
   const footer = `read-only · ${meta.generatedAt ?? ""}`.trim();
   out.push(`${paint("accent", "│")} ${padVisible(clip(paint("dim", footer), contentWidth), contentWidth)} ${paint("accent", "│")}`);
   for (const warning of meta.warnings ?? []) {
-    for (const piece of wrapPlain(warning, contentWidth - 7)) {
+    for (const piece of wrapPlain(warning, Math.max(1, contentWidth - 6))) {
       out.push(
         `${paint("accent", "│")} ${padVisible(clip(paint("warn", `warn: ${piece}`), contentWidth), contentWidth)} ${paint("accent", "│")}`,
       );
@@ -436,10 +481,10 @@ export function renderCompact(providers, paint) {
   return providers.map((provider) => {
     const window = headlineWindow(provider);
     const remaining = window?.remainingPercent ?? null;
-    const key = provider.ok ? thresholdKey(remaining) : "unknown";
+    const key = provider.ok ? thresholdKey(remaining) : statusPaintKeyForKind(errorKind(provider.error));
     let status;
     if (!provider.ok) {
-      status = `! ${provider.error}`;
+      status = `${errorGlyph(provider.error)} ${provider.error ?? "unavailable"}`;
     } else if (remaining === null) {
       status = "no percentage reported";
     } else {

@@ -342,3 +342,124 @@ test("mergeLastGood never restores a snapshot from a conflicting distinct non-em
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("mergeLastGood does not reset savedAt on cached snapshots older than 60s when updatedAt is unchanged (L-H5)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-unchanged-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const healthy = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      updatedAt: new Date(baseNow).toISOString(),
+    });
+    mergeLastGood({ ...report([healthy]), byFamily: { claude: [healthy] } }, { path, now: baseNow });
+    const rawFirst = readFileSync(path, "utf-8");
+    assert.equal(rawFirst.includes("\n"), false, "last-good.json is written as compact JSON (P-L2)");
+
+    // Replay the exact same cached snapshot 5 minutes later (e.g. --ttl 600).
+    // savedAt must NOT be bumped to baseNow + 5m.
+    mergeLastGood(
+      { ...report([healthy]), byFamily: { claude: [healthy] } },
+      { path, now: baseNow + 5 * 60_000 },
+    );
+    const parsed = JSON.parse(readFileSync(path, "utf-8"));
+    assert.equal(parsed.claude.savedAt, baseNow, "savedAt must remain anchored to original capture time");
+    assert.equal(parsed.claude.entries[0].savedAt, baseNow);
+
+    // At +35 min with maxAgeMs = 30 min, the original snapshot is genuinely stale and discarded.
+    const throttled = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      ok: false,
+      windows: [],
+      error: "rate limited (HTTP 429)",
+    });
+    const stale = mergeLastGood(
+      { ...report([throttled]), byFamily: { claude: [throttled] } },
+      { path, now: baseNow + 35 * 60_000, maxAgeMs: 30 * 60_000 },
+    );
+    assert.deepEqual(stale.restored, []);
+    assert.equal(stale.report.providers[0].ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mergeLastGood refuses cross-store snapshot restore and preserves fresh unmatched entries (L-M9)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-store-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const claudeCodeHealthy = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      account: "user@example.com",
+      source: "/home/u/.claude/.credentials.json",
+      sourceKind: "claude-code",
+      updatedAt: new Date(baseNow).toISOString(),
+      windows: [{ id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, windowSeconds: 18000, note: null }],
+    });
+    mergeLastGood(
+      { ...report([claudeCodeHealthy]), byFamily: { claude: [claudeCodeHealthy] } },
+      { path, now: baseNow },
+    );
+
+    // A failing Pi-store Claude entry (different sourceKind & source) must NOT inherit the Claude Code snapshot.
+    const piFailing = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      account: "other@example.com",
+      source: "/home/u/.pi/agent/auth.json",
+      sourceKind: "pi",
+      ok: false,
+      windows: [],
+      error: "rate limited (HTTP 429)",
+    });
+    const crossStore = mergeLastGood(
+      { ...report([piFailing]), byFamily: { claude: [piFailing] } },
+      { path, now: baseNow + 60_000 },
+    );
+    assert.deepEqual(crossStore.restored, []);
+    assert.equal(crossStore.report.providers[0].ok, false);
+
+    // Now Pi store succeeds with healthy data; the unmatched fresh Claude Code snapshot must still be preserved!
+    const piHealthy = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      account: "other@example.com",
+      source: "/home/u/.pi/agent/auth.json",
+      sourceKind: "pi",
+      updatedAt: new Date(baseNow + 120_000).toISOString(),
+      windows: [{ id: "5h", label: "5h window", usedPercent: 50, remainingPercent: 50, resetsAt: null, resetsInSec: 3600, windowSeconds: 18000, note: null }],
+    });
+    mergeLastGood(
+      { ...report([piHealthy]), byFamily: { claude: [piHealthy] } },
+      { path, now: baseNow + 120_000 },
+    );
+    const savedState = JSON.parse(readFileSync(path, "utf-8"));
+    assert.equal(savedState.claude.entries.length, 2, "fresh unmatched Claude Code entry must be preserved alongside Pi");
+
+    // When Claude Code returns and fails transiently, its own 90%-remaining snapshot is restored!
+    const claudeCodeFailing = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      account: "user@example.com",
+      source: "/home/u/.claude/.credentials.json",
+      sourceKind: "claude-code",
+      ok: false,
+      windows: [],
+      error: "rate limited (HTTP 429)",
+    });
+    const restoredCc = mergeLastGood(
+      { ...report([claudeCodeFailing]), byFamily: { claude: [claudeCodeFailing] } },
+      { path, now: baseNow + 180_000 },
+    );
+    assert.deepEqual(restoredCc.restored, ["claude"]);
+    assert.equal(restoredCc.report.providers[0].ok, true);
+    assert.equal(restoredCc.report.providers[0].sourceKind, "claude-code");
+    assert.equal(restoredCc.report.providers[0].windows[0].remainingPercent, 90);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

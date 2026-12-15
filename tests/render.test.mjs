@@ -390,3 +390,149 @@ test("renderPanel applies ANSI warn color (\\u001b[33m) to error lines", async (
   }
 });
 
+test("buildWindow falls back to resetsInSec when resetsAt is unparseable (L-L2)", () => {
+  const now = 1_800_000_000_000;
+  for (const invalidResetsAt of ["", "not-a-timestamp", -10]) {
+    const win = buildWindow({
+      id: "5h",
+      label: "5h window",
+      usedPercent: 10,
+      resetsAt: invalidResetsAt,
+      resetsInSec: 1800,
+      now,
+    });
+    assert.equal(win.resetsInSec, 1800, `resetsAt=${JSON.stringify(invalidResetsAt)} must fall back to resetsInSec`);
+    assert.equal(win.resetsAt, new Date(now + 1800 * 1000).toISOString());
+  }
+});
+
+test("renderBoxWidget omits Agy C/G when absent, renders all accounts per family, and scopes empty fallback (L-H10, L-M10)", () => {
+  const plainPaint = (_key, text) => text;
+
+  // 1. Antigravity with only Gemini bucket must NOT fabricate Agy C/G from Gemini.
+  const geminiOnly = renderBoxWidget(
+    [
+      providerFixture({
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        windows: [windowFixture({ id: "gemini-5h", label: "Gemini · 5h", usedPercent: 30, remainingPercent: 70 })],
+      }),
+    ],
+    plainPaint,
+    0,
+  ).join("\n");
+  assert.match(geminiOnly, /Agy:\s+◕\s+30%/);
+  assert.equal(geminiOnly.includes("Agy C/G:"), false, "Agy C/G must not fabricate Gemini quota");
+
+  // 2. Antigravity with both buckets renders both with distinct values.
+  const bothBuckets = renderBoxWidget(
+    [
+      providerFixture({
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        windows: [
+          windowFixture({ id: "gemini-5h", label: "Gemini · 5h", usedPercent: 10, remainingPercent: 90 }),
+          windowFixture({ id: "claude-gpt-5h", label: "Claude/GPT · 5h", usedPercent: 45, remainingPercent: 55 }),
+        ],
+      }),
+    ],
+    plainPaint,
+    0,
+  ).join("\n");
+  assert.match(bothBuckets, /Agy:\s+●\s+10%/);
+  assert.match(bothBuckets, /Agy C\/G:\s+◑\s+45%/);
+
+  // 3. Multi-account family renders every account, not just the first.
+  const multiAccount = renderBoxWidget(
+    [
+      providerFixture({
+        family: "codex",
+        account: "acct-1",
+        windows: [windowFixture({ id: "5h", usedPercent: 15, remainingPercent: 85 })],
+      }),
+      providerFixture({
+        family: "codex",
+        account: "acct-2",
+        windows: [windowFixture({ id: "5h", usedPercent: 70, remainingPercent: 30 })],
+      }),
+    ],
+    plainPaint,
+    0,
+  );
+  const codexRows = multiAccount.filter((line) => line.includes("Codex:"));
+  assert.equal(codexRows.length, 2, "both Codex accounts must be rendered");
+  assert.match(codexRows[0], /15%/);
+  assert.match(codexRows[1], /70%/);
+
+  // 4. Empty-configured fallback only renders the requested family, not unrequested families.
+  const unconfiguredSubset = renderBoxWidget(
+    [
+      providerFixture({
+        family: "codex",
+        ok: false,
+        notConfigured: true,
+        windows: [],
+        error: "no codex credential in the Pi store",
+      }),
+    ],
+    plainPaint,
+    0,
+  ).join("\n");
+  assert.match(unconfiguredSubset, /Codex:/);
+  assert.equal(unconfiguredSubset.includes("Claude:"), false);
+  assert.equal(unconfiguredSubset.includes("OP-Go:"), false);
+  assert.equal(unconfiguredSubset.includes("Agy:"), false);
+});
+
+test("renderBoxWidget and renderCompact paint non-OK statuses by errorKind severity (L-L2)", () => {
+  /** @type {Array<{ key: string, text: string }>} */
+  const boxCalls = [];
+  const spyBoxPaint = (key, text) => {
+    boxCalls.push({ key, text });
+    return text;
+  };
+  const providers = [
+    providerFixture({ family: "claude", label: "Claude (Pi)", ok: false, windows: [], error: "HTTP 429 rate limited" }),
+    providerFixture({ family: "codex", label: "Codex (Pi)", ok: false, windows: [], error: "HTTP 401 unauthorized" }),
+  ];
+  const boxText = renderBoxWidget(providers, spyBoxPaint, 0).join("\n");
+  assert.match(boxText, /Claude:\s+… rate-limited upstream/);
+  assert.match(boxText, /Codex:\s+! credential rejected/);
+  assert.ok(boxCalls.some((c) => c.key === "warn" && c.text.includes("rate-limited upstream")));
+  assert.ok(boxCalls.some((c) => c.key === "danger" && c.text.includes("credential rejected")));
+
+  /** @type {Array<{ key: string, text: string }>} */
+  const compactCalls = [];
+  const spyCompactPaint = (key, text) => {
+    compactCalls.push({ key, text });
+    return text;
+  };
+  const compactText = renderCompact(providers, spyCompactPaint).join("\n");
+  assert.match(compactText, /Claude \(Pi\)\s+… HTTP 429 rate limited/);
+  assert.match(compactText, /Codex \(Pi\)\s+! HTTP 401 unauthorized/);
+  assert.ok(compactCalls.some((c) => c.key === "warn" && c.text.includes("HTTP 429")));
+  assert.ok(compactCalls.some((c) => c.key === "danger" && c.text.includes("HTTP 401")));
+});
+
+test("renderPanel avoids redundant second-pass provider rendering and wraps errors at contentWidth - 4 (P-M7, L-M10)", () => {
+  let providerBoldPaints = 0;
+  const spyPaint = (key, text) => {
+    if (key === "bold" && text === "Codex (Pi)") providerBoldPaints += 1;
+    return text;
+  };
+  const lines = renderPanel([providerFixture()], spyPaint, { generatedAt: "2030-01-01T00:00:00.000Z" });
+  assert.equal(providerBoldPaints, 1, "each provider must only be rendered once, reusing firstPass");
+  const widths = new Set(lines.map(visibleLength));
+  assert.equal(widths.size, 1);
+
+  // Error line of exact length contentWidth - 4 fits on one line without spurious wrap.
+  const exactErr = "x".repeat(56);
+  const errLines = renderProviderLines(
+    providerFixture({ ok: false, windows: [], error: exactErr }),
+    (_key, text) => text,
+    60,
+  );
+  assert.equal(errLines.length, 2, "56-char error fits in contentWidth=60 (60 - 4) without wrapping");
+  assert.equal(visibleLength(errLines[1]), 60);
+});
+

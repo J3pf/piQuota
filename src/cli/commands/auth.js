@@ -138,8 +138,19 @@ export async function verifyGoPlan(options = {}) {
 export async function authOpenCode(argv, options = {}) {
   const paste = argv.includes("--paste");
   const noBrowser = argv.includes("--no-browser");
+  let waitSeconds = 180;
   const waitIndex = argv.indexOf("--wait");
-  const waitSeconds = waitIndex >= 0 ? Number(argv[waitIndex + 1]) || 180 : 180;
+  if (waitIndex >= 0) {
+    const rawWait = argv[waitIndex + 1];
+    const parsedWait = typeof rawWait === "string" && rawWait.trim() !== "" ? Number(rawWait) : NaN;
+    if (!Number.isFinite(parsedWait) || parsedWait <= 0) {
+      err(
+        `invalid value for --wait: ${rawWait === undefined || rawWait.trim() === "" ? "(missing)" : rawWait} (expected a positive number of seconds)`,
+      );
+      return 2;
+    }
+    waitSeconds = parsedWait;
+  }
 
   const paths = configPaths({});
   out("OpenCode Go session");
@@ -249,7 +260,7 @@ export async function authStatus() {
     const store = describeStore(path);
     out(`  pi store   ${path} (${store.sizeBytes ?? "?"} bytes)`);
   }
-  const loaded = loadPiCredentials({});
+  const loaded = loadPiCredentials({ paths });
   if (loaded.credentials.length > 0) {
     out(`  pi entries ${loaded.credentials.map((c) => c.family).join(", ")}`);
   }

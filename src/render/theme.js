@@ -86,7 +86,7 @@ export function ansiPalette(options = {}) {
   const env = options.env ?? process.env;
   const isTty = options.isTty ?? Boolean(process.stdout?.isTTY);
   const enabled =
-    options.color ?? (isTty && env.NO_COLOR === undefined && env.TERM !== "dumb");
+    options.color ?? (isTty && !env.NO_COLOR && env.TERM !== "dumb");
   if (!enabled) return (_key, text) => text;
   return (key, text) => `${ANSI[key] ?? ""}${text}${ANSI.reset}`;
 }

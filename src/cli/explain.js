@@ -99,9 +99,20 @@ export function explainLines(families, options = {}) {
     lines.push(`  store  ${path}  exists=${store.exists} file=${store.isFile} bytes=${store.sizeBytes ?? "?"}`);
   }
 
-  const loaded = loadPiCredentials({ ...storeOptions, paths: options.paths });
+  const loaded = loadPiCredentials({ ...storeOptions, paths });
   const counts = new Map();
   for (const credential of loaded.credentials) counts.set(credential.family, (counts.get(credential.family) ?? 0) + 1);
+  // Claude has two sources, and which one is in use is the single most useful
+  // diagnostic for a provider that answers 400 or "not configured".
+  const claudeCode = describeClaudeCodeSource({
+    ...storeOptions,
+    paths: options.claudeCodePaths ?? undefined,
+    now,
+  });
+  const claudeAllowsCli = !/^(pi|anthropic|oauth)$/i.test(String(env.PI_QUOTA_CLAUDE_SOURCE ?? "").trim());
+  if (claudeAllowsCli && claudeCode.hasAccessToken && (counts.get("claude") ?? 0) === 0) {
+    counts.set("claude", 1);
+  }
   const codexSource = normalizeCodexSourceMode(env.PI_QUOTA_CODEX_SOURCE);
   const codexCli =
     codexSource !== "pi"
@@ -125,6 +136,8 @@ export function explainLines(families, options = {}) {
         })
       : null;
   if (agyCli && (counts.get("antigravity") ?? 0) === 0) counts.set("antigravity", 1);
+  const hasOpenCodeEnvKey = typeof env.OPENCODE_API_KEY === "string" && env.OPENCODE_API_KEY.trim() !== "";
+  if (hasOpenCodeEnvKey && (counts.get("opencode-go") ?? 0) === 0) counts.set("opencode-go", 1);
   const allFamilies = [...FAMILIES, "copilot", "openrouter"];
   lines.push("  credentials: " + allFamilies.map((family) => `${family}=${counts.get(family) ?? 0}`).join(" "));
   lines.push(`  Codex source preference: ${codexSource} (PI_QUOTA_CODEX_SOURCE=${env.PI_QUOTA_CODEX_SOURCE ?? "auto"})`);
@@ -148,8 +161,7 @@ export function explainLines(families, options = {}) {
   lines.push("  derived from the Codex JWT (payload only): chatgpt_account_id, chatgpt_plan_type, email");
 
   const hasOpenCodeKey =
-    loaded.credentials.some((c) => c.family === "opencode-go" && Boolean(c.key || c.access)) ||
-    Boolean(env.OPENCODE_API_KEY);
+    loaded.credentials.some((c) => c.family === "opencode-go" && Boolean(c.key || c.access)) || hasOpenCodeEnvKey;
   const cookie = resolveCookie({
     env,
     home: options.home,
@@ -158,13 +170,6 @@ export function explainLines(families, options = {}) {
   });
   lines.push("  opencode-go primary: GET https://opencode.ai/zen/go/v1/usage (Bearer API key)");
   lines.push(`  opencode.ai cookie (fallback): ${cookie.found ? `found via ${cookie.origin} (${cookie.detail})` : `not found (${cookie.detail})`}`);
-  // Claude has two sources, and which one is in use is the single most useful
-  // diagnostic for a provider that answers 400 or "not configured".
-  const claudeCode = describeClaudeCodeSource({
-    ...storeOptions,
-    paths: options.claudeCodePaths ?? undefined,
-    now,
-  });
   lines.push("");
   lines.push("Claude source resolution:");
   lines.push(`  preference: ${env.PI_QUOTA_CLAUDE_SOURCE ?? "auto"} (auto prefers the Claude Code CLI)`);
