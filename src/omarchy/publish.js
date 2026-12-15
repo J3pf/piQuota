@@ -49,9 +49,10 @@ export function resolveOmarchyDir(options = {}) {
 function resolveAssetSyncStampPath(options = {}) {
   const env = options.env ?? process.env;
   const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
+  const home = options.home ?? (env.HOME || homedir());
   const state =
     explicitXdg ||
-    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(homedir(), ".local", "state"));
+    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(home, ".local", "state"));
   return join(state, "pi-quota", "omarchy-assets-sync.json");
 }
 
@@ -103,17 +104,76 @@ function writeRecord(dir, id, record) {
   return { path: target, created: !existed };
 }
 
-/** @type {{ assets: Array<{ file: string, buf: Buffer }>, hash: string } | null} */
+/** @type {{ assetsSrc: string, svgSignature: string, assets: Array<{ file: string, buf: Buffer }>, hash: string } | null} */
 let cachedSvgBundle = null;
 
 /**
- * Load bundled SVG assets from `src/omarchy/assets/` once per process.
+ * Build a lightweight stat signature (`name:mtimeMs:size`) for every bundled
+ * `.svg` file so in-place icon edits invalidate the sync stamp even in fresh
+ * one-shot CLI invocations where `cachedSvgBundle` starts empty.
  *
+ * @param {string} assetsSrc
+ * @returns {string}
+ */
+function computeBundledSvgSignature(assetsSrc) {
+  try {
+    const files = readdirSync(assetsSrc)
+      .filter((file) => file.endsWith(".svg"))
+      .sort();
+    const parts = [];
+    for (const file of files) {
+      const st = statSync(join(assetsSrc, file));
+      parts.push(`${file}:${st.mtimeMs}:${st.size}`);
+    }
+    return parts.join("|");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Build a stat signature for `manifest.json` across every candidate entry under
+ * `pluginsDir` so editing or adding `manifest.json` inside a pre-existing
+ * directory invalidates the sync stamp.
+ *
+ * @param {string} pluginsDir
+ * @returns {string}
+ */
+function computePluginManifestsSignature(pluginsDir) {
+  try {
+    const entries = readdirSync(pluginsDir).sort();
+    const parts = [];
+    for (const name of entries) {
+      const manifestPath = join(pluginsDir, name, "manifest.json");
+      try {
+        const st = statSync(manifestPath);
+        parts.push(`${name}:${st.mtimeMs}:${st.size}`);
+      } catch {
+        parts.push(`${name}:missing`);
+      }
+    }
+    return parts.join("|");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Load bundled SVG assets from `assetsSrc` (default `src/omarchy/assets/`),
+ * memoized per process while its file stat signature remains unchanged.
+ *
+ * @param {string} assetsSrc
+ * @param {string} svgSignature
  * @returns {{ assets: Array<{ file: string, buf: Buffer }>, hash: string }}
  */
-function loadBundledSvgAssets() {
-  if (cachedSvgBundle) return cachedSvgBundle;
-  const assetsSrc = fileURLToPath(new URL("assets", import.meta.url));
+function loadBundledSvgAssets(assetsSrc, svgSignature) {
+  if (
+    cachedSvgBundle &&
+    cachedSvgBundle.assetsSrc === assetsSrc &&
+    cachedSvgBundle.svgSignature === svgSignature
+  ) {
+    return cachedSvgBundle;
+  }
   const entries = [];
   const hasher = createHash("sha256");
   try {
@@ -128,7 +188,7 @@ function loadBundledSvgAssets() {
       hasher.update(buf);
       hasher.update("\0");
     }
-    const bundle = { assets: entries, hash: hasher.digest("hex") };
+    const bundle = { assetsSrc, svgSignature, assets: entries, hash: hasher.digest("hex") };
     if (entries.length > 0) cachedSvgBundle = bundle;
     return bundle;
   } catch {
@@ -206,9 +266,19 @@ function isOmarchyAgentsPlugin(pluginName, manifestPath) {
  * @param {number} pluginsDirMtimeMs
  * @param {string} assetsSrc
  * @param {number} bundledDirMtimeMs
+ * @param {string} bundledSvgSignature
+ * @param {string} manifestsSignature
  * @returns {boolean}
  */
-function isAssetSyncStampFresh(stampPath, pluginsDir, pluginsDirMtimeMs, assetsSrc, bundledDirMtimeMs) {
+function isAssetSyncStampFresh(
+  stampPath,
+  pluginsDir,
+  pluginsDirMtimeMs,
+  assetsSrc,
+  bundledDirMtimeMs,
+  bundledSvgSignature,
+  manifestsSignature,
+) {
   let raw;
   try {
     raw = readFileSync(stampPath, { encoding: "utf-8", flag: "r" });
@@ -229,13 +299,17 @@ function isAssetSyncStampFresh(stampPath, pluginsDir, pluginsDirMtimeMs, assetsS
     stamp.pluginsDirMtimeMs !== pluginsDirMtimeMs ||
     stamp.bundledDir !== assetsSrc ||
     stamp.bundledDirMtimeMs !== bundledDirMtimeMs ||
+    typeof stamp.bundledSvgSignature !== "string" ||
+    stamp.bundledSvgSignature !== bundledSvgSignature ||
+    typeof stamp.manifestsSignature !== "string" ||
+    stamp.manifestsSignature !== manifestsSignature ||
     typeof stamp.bundledHash !== "string" ||
     !stamp.bundledHash ||
     !Array.isArray(stamp.targets)
   ) {
     return false;
   }
-  if (cachedSvgBundle && stamp.bundledHash !== cachedSvgBundle.hash) {
+  if (cachedSvgBundle && cachedSvgBundle.assetsSrc === assetsSrc && stamp.bundledHash !== cachedSvgBundle.hash) {
     return false;
   }
   for (const target of stamp.targets) {
@@ -272,7 +346,7 @@ function isAssetSyncStampFresh(stampPath, pluginsDir, pluginsDirMtimeMs, assetsS
  * steady-state ticks skip redundant SVG reads while still detecting newly
  * installed plugins, deleted icons, manifest changes, or bundled icon updates.
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, home?: string, assetsDir?: string }} [options]
  * @returns {string[]} Paths of written assets.
  */
 export function syncOmarchyAssets(options = {}) {
@@ -287,7 +361,7 @@ export function syncOmarchyAssets(options = {}) {
     return [];
   }
 
-  const assetsSrc = fileURLToPath(new URL("assets", import.meta.url));
+  const assetsSrc = options.assetsDir ?? fileURLToPath(new URL("assets", import.meta.url));
   let assetsSrcStat;
   try {
     assetsSrcStat = statSync(assetsSrc);
@@ -296,6 +370,8 @@ export function syncOmarchyAssets(options = {}) {
     return [];
   }
 
+  const bundledSvgSignature = computeBundledSvgSignature(assetsSrc);
+  const manifestsSignature = computePluginManifestsSignature(pluginsDir);
   const stampPath = resolveAssetSyncStampPath(options);
   if (
     isAssetSyncStampFresh(
@@ -304,12 +380,14 @@ export function syncOmarchyAssets(options = {}) {
       pluginsDirStat.mtimeMs,
       assetsSrc,
       assetsSrcStat.mtimeMs,
+      bundledSvgSignature,
+      manifestsSignature,
     )
   ) {
     return [];
   }
 
-  const { assets: svgAssets, hash: bundledHash } = loadBundledSvgAssets();
+  const { assets: svgAssets, hash: bundledHash } = loadBundledSvgAssets(assetsSrc, bundledSvgSignature);
   if (svgAssets.length === 0) return [];
 
   const expectedFiles = svgAssets.map(({ file }) => `pi-${file}`);
@@ -350,6 +428,8 @@ export function syncOmarchyAssets(options = {}) {
 
   try {
     const finalPluginsStat = statSync(pluginsDir);
+    const finalBundledSvgSignature = computeBundledSvgSignature(assetsSrc);
+    const finalManifestsSignature = computePluginManifestsSignature(pluginsDir);
     writeFileAtomically(
       stampPath,
       JSON.stringify({
@@ -358,6 +438,8 @@ export function syncOmarchyAssets(options = {}) {
         pluginsDirMtimeMs: finalPluginsStat.mtimeMs,
         bundledDir: assetsSrc,
         bundledDirMtimeMs: assetsSrcStat.mtimeMs,
+        bundledSvgSignature: finalBundledSvgSignature,
+        manifestsSignature: finalManifestsSignature,
         bundledHash,
         targets,
       }),

@@ -825,6 +825,44 @@ type RefreshOptions = {
   wait?: boolean;
 };
 
+/**
+ * Merge a queued refresh request with an incoming one, preserving the strictest
+ * freshness guarantee (`bypassBackoff` > `bypassCache` > shortest `ttlSec`).
+ */
+export function mergeRefreshRequests(current: RefreshRequest | null, nextReq: RefreshRequest): RefreshRequest {
+  if (!current) {
+    return nextReq.bypassCache ? { ...nextReq, ttlSec: null } : nextReq;
+  }
+  const mergedFamily =
+    current.onlyFamily && nextReq.onlyFamily && current.onlyFamily === nextReq.onlyFamily
+      ? current.onlyFamily
+      : null;
+  const mergedBypassCache = current.bypassCache || nextReq.bypassCache;
+  const mergedTtl = mergedBypassCache
+    ? null
+    : current.ttlSec !== null && nextReq.ttlSec !== null
+      ? Math.min(current.ttlSec, nextReq.ttlSec)
+      : (current.ttlSec ?? nextReq.ttlSec);
+  return {
+    ctx: nextReq.ctx,
+    bypassCache: mergedBypassCache,
+    bypassBackoff: current.bypassBackoff || nextReq.bypassBackoff,
+    ttlSec: mergedTtl,
+    onlyFamily: mergedFamily,
+  };
+}
+
+/**
+ * Map a refresh request's cache policy to CLI flags, ensuring `--force` takes
+ * precedence over `--no-cache`, and `--no-cache` takes precedence over `--ttl`.
+ */
+export function refreshCacheArgs(req: Pick<RefreshRequest, "bypassBackoff" | "bypassCache" | "ttlSec">): string[] {
+  if (req.bypassBackoff) return ["--force"];
+  if (req.bypassCache) return ["--no-cache"];
+  if (typeof req.ttlSec === "number" && req.ttlSec > 0) return ["--ttl", String(req.ttlSec)];
+  return [];
+}
+
 export default function quotaPanelExtension(pi: ExtensionAPI): void {
   let report: QuotaReport | null = null;
   let reportVersion = 0;
@@ -1185,36 +1223,12 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
   }
 
   function queuePendingRefresh(nextReq: RefreshRequest): void {
-    if (!pendingRefresh) {
-      pendingRefresh = nextReq;
-      return;
-    }
-    const mergedFamily =
-      pendingRefresh.onlyFamily && nextReq.onlyFamily && pendingRefresh.onlyFamily === nextReq.onlyFamily
-        ? pendingRefresh.onlyFamily
-        : null;
-    const mergedTtl =
-      pendingRefresh.ttlSec !== null && nextReq.ttlSec !== null
-        ? Math.min(pendingRefresh.ttlSec, nextReq.ttlSec)
-        : (pendingRefresh.ttlSec ?? nextReq.ttlSec);
-    pendingRefresh = {
-      ctx: nextReq.ctx,
-      bypassCache: pendingRefresh.bypassCache || nextReq.bypassCache,
-      bypassBackoff: pendingRefresh.bypassBackoff || nextReq.bypassBackoff,
-      ttlSec: mergedTtl,
-      onlyFamily: mergedFamily,
-    };
+    pendingRefresh = mergeRefreshRequests(pendingRefresh, nextReq);
   }
 
   async function executeRefresh(req: RefreshRequest, epoch: number): Promise<void> {
-    const { ctx, bypassCache, bypassBackoff, ttlSec, onlyFamily } = req;
-    const cacheArgs = bypassBackoff
-      ? ["--force"]
-      : typeof ttlSec === "number" && ttlSec > 0
-        ? ["--ttl", String(ttlSec)]
-        : bypassCache
-          ? ["--no-cache"]
-          : [];
+    const { ctx, onlyFamily } = req;
+    const cacheArgs = refreshCacheArgs(req);
     const baseArgs = onlyFamily && report ? ["--json", onlyFamily, ...cacheArgs] : ["--json", ...cacheArgs];
     const cliArgs = isOmarchyPresent() ? [...baseArgs, "--sync-omarchy"] : baseArgs;
     const outcome = await runCli(cliArgs);

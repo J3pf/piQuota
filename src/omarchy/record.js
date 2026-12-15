@@ -125,12 +125,21 @@ function windowTitle(window, provider) {
 function mapLimits(windows, provider) {
   const limits = [];
   for (const window of windows ?? []) {
-    // A window without a percentage would otherwise read as "0% used".
-    if (typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
+    let percent;
+    if (typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent)) {
+      percent = Math.min(1, Math.max(0, window.usedPercent / 100));
+    } else if (provider?.family === "openrouter" && provider.ok === true && window.usedPercent === null) {
+      // Healthy OpenRouter accounts emit null percentages for $0 funded credits
+      // (depleted -> 100% used) and uncapped pay-as-you-go spend (0% capped usage).
+      percent = window.id === "credits" ? 1 : 0;
+    } else {
+      // A window without a percentage would otherwise read as "0% used".
+      continue;
+    }
     limits.push({
       label: redact(window.label || window.id || "Limit"),
       title: redact(windowTitle(window, provider)),
-      percent: Math.min(1, Math.max(0, window.usedPercent / 100)),
+      percent,
       resetsAt: typeof window.resetsAt === "string" ? window.resetsAt : "",
     });
   }

@@ -132,6 +132,7 @@ function familiesOfReport(report) {
  *   ageMs: number,
  *   path: string,
  *   partial: boolean,
+ *   excludedFamilies: string[],
  *   familySavedAt: Record<string, number>,
  * } | null}
  */
@@ -154,12 +155,22 @@ export function readCache(options = {}) {
     return null;
   }
   if (!parsed || typeof parsed !== "object") return null;
-  const envelope = /** @type {{ report?: import("./engine.js").PiQuotaReport, savedAt?: unknown, partial?: unknown, familySavedAt?: unknown }} */ (parsed);
+  const envelope = /** @type {{ report?: import("./engine.js").PiQuotaReport, savedAt?: unknown, partial?: unknown, excludedFamilies?: unknown, familySavedAt?: unknown }} */ (parsed);
   const report = envelope.report;
   if (!report || !Array.isArray(report.providers)) return null;
 
   const savedAt = typeof envelope.savedAt === "number" ? envelope.savedAt : null;
   if (savedAt === null) return null;
+
+  const excludedFamilies = Array.isArray(envelope.excludedFamilies)
+    ? Array.from(
+        new Set(
+          envelope.excludedFamilies
+            .map((fam) => (typeof fam === "string" ? fam.trim().toLowerCase() : ""))
+            .filter(Boolean),
+        ),
+      ).sort()
+    : [];
 
   const rawFamilySavedAt =
     envelope.familySavedAt && typeof envelope.familySavedAt === "object" && !Array.isArray(envelope.familySavedAt)
@@ -176,7 +187,7 @@ export function readCache(options = {}) {
   let effectiveReport = report;
   /** @type {Record<string, number>} */
   let survivingFamilySavedAt = { ...allFamilySavedAt };
-  let droppedAny = false;
+  let droppedExpired = false;
 
   if (!options.ignoreTtl) {
     if (allFamilies.length === 0) {
@@ -201,7 +212,7 @@ export function readCache(options = {}) {
         survivingFamilySavedAt = Object.fromEntries(
           freshFamilies.map((family) => [family, allFamilySavedAt[family]]),
         );
-        droppedAny = true;
+        droppedExpired = true;
       }
     }
   }
@@ -227,7 +238,8 @@ export function readCache(options = {}) {
     report: effectiveReport,
     ageMs,
     path,
-    partial: Boolean(envelope.partial) || droppedAny,
+    partial: Boolean(envelope.partial) || droppedExpired,
+    excludedFamilies,
     familySavedAt: survivingFamilySavedAt,
   };
 }
@@ -240,9 +252,11 @@ export function readCache(options = {}) {
  *   ttlMs?: number,
  *   merge?: boolean,
  *   partial?: boolean,
- *   existingHit?: { report: import("./engine.js").PiQuotaReport, partial?: boolean, familySavedAt?: Record<string, number> } | null,
+ *   excludedFamilies?: Iterable<string>,
+ *   existingHit?: { report: import("./engine.js").PiQuotaReport, partial?: boolean, excludedFamilies?: string[], familySavedAt?: Record<string, number> } | null,
  *   existingReport?: import("./engine.js").PiQuotaReport | null,
  *   existingPartial?: boolean,
+ *   existingExcludedFamilies?: Iterable<string>,
  *   existingFamilySavedAt?: Record<string, number>,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
@@ -254,7 +268,7 @@ export function writeCache(report, options = {}) {
   const now = options.now ?? Date.now();
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
 
-  /** @type {{ report: import("./engine.js").PiQuotaReport, partial?: boolean, familySavedAt?: Record<string, number> } | null} */
+  /** @type {{ report: import("./engine.js").PiQuotaReport, partial?: boolean, excludedFamilies?: string[], familySavedAt?: Record<string, number> } | null} */
   let existing = null;
   if (options.merge) {
     if (Object.hasOwn(options, "existingHit")) {
@@ -263,6 +277,9 @@ export function writeCache(report, options = {}) {
       existing = {
         report: options.existingReport,
         partial: Boolean(options.existingPartial),
+        excludedFamilies: options.existingExcludedFamilies
+          ? Array.from(options.existingExcludedFamilies, (fam) => String(fam).trim().toLowerCase()).filter(Boolean)
+          : [],
         familySavedAt: options.existingFamilySavedAt ?? {},
       };
     } else {
@@ -286,7 +303,8 @@ export function writeCache(report, options = {}) {
   for (const family of newFamilies) {
     familySavedAt[family] = now;
   }
-  for (const family of familiesOfReport(finalReport)) {
+  const finalFamilyList = familiesOfReport(finalReport);
+  for (const family of finalFamilyList) {
     if (typeof familySavedAt[family] !== "number") {
       familySavedAt[family] = now;
     }
@@ -296,9 +314,28 @@ export function writeCache(report, options = {}) {
     ? Boolean(options.partial) && (!existing || Boolean(existing.partial))
     : Boolean(options.partial);
 
+  const finalFamilies = new Set(finalFamilyList);
+  const excludedCandidates = new Set();
+  if (options.merge && Boolean(options.partial) && existing && !existing.partial) {
+    for (const fam of existing.excludedFamilies ?? []) {
+      const normalized = typeof fam === "string" ? fam.trim().toLowerCase() : "";
+      if (normalized) excludedCandidates.add(normalized);
+    }
+  }
+  if (options.excludedFamilies) {
+    for (const fam of options.excludedFamilies) {
+      const normalized = String(fam).trim().toLowerCase();
+      if (normalized) excludedCandidates.add(normalized);
+    }
+  }
+  const finalExcludedFamilies = Array.from(excludedCandidates)
+    .filter((fam) => !finalFamilies.has(fam))
+    .sort();
+
   const payload = JSON.stringify({
     savedAt: now,
     partial: finalPartial,
+    excludedFamilies: finalExcludedFamilies,
     familySavedAt,
     report: sanitizeReportForExport(finalReport),
   });
@@ -402,7 +439,9 @@ export async function withCache(options, loader) {
         }
       } else {
         const hasAllRequired = !hasRequired || required.every((fam) => fam in cachedByFamily);
-        const canUseHit = hasRequired ? hasAllRequired : !existingHit.partial;
+        const existingExcluded = existingHit.excludedFamilies ?? [];
+        const exclusionsCompatible = existingExcluded.every((fam) => excludeSet.has(fam));
+        const canUseHit = !existingHit.partial && hasAllRequired && exclusionsCompatible;
         if (canUseHit) {
           if (hasRequired || hasExclusions) {
             const allowedSet = hasRequired
@@ -437,7 +476,7 @@ export async function withCache(options, loader) {
   const report = await loader();
   const writeNow = options.now ?? Date.now();
   const shouldMerge = isPartial || hasExclusions || Boolean(options.merge);
-  const isWritePartial = isPartial || hasExclusions || Boolean(options.partial);
+  const isWritePartial = isPartial || Boolean(options.partial);
   const freshExisting = shouldMerge
     ? readCache({ ...options, now: writeNow, ignoreTtl: false })
     : null;
@@ -446,6 +485,7 @@ export async function withCache(options, loader) {
     now: writeNow,
     merge: shouldMerge,
     partial: isWritePartial,
+    excludedFamilies: hasExclusions ? excludeSet : undefined,
     existingHit: freshExisting,
   });
   return { report, cached: false, ageMs: 0 };

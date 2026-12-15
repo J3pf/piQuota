@@ -66,7 +66,7 @@ test("withCache eliminates the omarchy 0% cache-hit loop on repeat excluded-fami
       return makeReport(["antigravity", "opencode-go"], ["antigravity: minor note"]);
     };
 
-    // First `piquota omarchy` run with native claude & codex excluded writes partial: true.
+    // First `piquota omarchy` run with native claude & codex excluded writes partial: false + excludedFamilies.
     const first = await withCache(
       {
         path,
@@ -82,9 +82,10 @@ test("withCache eliminates the omarchy 0% cache-hit loop on repeat excluded-fami
     assert.equal(loads, 1);
 
     const envelope = JSON.parse(readFileSync(path, "utf-8"));
-    assert.equal(envelope.partial, true);
+    assert.equal(envelope.partial, false);
+    assert.deepEqual(envelope.excludedFamilies, ["claude", "codex"]);
 
-    // Second repeat run within TTL MUST hit cache even though envelope.partial === true.
+    // Second repeat run within TTL MUST hit cache when exclusions match.
     const second = await withCache(
       {
         path,
@@ -245,5 +246,211 @@ test("writeCache persists compact JSON without pretty-print whitespace while red
     assert.equal(hit.report.providers[0].account, "<email>");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD2-001: explicit subset and expiry-evicted caches never drop copilot/openrouter, while repeat omarchy hits preserve them", async () => {
+  // Scenario 1 & 2: explicit subset run (without full-discovery base) must miss on both full `piquota` and `piquota omarchy`.
+  const dir1 = mkdtempSync(join(tmpdir(), "pi-quota-cache-jd2-001-a-"));
+  const path1 = join(dir1, "usage.json");
+  try {
+    const subset = await withCache(
+      {
+        path: path1,
+        now: NOW,
+        ttlMs: 60_000,
+        families: ["claude", "codex", "antigravity", "opencode-go"],
+      },
+      async () => makeReport(["claude", "codex", "antigravity", "opencode-go"]),
+    );
+    assert.equal(subset.cached, false);
+    assert.equal(JSON.parse(readFileSync(path1, "utf-8")).partial, true);
+
+    // Scenario 1: full `piquota` run (passes requiredFamilies) must NOT serve the explicit-subset cache.
+    let fullLoads = 0;
+    const fullRun = await withCache(
+      {
+        path: path1,
+        now: NOW + 5_000,
+        ttlMs: 60_000,
+        requiredFamilies: ["claude", "codex", "antigravity", "opencode-go"],
+      },
+      async () => {
+        fullLoads += 1;
+        return makeReport(["claude", "codex", "antigravity", "opencode-go", "copilot", "openrouter"]);
+      },
+    );
+    assert.equal(fullRun.cached, false, "full run must reject explicit-subset partial cache");
+    assert.equal(fullLoads, 1);
+    assert.deepEqual(
+      Object.keys(fullRun.report.byFamily).sort(),
+      ["antigravity", "claude", "codex", "copilot", "opencode-go", "openrouter"],
+    );
+
+    // Reset to an explicit-subset cache and verify Scenario 2: `piquota omarchy` also rejects it.
+    rmSync(path1, { force: true });
+    await withCache(
+      {
+        path: path1,
+        now: NOW,
+        ttlMs: 60_000,
+        families: ["claude", "codex", "antigravity", "opencode-go"],
+      },
+      async () => makeReport(["claude", "codex", "antigravity", "opencode-go"]),
+    );
+
+    let omarchyLoads = 0;
+    const omarchyRun = await withCache(
+      {
+        path: path1,
+        now: NOW + 5_000,
+        ttlMs: 60_000,
+        merge: true,
+        excludeFamilies: new Set(["claude", "codex"]),
+        requiredFamilies: ["antigravity", "opencode-go"],
+      },
+      async () => {
+        omarchyLoads += 1;
+        return makeReport(["antigravity", "opencode-go", "copilot", "openrouter"]);
+      },
+    );
+    assert.equal(omarchyRun.cached, false, "piquota omarchy must reject explicit-subset partial cache");
+    assert.equal(omarchyLoads, 1);
+    assert.ok("copilot" in omarchyRun.report.byFamily);
+    assert.ok("openrouter" in omarchyRun.report.byFamily);
+  } finally {
+    rmSync(dir1, { recursive: true, force: true });
+  }
+
+  // Scenario 3: expired copilot/openrouter eviction sets partial: true and forces a full refresh.
+  const dir2 = mkdtempSync(join(tmpdir(), "pi-quota-cache-jd2-001-b-"));
+  const path2 = join(dir2, "usage.json");
+  try {
+    writeCache(
+      makeReport(["claude", "codex", "antigravity", "opencode-go", "copilot", "openrouter"], [], NOW),
+      { path: path2, now: NOW },
+    );
+    // Subset refresh at NOW + 40s keeps partial: false while leaving copilot/openrouter at NOW.
+    writeCache(
+      makeReport(["claude", "codex", "antigravity", "opencode-go"], [], NOW + 40_000),
+      { path: path2, now: NOW + 40_000, ttlMs: 60_000, merge: true, partial: true },
+    );
+    assert.equal(JSON.parse(readFileSync(path2, "utf-8")).partial, false);
+
+    // At NOW + 70s (ttlMs 60s), copilot/openrouter are expired and evicted -> readCache returns partial: true.
+    const inspected = readCache({ path: path2, now: NOW + 70_000, ttlMs: 60_000 });
+    assert.ok(inspected);
+    assert.equal(inspected.partial, true, "evicting expired families must mark readCache hit as partial");
+    assert.equal("copilot" in inspected.report.byFamily, false);
+    assert.equal("openrouter" in inspected.report.byFamily, false);
+
+    let rediscovered = 0;
+    const afterEviction = await withCache(
+      {
+        path: path2,
+        now: NOW + 70_000,
+        ttlMs: 60_000,
+        requiredFamilies: ["claude", "codex", "antigravity", "opencode-go"],
+      },
+      async () => {
+        rediscovered += 1;
+        return makeReport(["claude", "codex", "antigravity", "opencode-go", "copilot", "openrouter"], [], NOW + 70_000);
+      },
+    );
+    assert.equal(afterEviction.cached, false, "full run must miss after copilot/openrouter expiry eviction");
+    assert.equal(rediscovered, 1);
+    assert.ok("copilot" in afterEviction.report.byFamily);
+    assert.ok("openrouter" in afterEviction.report.byFamily);
+  } finally {
+    rmSync(dir2, { recursive: true, force: true });
+  }
+
+  // Scenario 4: repeat `piquota omarchy` gets cache hit preserving copilot/openrouter, and subset merge trims excludedFamilies.
+  const dir3 = mkdtempSync(join(tmpdir(), "pi-quota-cache-jd2-001-c-"));
+  const path3 = join(dir3, "usage.json");
+  try {
+    let omarchyLoads = 0;
+    const first = await withCache(
+      {
+        path: path3,
+        now: NOW,
+        ttlMs: 60_000,
+        merge: true,
+        excludeFamilies: new Set(["claude", "codex"]),
+        requiredFamilies: ["antigravity", "opencode-go"],
+      },
+      async () => {
+        omarchyLoads += 1;
+        return makeReport(["antigravity", "opencode-go", "copilot", "openrouter"]);
+      },
+    );
+    assert.equal(first.cached, false);
+    assert.equal(omarchyLoads, 1);
+    const saved1 = JSON.parse(readFileSync(path3, "utf-8"));
+    assert.equal(saved1.partial, false);
+    assert.deepEqual(saved1.excludedFamilies, ["claude", "codex"]);
+
+    const second = await withCache(
+      {
+        path: path3,
+        now: NOW + 10_000,
+        ttlMs: 60_000,
+        merge: true,
+        excludeFamilies: new Set(["claude", "codex"]),
+        requiredFamilies: ["antigravity", "opencode-go"],
+      },
+      async () => {
+        omarchyLoads += 1;
+        return makeReport(["antigravity", "opencode-go"]);
+      },
+    );
+    assert.equal(second.cached, true, "repeat omarchy run must hit cache");
+    assert.equal(omarchyLoads, 1);
+    assert.deepEqual(
+      Object.keys(second.report.byFamily).sort(),
+      ["antigravity", "copilot", "opencode-go", "openrouter"],
+      "repeat omarchy cache hit must preserve auto-discovered copilot and openrouter",
+    );
+
+    // Merging an explicit subset run (`claude`) into the non-partial omarchy cache preserves partial: false
+    // and removes `claude` from excludedFamilies (leaving only `codex`).
+    const subsetRefresh = await withCache(
+      {
+        path: path3,
+        now: NOW + 15_000,
+        ttlMs: 60_000,
+        families: ["claude"],
+      },
+      async () => makeReport(["claude"], [], NOW + 15_000),
+    );
+    assert.equal(subsetRefresh.cached, false);
+    const saved2 = JSON.parse(readFileSync(path3, "utf-8"));
+    assert.equal(saved2.partial, false, "subset merge into non-partial cache must preserve partial: false");
+    assert.deepEqual(saved2.excludedFamilies, ["codex"], "refreshed family must be removed from excludedFamilies");
+
+    // Now an omarchy run excluding only `codex` hits cache and includes fresh `claude` + `copilot` + `openrouter`.
+    let partialExclLoads = 0;
+    const excludeCodexOnly = await withCache(
+      {
+        path: path3,
+        now: NOW + 20_000,
+        ttlMs: 60_000,
+        merge: true,
+        excludeFamilies: new Set(["codex"]),
+        requiredFamilies: ["claude", "antigravity", "opencode-go"],
+      },
+      async () => {
+        partialExclLoads += 1;
+        return makeReport(["claude", "antigravity", "opencode-go"]);
+      },
+    );
+    assert.equal(excludeCodexOnly.cached, true);
+    assert.equal(partialExclLoads, 0);
+    assert.deepEqual(
+      Object.keys(excludeCodexOnly.report.byFamily).sort(),
+      ["antigravity", "claude", "copilot", "opencode-go", "openrouter"],
+    );
+  } finally {
+    rmSync(dir3, { recursive: true, force: true });
   }
 });

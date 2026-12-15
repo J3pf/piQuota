@@ -1264,3 +1264,133 @@ test("P-H8: resolveCookieAsync works end-to-end without blocking and readability
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("JD2-003: fetchGoStatusApi treats per-org 403 as org-scoped while short-circuiting on 401", async () => {
+  // (a) Stale cached workspace returning 403 falls through to /console/api/orgs and succeeds on a valid org.
+  const homeA = mkdtempSync(join(tmpdir(), "pi-quota-jd2-003-a-"));
+  try {
+    const wsPath = configPaths({ home: homeA, env: {} }).workspacePath;
+    writeSecretFile(wsPath, "wrk_stale_403");
+    const calls = [];
+    const res = await fetchGoStatusApi({
+      home: homeA,
+      env: {},
+      cookie: "valid-session",
+      now: NOW,
+      fetchFn: async (url, init) => {
+        const u = String(url);
+        const org = init?.headers?.["x-org-id"] ?? null;
+        calls.push({ u, org });
+        if (u.endsWith("/orgs")) {
+          return new Response(JSON.stringify([{ id: "wrk_stale_403" }, { id: "wrk_valid_200" }]), { status: 200 });
+        }
+        if (org === "wrk_stale_403") {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403 });
+        }
+        if (org === "wrk_valid_200") {
+          return new Response(
+            JSON.stringify({
+              access: { meters: { fiveHour: { limitMicroCents: 1000, usedMicroCents: 250 } } },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(res.ok, true, "403 on stale cached workspace must fall through to /console/api/orgs");
+    assert.equal(res.workspaceId, "wrk_valid_200");
+    assert.equal(calls.some((c) => c.u.endsWith("/orgs")), true);
+    assert.equal(readFileSync(wsPath, "utf-8").trim(), "wrk_valid_200", "workspace file must update to valid org");
+  } finally {
+    rmSync(homeA, { recursive: true, force: true });
+  }
+
+  // (b) Multi-org account where org 1 returns 403 and org 2 succeeds (and cross-batch when batch 1 all return 403).
+  const homeB = mkdtempSync(join(tmpdir(), "pi-quota-jd2-003-b-"));
+  try {
+    const sameBatch = await fetchGoStatusApi({
+      home: homeB,
+      env: {},
+      cookie: "valid-session",
+      now: NOW,
+      fetchFn: async (url, init) => {
+        if (String(url).endsWith("/orgs")) {
+          return new Response(JSON.stringify([{ id: "org_forbidden" }, { id: "org_ok" }]), { status: 200 });
+        }
+        const org = init?.headers?.["x-org-id"];
+        if (org === "org_forbidden") return new Response("forbidden", { status: 403 });
+        if (org === "org_ok") {
+          return new Response(
+            JSON.stringify({
+              access: { meters: { fiveHour: { limitMicroCents: 1000, usedMicroCents: 100 } } },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(sameBatch.ok, true, "org 2 must succeed after org 1 returns 403");
+    assert.equal(sameBatch.workspaceId, "org_ok");
+
+    // Cross-batch: first 3 orgs return 403, org 4 in batch 2 succeeds.
+    const homeB2 = mkdtempSync(join(tmpdir(), "pi-quota-jd2-003-b2-"));
+    try {
+      const nextBatch = await fetchGoStatusApi({
+        home: homeB2,
+        env: {},
+        cookie: "valid-session",
+        now: NOW,
+        fetchFn: async (url, init) => {
+          if (String(url).endsWith("/orgs")) {
+            return new Response(
+              JSON.stringify([{ id: "org_1" }, { id: "org_2" }, { id: "org_3" }, { id: "org_4" }]),
+              { status: 200 },
+            );
+          }
+          const org = init?.headers?.["x-org-id"];
+          if (org === "org_4") {
+            return new Response(
+              JSON.stringify({
+                access: { meters: { fiveHour: { limitMicroCents: 1000, usedMicroCents: 150 } } },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("forbidden", { status: 403 });
+        },
+      });
+      assert.equal(nextBatch.ok, true, "403 in batch 1 must not abort subsequent org batches");
+      assert.equal(nextBatch.workspaceId, "org_4");
+    } finally {
+      rmSync(homeB2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(homeB, { recursive: true, force: true });
+  }
+
+  // (c) HTTP 401 on cached workspace still short-circuits immediately without calling /console/api/orgs.
+  const homeC = mkdtempSync(join(tmpdir(), "pi-quota-jd2-003-c-"));
+  try {
+    const wsPath = configPaths({ home: homeC, env: {} }).workspacePath;
+    writeSecretFile(wsPath, "wrk_cached_401");
+    const calls = [];
+    const res = await fetchGoStatusApi({
+      home: homeC,
+      env: {},
+      cookie: "expired-session",
+      now: NOW,
+      fetchFn: async (url) => {
+        calls.push(String(url));
+        return new Response("unauthorized", { status: 401 });
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.authError, true);
+    assert.equal(calls.length, 1, "HTTP 401 on cached workspace must abort immediately");
+    assert.equal(calls[0], "https://opencode.ai/console/api/go/status");
+  } finally {
+    rmSync(homeC, { recursive: true, force: true });
+  }
+});

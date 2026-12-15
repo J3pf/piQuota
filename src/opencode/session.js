@@ -516,7 +516,10 @@ export async function fetchGoStatusApi(options = {}) {
       headers: { ...headers, "x-org-id": orgId },
     });
     if (!response.ok) {
-      if (response.authError) sawAuthError = true;
+      // HTTP 401 on /go/status indicates a rejected/expired session cookie;
+      // HTTP 403 can be org-scoped (e.g. stale cached workspace or an org
+      // without Go access), so continue probing /console/api/orgs and sibling orgs.
+      if (response.status === 401) sawAuthError = true;
       errors.push(response.error ?? `HTTP ${response.status}`);
       return null;
     }

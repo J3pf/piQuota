@@ -147,19 +147,37 @@ if [[ "$MODE" == "uninstall" ]]; then
   OMARCHY_DIR="${PI_QUOTA_OMARCHY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/usage}"
   rm -f "$OMARCHY_DIR"/pi-*.json
   # Remove only pi-*.svg icons from Omarchy agents/quota plugins; never touch non-prefixed SVGs.
-  OMARCHY_PLUGINS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
-  if [[ -d "$OMARCHY_PLUGINS_DIR" ]]; then
-    for plugin_dir in "$OMARCHY_PLUGINS_DIR"/*; do
+  OMARCHY_PLUGIN_DIRS=("$HOME/.config/omarchy/plugins")
+  XDG_OMARCHY_PLUGINS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
+  if [[ "$XDG_OMARCHY_PLUGINS_DIR" != "$HOME/.config/omarchy/plugins" ]]; then
+    OMARCHY_PLUGIN_DIRS+=("$XDG_OMARCHY_PLUGINS_DIR")
+  fi
+  for plugins_dir in "${OMARCHY_PLUGIN_DIRS[@]}"; do
+    [[ -d "$plugins_dir" ]] || continue
+    for plugin_dir in "$plugins_dir"/*; do
       [[ -d "$plugin_dir/assets" ]] || continue
       plugin_name="$(basename -- "$plugin_dir")"
-      case "$plugin_name" in
+      plugin_name_lc="$(printf '%s' "$plugin_name" | tr '[:upper:]' '[:lower:]')"
+      matched=false
+      case "$plugin_name_lc" in
         agents|*.agents|quota|*.quota)
-          rm -f "$plugin_dir/assets"/pi-*.svg
+          matched=true
           ;;
       esac
+      if [[ "$matched" != "true" && -f "$plugin_dir/manifest.json" ]]; then
+        if grep -Eqi '"id"[[:space:]]*:[[:space:]]*"([a-z0-9_-]+\.)?(agents|quota)"|"name"[[:space:]]*:[[:space:]]*"((ai|omarchy)[[:space:]]+)?(agents|quota)"' "$plugin_dir/manifest.json" 2>/dev/null; then
+          matched=true
+        fi
+      fi
+      if [[ "$matched" == "true" ]]; then
+        rm -f "$plugin_dir/assets"/pi-*.svg
+      fi
     done
-  fi
+  done
   rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/pi-quota/omarchy-assets-sync.json"
+  if [[ "${XDG_STATE_HOME:-$HOME/.local/state}" != "$HOME/.local/state" ]]; then
+    rm -f "$HOME/.local/state/pi-quota/omarchy-assets-sync.json"
+  fi
   if command -v omarchy-shell >/dev/null 2>&1; then
     omarchy-shell -q omarchy.agents refresh >/dev/null 2>&1 || true
   fi

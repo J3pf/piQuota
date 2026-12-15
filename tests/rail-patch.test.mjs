@@ -505,11 +505,29 @@ test("systemd timer cadence and install.sh safety guards, PATH prepending, and S
     assert.ok(pathLine.includes(fakeBin), "systemd PATH must include custom BIN_DIR");
     assert.ok(pathLine.includes(dirname(process.execPath)), "systemd PATH must include Node binary dir");
 
-    // Seed Omarchy plugin SVGs (both native non-prefixed and pi-prefixed) and verify --uninstall removes only pi-*.svg.
+    // Seed Omarchy plugin SVGs (both native non-prefixed and pi-prefixed) under both XDG_CONFIG_HOME
+    // and $HOME/.config/omarchy/plugins (including a manifest-matched plugin and an unrelated plugin).
     const agentsAssets = join(fakeXdgConfig, "omarchy", "plugins", "omarchy.agents", "assets");
     mkdirSync(agentsAssets, { recursive: true });
     writeFileSync(join(agentsAssets, "claude.svg"), "<svg>native</svg>");
     writeFileSync(join(agentsAssets, "pi-claude.svg"), "<svg>pi</svg>");
+
+    const homeManifestPlugin = join(fakeHome, ".config", "omarchy", "plugins", "custom-panel");
+    const homeManifestAssets = join(homeManifestPlugin, "assets");
+    mkdirSync(homeManifestAssets, { recursive: true });
+    writeFileSync(join(homeManifestPlugin, "manifest.json"), JSON.stringify({ id: "user.agents", name: "AI Agents" }));
+    writeFileSync(join(homeManifestAssets, "claude.svg"), "<svg>native-home</svg>");
+    writeFileSync(join(homeManifestAssets, "pi-claude.svg"), "<svg>pi-home</svg>");
+
+    const unrelatedPlugin = join(fakeHome, ".config", "omarchy", "plugins", "battery-status");
+    const unrelatedAssets = join(unrelatedPlugin, "assets");
+    mkdirSync(unrelatedAssets, { recursive: true });
+    writeFileSync(join(unrelatedPlugin, "manifest.json"), JSON.stringify({ id: "user.battery", name: "Battery" }));
+    writeFileSync(join(unrelatedAssets, "pi-unrelated.svg"), "<svg>keep</svg>");
+
+    const homeStamp = join(fakeHome, ".local", "state", "pi-quota", "omarchy-assets-sync.json");
+    mkdirSync(dirname(homeStamp), { recursive: true });
+    writeFileSync(homeStamp, "{}");
 
     const uninstalled = spawnSync("bash", [join(repoRoot, "install.sh"), "--uninstall"], {
       encoding: "utf-8",
@@ -518,8 +536,71 @@ test("systemd timer cadence and install.sh safety guards, PATH prepending, and S
     assert.equal(uninstalled.status, 0, `uninstall failed: ${uninstalled.stdout}\n${uninstalled.stderr}`);
     assert.equal(existsSync(join(agentsAssets, "pi-claude.svg")), false, "--uninstall must remove pi-*.svg");
     assert.equal(existsSync(join(agentsAssets, "claude.svg")), true, "--uninstall must preserve non-prefixed SVGs");
+    assert.equal(
+      existsSync(join(homeManifestAssets, "pi-claude.svg")),
+      false,
+      "--uninstall must remove pi-*.svg from manifest-matched plugins under $HOME/.config/omarchy/plugins",
+    );
+    assert.equal(existsSync(join(homeManifestAssets, "claude.svg")), true, "--uninstall must preserve non-prefixed SVGs in $HOME plugin");
+    assert.equal(existsSync(join(unrelatedAssets, "pi-unrelated.svg")), true, "--uninstall must never touch unrelated plugins");
+    assert.equal(existsSync(homeStamp), false, "--uninstall must remove ~/.local/state/pi-quota/omarchy-assets-sync.json");
     assert.match(readFileSync(omarchyLog, "utf-8"), /-q omarchy\.agents refresh/);
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
+});
+
+test("JD2-I02: rail-patch handles template literals with apostrophes and backup-less revert preserves inline comments", () => {
+  // Template literal containing an apostrophe must not corrupt comment masking for subsequent commented-out allowlists.
+  const templateSource = [
+    "const hint = `don't touch // commented sections`;",
+    "const nested = `user's ${`inner's ${'ok'}`} rail`;",
+    '// const sections = ["commented", "out"];',
+    'const sections = ["footer", "agents", "todo"].map((k) => k);',
+    "",
+  ].join("\n");
+  const tpl = fixture(templateSource);
+  const tplInspected = inspectRailPatch({ layoutPath: tpl.layoutPath });
+  assert.equal(tplInspected.state, "unpatched");
+  assert.deepEqual(tplInspected.sections, ["footer", "agents", "todo"]);
+
+  const tplApplied = applyRailPatch({ layoutPath: tpl.layoutPath });
+  assert.equal(tplApplied.ok, true);
+  assert.deepEqual(inspectRailPatch({ layoutPath: tpl.layoutPath }).sections, ["footer", "agents", "todo", "quota"]);
+  const tplReverted = revertRailPatch({ layoutPath: tpl.layoutPath });
+  assert.equal(tplReverted.ok, true);
+  assert.equal(readFileSync(tpl.layoutPath, "utf-8"), templateSource);
+
+  // Backup-less revert with inline block comment between preceding comma and "quota".
+  const commentBeforeQuota = fixture('const sections = ["footer", /* keep before */ "quota"];\n');
+  const rev1 = revertRailPatch({ layoutPath: commentBeforeQuota.layoutPath });
+  assert.equal(rev1.ok, true);
+  assert.equal(rev1.state, "unpatched");
+  const after1 = readFileSync(commentBeforeQuota.layoutPath, "utf-8");
+  assert.ok(after1.includes("/* keep before */"), `comment before quota was deleted: ${after1}`);
+  assert.deepEqual(inspectRailPatch({ layoutPath: commentBeforeQuota.layoutPath }).sections, ["footer"]);
+
+  // Backup-less revert with line comment between preceding comma and "quota".
+  const lineCommentBeforeQuota = fixture('const sections = [\n  "footer",\n  // keep line comment\n  "quota"\n];\n');
+  const rev2 = revertRailPatch({ layoutPath: lineCommentBeforeQuota.layoutPath });
+  assert.equal(rev2.ok, true);
+  const after2 = readFileSync(lineCommentBeforeQuota.layoutPath, "utf-8");
+  assert.ok(after2.includes("// keep line comment"), `line comment before quota was deleted: ${after2}`);
+  assert.deepEqual(inspectRailPatch({ layoutPath: lineCommentBeforeQuota.layoutPath }).sections, ["footer"]);
+
+  // Backup-less revert with leading "quota" followed by a comment after its trailing comma.
+  const commentAfterComma = fixture('const sections = ["quota", /* keep after */ "footer"];\n');
+  const rev3 = revertRailPatch({ layoutPath: commentAfterComma.layoutPath });
+  assert.equal(rev3.ok, true);
+  const after3 = readFileSync(commentAfterComma.layoutPath, "utf-8");
+  assert.ok(after3.includes("/* keep after */"), `comment after leading comma was deleted: ${after3}`);
+  assert.deepEqual(inspectRailPatch({ layoutPath: commentAfterComma.layoutPath }).sections, ["footer"]);
+
+  // Backup-less revert with leading "quota" followed by a comment before its trailing comma.
+  const commentBeforeComma = fixture('const sections = ["quota" /* keep mid */, "footer"];\n');
+  const rev4 = revertRailPatch({ layoutPath: commentBeforeComma.layoutPath });
+  assert.equal(rev4.ok, true);
+  const after4 = readFileSync(commentBeforeComma.layoutPath, "utf-8");
+  assert.ok(after4.includes("/* keep mid */"), `comment between quota and comma was deleted: ${after4}`);
+  assert.deepEqual(inspectRailPatch({ layoutPath: commentBeforeComma.layoutPath }).sections, ["footer"]);
 });

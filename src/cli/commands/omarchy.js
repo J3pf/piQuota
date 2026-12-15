@@ -64,8 +64,10 @@ export function inspectNativeRecords(targetDir, options = {}) {
         let freshOk = true;
         if (parsed.updatedAt !== undefined) {
           const ts =
-            typeof parsed.updatedAt === "number"
-              ? parsed.updatedAt
+            typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+              ? parsed.updatedAt < 1e11
+                ? parsed.updatedAt * 1000
+                : parsed.updatedAt
               : typeof parsed.updatedAt === "string" && parsed.updatedAt.trim() !== ""
                 ? Date.parse(parsed.updatedAt)
                 : NaN;

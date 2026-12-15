@@ -48,33 +48,142 @@ function reason(error) {
 }
 
 /**
+ * Exact JS/TS lexical scanner that preserves `"..."`, `'...'`, and backtick
+ * template literals (including `${...}` expressions) while either masking
+ * comments with same-length spaces (`strip === false`) or removing comments
+ * (`strip === true`). Unclosed block comments are kept verbatim so callers can
+ * detect and reject them.
+ *
+ * @param {string} source
+ * @param {boolean} strip
+ * @returns {string}
+ */
+function scanComments(source, strip) {
+  let out = "";
+  let i = 0;
+  const len = source.length;
+
+  /** @param {string} quote */
+  const scanQuoted = (quote) => {
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = source[i];
+      if (ch === "\\" && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    out += source.slice(start, i);
+  };
+
+  const scanTemplate = () => {
+    out += "`";
+    i += 1;
+    while (i < len) {
+      const ch = source[i];
+      if (ch === "\\" && i + 1 < len) {
+        out += source.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        out += "`";
+        i += 1;
+        return;
+      }
+      if (ch === "$" && source[i + 1] === "{") {
+        out += "${";
+        i += 2;
+        scanCode(true);
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+  };
+
+  /** @param {boolean} stopOnCloseBrace */
+  const scanCode = (stopOnCloseBrace) => {
+    let braceDepth = 0;
+    while (i < len) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (ch === '"' || ch === "'") {
+        scanQuoted(ch);
+        continue;
+      }
+      if (ch === "`") {
+        scanTemplate();
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        const start = i;
+        i += 2;
+        while (i < len && source[i] !== "\n") i += 1;
+        if (!strip) out += " ".repeat(i - start);
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        const close = source.indexOf("*/", i + 2);
+        if (close < 0) {
+          out += source.slice(i);
+          i = len;
+          return;
+        }
+        const end = close + 2;
+        if (!strip) {
+          for (let j = i; j < end; j += 1) {
+            out += source[j] === "\n" ? "\n" : " ";
+          }
+        }
+        i = end;
+        continue;
+      }
+      if (stopOnCloseBrace) {
+        if (ch === "{") {
+          braceDepth += 1;
+        } else if (ch === "}") {
+          out += "}";
+          i += 1;
+          if (braceDepth === 0) return;
+          braceDepth -= 1;
+          continue;
+        }
+      }
+      out += ch;
+      i += 1;
+    }
+  };
+
+  scanCode(false);
+  return out;
+}
+
+/**
  * Replace JS/TS line (`// ...`) and block comments with spaces (preserving
- * newlines, string literals, and exact character offsets).
+ * newlines, string/template literals, and exact character offsets).
  *
  * @param {string} source
  * @returns {string}
  */
 function maskComments(source) {
-  return source.replace(
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
-    (token) => {
-      if (token.startsWith('"') || token.startsWith("'")) return token;
-      return token.replace(/[^\n]/g, " ");
-    },
-  );
+  return scanComments(source, false);
 }
 
 /**
- * Strip JS/TS line and block comments while keeping string literals intact.
+ * Strip JS/TS line and block comments while keeping string and template literals intact.
  *
  * @param {string} source
  * @returns {string}
  */
 function stripComments(source) {
-  return source.replace(
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
-    (token) => (token.startsWith('"') || token.startsWith("'") ? token : ""),
-  );
+  return scanComments(source, true);
 }
 
 /**
@@ -184,29 +293,47 @@ function appendPart(inner, part) {
 function dropPart(inner, part) {
   const masked = maskComments(inner);
   const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-  const trailingPattern = new RegExp(`,\\s*["']${escaped}["']`, "g");
-  let lastTrailing = null;
+  const literalPattern = new RegExp(`["']${escaped}["']`, "g");
+  let lastLiteral = null;
   let match;
-  while ((match = trailingPattern.exec(masked)) !== null) {
-    lastTrailing = match;
+  while ((match = literalPattern.exec(masked)) !== null) {
+    lastLiteral = match;
   }
-  if (lastTrailing) {
-    return inner.slice(0, lastTrailing.index) + inner.slice(lastTrailing.index + lastTrailing[0].length);
+  if (!lastLiteral) return inner;
+
+  const litStart = lastLiteral.index;
+  const litEnd = litStart + lastLiteral[0].length;
+
+  // Prefer removing a preceding separator comma while preserving any comments between `,` and the literal.
+  let prev = litStart - 1;
+  while (prev >= 0 && /\s/.test(masked[prev])) prev -= 1;
+  if (prev >= 0 && masked[prev] === ",") {
+    const between = inner.slice(prev + 1, litStart);
+    if (/^\s*$/.test(between)) {
+      return inner.slice(0, prev) + inner.slice(litEnd);
+    }
+    const trimmedBetween = between.replace(/[ \t]+$/, "");
+    return inner.slice(0, prev) + trimmedBetween + inner.slice(litEnd);
   }
 
-  const leading = new RegExp(`["']${escaped}["']\\s*,\\s*`).exec(masked);
-  if (leading) {
-    return inner.slice(0, leading.index) + inner.slice(leading.index + leading[0].length);
+  // Otherwise remove a trailing separator comma while preserving comments before or after it.
+  let next = litEnd;
+  while (next < masked.length && /\s/.test(masked[next])) next += 1;
+  if (next < masked.length && masked[next] === ",") {
+    const between = inner.slice(litEnd, next);
+    let after = next + 1;
+    // Scan pure whitespace in the unmasked `inner` so inline comments after the comma are never eaten.
+    while (after < inner.length && /\s/.test(inner[after])) after += 1;
+    if (/^\s*$/.test(between)) {
+      return inner.slice(0, litStart) + inner.slice(after);
+    }
+    const trimmedBetween = between.replace(/^[ \t]+/, "");
+    return inner.slice(0, litStart) + trimmedBetween + inner.slice(next + 1);
   }
 
   // The part can be the only entry, and then there is no comma to remove with it.
-  const only = new RegExp(`["']${escaped}["']`).exec(masked);
-  if (only) {
-    if (stripComments(inner) === inner) return "";
-    return inner.slice(0, only.index) + inner.slice(only.index + only[0].length);
-  }
-  return inner;
+  if (stripComments(inner) === inner) return "";
+  return inner.slice(0, litStart) + inner.slice(litEnd);
 }
 
 /**

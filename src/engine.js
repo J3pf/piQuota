@@ -642,6 +642,47 @@ export async function collectQuota(options = {}) {
       /** @type {Set<string>} */
       const claimedFallbacks = new Set();
 
+      /**
+       * Aggregate backoff mutations per `scopedKey` across concurrent sibling
+       * credentials so a succeeding/forced sibling can never clear a 429
+       * backoff written by another sibling sharing the same `sourceKind`.
+       *
+       * @type {Map<string, {
+       *   throttled: boolean,
+       *   retryAfterSec: number | null,
+       *   shouldClear: boolean,
+       *   clear: () => void,
+       *   throttleWarnings: Array<{ fallbackLabel?: string }>,
+       * }>}
+       */
+      const backoffActions = new Map();
+      const getBackoffAction = (backoffInfo) => {
+        let action = backoffActions.get(backoffInfo.scopedKey);
+        if (!action) {
+          action = {
+            throttled: false,
+            retryAfterSec: null,
+            shouldClear: false,
+            clear: backoffInfo.clear,
+            throttleWarnings: [],
+          };
+          backoffActions.set(backoffInfo.scopedKey, action);
+        }
+        return action;
+      };
+      const noteBackoffClear = (backoffInfo) => {
+        getBackoffAction(backoffInfo).shouldClear = true;
+      };
+      const noteBackoffThrottle = (backoffInfo, retryAfterSec, fallbackLabel) => {
+        const action = getBackoffAction(backoffInfo);
+        action.throttled = true;
+        if (typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+          action.retryAfterSec =
+            action.retryAfterSec === null ? retryAfterSec : Math.max(action.retryAfterSec, retryAfterSec);
+        }
+        action.throttleWarnings.push({ fallbackLabel });
+      };
+
       const outcomes = await Promise.all(
         credentials.map(async (credential) => {
           /** @type {string[]} */
@@ -650,10 +691,10 @@ export async function collectQuota(options = {}) {
           const isExpired = !isRefreshable(credential) && !checkFreshness(credential, now).fresh;
 
           // Authentication failures supersede throttling: if this credential is
-          // already known to be expired, clear backoff immediately so the auth
-          // failure surfaces instead of hiding behind a pause.
+          // already known to be expired, clear backoff so the auth failure
+          // surfaces instead of hiding behind a pause.
           if (isExpired || options.force) {
-            backoff.clear();
+            noteBackoffClear(backoff);
           } else if (backoff.active) {
             const pausedExpiresInMin = isRefreshable(credential)
               ? null
@@ -678,7 +719,7 @@ export async function collectQuota(options = {}) {
           let outcome = await executeCredential(credential);
 
           if (!outcome.result.ok && isAuthFailure(outcome.result.error)) {
-            backoff.clear();
+            noteBackoffClear(backoff);
             const candidateFallbacks = resolveFallbacks ? resolveFallbacks() : [];
             /** @type {string[]} */
             const fallbackFailureNotes = [];
@@ -702,7 +743,7 @@ export async function collectQuota(options = {}) {
               const fbBackoff = inspectBackoff(family, fallback.sourceKind);
               const fbExpired = !isRefreshable(fallback) && !checkFreshness(fallback, now).fresh;
               if (fbExpired || options.force) {
-                fbBackoff.clear();
+                noteBackoffClear(fbBackoff);
               } else if (fbBackoff.active) {
                 fallbackFailureNotes.push(
                   `${fallback.sourceKind ?? "fallback"} backing off (${fbBackoff.active.secondsLeft}s left)`,
@@ -712,7 +753,7 @@ export async function collectQuota(options = {}) {
 
               const fallbackOutcome = await executeCredential(fallback);
               if (fallbackOutcome.result.ok) {
-                fbBackoff.clear();
+                noteBackoffClear(fbBackoff);
                 outcome = fallbackOutcome;
                 if (family === "claude" && fallback.sourceKind) {
                   claudeSource.mode = fallback.sourceKind;
@@ -722,21 +763,17 @@ export async function collectQuota(options = {}) {
               }
 
               if (isThrottled(fallbackOutcome.result.error)) {
-                const seconds = recordBackoff(fbBackoff.scopedKey, {
-                  retryAfterSec: retryAfterFromError(fallbackOutcome.result.error),
-                  now,
-                  env,
-                  home: options.home,
-                }).seconds;
-                credWarnList.push(
-                  `${family}: fallback (${fallback.sourceKind ?? fallback.source}) throttled upstream; pausing for ${seconds}s`,
+                noteBackoffThrottle(
+                  fbBackoff,
+                  retryAfterFromError(fallbackOutcome.result.error),
+                  fallback.sourceKind ?? fallback.source,
                 );
                 fallbackFailureNotes.push(
                   `${fallback.sourceKind ?? "fallback"}: ${fallbackOutcome.result.error}`,
                 );
               } else {
                 if (isAuthFailure(fallbackOutcome.result.error)) {
-                  fbBackoff.clear();
+                  noteBackoffClear(fbBackoff);
                 }
                 fallbackFailureNotes.push(
                   `${fallback.sourceKind ?? "fallback"}: ${fallbackOutcome.result.error ?? "failed"}`,
@@ -748,15 +785,9 @@ export async function collectQuota(options = {}) {
               credWarnList.push(`${family}: fallback failed (${fallbackFailureNotes.join("; ")})`);
             }
           } else if (isThrottled(outcome.result.error)) {
-            const seconds = recordBackoff(backoff.scopedKey, {
-              retryAfterSec: retryAfterFromError(outcome.result.error),
-              now,
-              env,
-              home: options.home,
-            }).seconds;
-            credWarnList.push(`${family}: throttled upstream; pausing that family for ${seconds}s`);
+            noteBackoffThrottle(backoff, retryAfterFromError(outcome.result.error));
           } else if (outcome.result.ok) {
-            backoff.clear();
+            noteBackoffClear(backoff);
           }
 
           return {
@@ -765,6 +796,28 @@ export async function collectQuota(options = {}) {
           };
         }),
       );
+
+      for (const [scopedKey, action] of backoffActions) {
+        if (action.throttled) {
+          const { seconds } = recordBackoff(scopedKey, {
+            retryAfterSec: action.retryAfterSec,
+            now,
+            env,
+            home: options.home,
+          });
+          for (const item of action.throttleWarnings) {
+            if (item.fallbackLabel) {
+              familyWarnList.push(
+                `${family}: fallback (${item.fallbackLabel}) throttled upstream; pausing for ${seconds}s`,
+              );
+            } else {
+              familyWarnList.push(`${family}: throttled upstream; pausing that family for ${seconds}s`);
+            }
+          }
+        } else if (action.shouldClear) {
+          action.clear();
+        }
+      }
 
       byFamily[family] = outcomes.map((entry) => entry.result);
       for (const entry of outcomes) {

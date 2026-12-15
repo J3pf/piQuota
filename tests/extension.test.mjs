@@ -1422,3 +1422,41 @@ test("renderLine and renderBox clip cleanly to narrow widths with /u and paint s
   }
 });
 
+test("JD2-I05: bypassCache takes precedence over ttlSec when coalescing pending refreshes and building CLI args", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const dummyCtx = /** @type {any} */ ({ hasUI: true });
+
+  const ttlReq = { ctx: dummyCtx, bypassCache: false, bypassBackoff: false, ttlSec: 30, onlyFamily: "claude" };
+  const noCacheReq = { ctx: dummyCtx, bypassCache: true, bypassBackoff: false, ttlSec: null, onlyFamily: null };
+
+  // Merging bypassCache: true onto a queued ttlSec request must clear ttlSec and emit --no-cache.
+  const mergedA = module.mergeRefreshRequests(ttlReq, noCacheReq);
+  assert.equal(mergedA.bypassCache, true);
+  assert.equal(mergedA.ttlSec, null);
+  assert.deepEqual(module.refreshCacheArgs(mergedA), ["--no-cache"]);
+
+  // Merging a ttlSec request onto a queued bypassCache: true request must keep ttlSec: null and emit --no-cache.
+  const mergedB = module.mergeRefreshRequests(noCacheReq, ttlReq);
+  assert.equal(mergedB.bypassCache, true);
+  assert.equal(mergedB.ttlSec, null);
+  assert.deepEqual(module.refreshCacheArgs(mergedB), ["--no-cache"]);
+
+  // Direct executeRefresh arg builder also prefers --no-cache over --ttl and --force over both.
+  assert.deepEqual(
+    module.refreshCacheArgs({ bypassBackoff: false, bypassCache: true, ttlSec: 30 }),
+    ["--no-cache"],
+  );
+  assert.deepEqual(
+    module.refreshCacheArgs({ bypassBackoff: true, bypassCache: true, ttlSec: 30 }),
+    ["--force"],
+  );
+  assert.deepEqual(
+    module.refreshCacheArgs({ bypassBackoff: false, bypassCache: false, ttlSec: 30 }),
+    ["--ttl", "30"],
+  );
+  assert.deepEqual(
+    module.refreshCacheArgs({ bypassBackoff: false, bypassCache: false, ttlSec: null }),
+    [],
+  );
+});
+

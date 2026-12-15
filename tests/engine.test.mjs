@@ -1131,15 +1131,15 @@ test("withCache rejects partial-family and excluded-family caches for full and o
         now: NOW + 1000,
         ttlMs: 60_000,
         merge: true,
-        excludeFamilies: new Set(["claude"]),
-        requiredFamilies: ["codex", "antigravity", "opencode-go"],
+        excludeFamilies: new Set(["claude", "codex"]),
+        requiredFamilies: ["antigravity", "opencode-go"],
       },
       async () => {
         omarchyLoads += 1;
         return collectQuota({
           paths: [FIXTURE],
           claudeCodePaths: [],
-          excludeFamilies: new Set(["claude"]),
+          excludeFamilies: new Set(["claude", "codex"]),
           now: NOW + 1000,
           fetchFn,
           env: {},
@@ -1151,7 +1151,12 @@ test("withCache rejects partial-family and excluded-family caches for full and o
     assert.equal(omarchyRes.cached, false);
     assert.equal(omarchyLoads, 1);
 
-    // A full query must also reject a partial cache (including one written with excludeFamilies).
+    // Merged cache keeps fresh claude from the earlier run, so only missing codex stays in excludedFamilies.
+    const mergedEnvelope = JSON.parse(readFileSync(path, "utf-8"));
+    assert.equal(mergedEnvelope.partial, false);
+    assert.deepEqual(mergedEnvelope.excludedFamilies, ["codex"]);
+
+    // A full query must reject a cache that still has excludedFamilies missing from the saved report.
     let fullLoads = 0;
     const fullRes = await withCache({ path, now: NOW + 2000, ttlMs: 60_000 }, async () => {
       fullLoads += 1;
@@ -1555,6 +1560,88 @@ test("multi-account credentials within a family run in parallel and dedup fallba
       false,
       "fallback whose identity matches another primary credential must be skipped to prevent duplicate cards",
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD2-I04: concurrent sibling 200 under force or expired backoff never clears another sibling's fresh 429 backoff", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-jd2-i04-"));
+  try {
+    const store1 = join(dir, "store1.json");
+    const store2 = join(dir, "store2.json");
+    writeFileSync(
+      store1,
+      JSON.stringify({
+        "openai-codex": { type: "oauth", access: "pi-token-a", expires: NOW + 3_600_000, accountId: "acct-a" },
+      }),
+    );
+    writeFileSync(
+      store2,
+      JSON.stringify({
+        "openai-codex": { type: "oauth", access: "pi-token-b", expires: NOW + 3_600_000, accountId: "acct-b" },
+      }),
+    );
+
+    const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+      const auth = String(init?.headers?.Authorization ?? "");
+      if (auth === "Bearer pi-token-a") {
+        // Sibling A finishes first with HTTP 429.
+        return jsonResponse({}, { status: 429, headers: { "retry-after": "360" } });
+      }
+      // Sibling B finishes later with HTTP 200.
+      await new Promise((r) => setTimeout(r, 30));
+      return jsonResponse(codexUsageBody());
+    });
+
+    // Case 1: force: true
+    const forcedReport = await collectQuota({
+      paths: [store1, store2],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      claudeCodePaths: [],
+      families: ["codex"],
+      now: NOW,
+      force: true,
+      home: dir,
+      env: {},
+      fetchFn,
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(forcedReport.byFamily.codex.length, 2);
+    assert.equal(forcedReport.byFamily.codex[0].ok, false);
+    assert.equal(forcedReport.byFamily.codex[1].ok, true);
+    const stateAfterForce = backoffState("codex:pi", { now: NOW, home: dir });
+    assert.equal(stateAfterForce.active, true, "sibling 200 under force: true must not erase sibling 429 backoff");
+    assert.equal(stateAfterForce.secondsLeft, 360);
+
+    // Case 2: expired prior backoff (without force: true) — sibling B's clear must not erase sibling A's new 429 backoff.
+    const laterNow = NOW + 10 * 60_000;
+    assert.equal(backoffState("codex:pi", { now: laterNow, home: dir }).active, false);
+    assert.notEqual(backoffState("codex:pi", { now: laterNow, home: dir }).untilMs, null);
+
+    const expiredPriorReport = await collectQuota({
+      paths: [store1, store2],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      claudeCodePaths: [],
+      families: ["codex"],
+      now: laterNow,
+      force: false,
+      home: dir,
+      env: {},
+      fetchFn,
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(expiredPriorReport.byFamily.codex[0].ok, false);
+    assert.equal(expiredPriorReport.byFamily.codex[1].ok, true);
+    const stateAfterExpired = backoffState("codex:pi", { now: laterNow, home: dir });
+    assert.equal(
+      stateAfterExpired.active,
+      true,
+      "sibling 200 with expired prior backoff must not erase sibling 429 backoff",
+    );
+    assert.equal(stateAfterExpired.secondsLeft, 360);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

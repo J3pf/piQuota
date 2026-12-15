@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import {
 import { collectQuota } from "../src/engine.js";
 import { publishRecords, resolveOmarchyDir, syncOmarchyAssets } from "../src/omarchy/publish.js";
 import { buildRecord, buildRecords, describeError } from "../src/omarchy/record.js";
+import { fetchQuota as fetchOpenRouterQuota } from "../src/providers/openrouter.js";
 import { jsonResponse, routedFetch } from "./helpers.mjs";
 
 const NOW = Date.parse("2026-10-04T05:00:00.000Z");
@@ -887,5 +888,186 @@ test("buildRecord omits notConfigured providers, buildRecords prefers healthy en
     openrouter.record.limits.map((l) => l.title),
     ["Credits", "Key limit", "Credits", "Spend"],
   );
+});
+
+test("JD2-002: real fetchOpenRouterQuota uncapped spend and $0 credits map to ready Omarchy records", async () => {
+  const credential = {
+    provider: "openrouter",
+    family: "openrouter",
+    label: "OpenRouter (Pi)",
+    source: "/tmp/auth.json",
+    sourceKind: "pi",
+    identity: "or-key",
+    key: "sk-or-v1-FAKE-UNCAPPED",
+    kind: "api_key",
+  };
+
+  // Case 1: uncapped pay-as-you-go account (/credits returns 403, /key has usage without limit).
+  const uncappedFetch = /** @type {typeof fetch} */ (async (url) => {
+    if (String(url).includes("/credits")) {
+      return jsonResponse({ error: { message: "Forbidden" } }, { status: 403 });
+    }
+    return jsonResponse({
+      data: {
+        label: "payg-key",
+        limit: null,
+        limit_remaining: null,
+        usage: 12.5,
+        usage_daily: 1.25,
+        usage_weekly: 4.5,
+        usage_monthly: 12.5,
+        is_free_tier: false,
+      },
+    });
+  });
+  const uncappedResult = await fetchOpenRouterQuota(credential, { now: NOW, fetchFn: uncappedFetch });
+  assert.equal(uncappedResult.ok, true);
+  assert.equal(uncappedResult.windows[0].id, "spend");
+  assert.equal(uncappedResult.windows[0].usedPercent, null);
+
+  const uncappedRecord = buildRecord(uncappedResult, { now: NOW });
+  assert.ok(uncappedRecord);
+  assert.equal(uncappedRecord.id, "pi-openrouter");
+  assert.equal(uncappedRecord.record.ready, true, "uncapped OpenRouter must emit ready: true");
+  assert.equal(uncappedRecord.record.usageStatusText, "");
+  assert.equal(uncappedRecord.record.authHelpText, "");
+  assert.equal(uncappedRecord.record.limits.length, 1);
+  assert.equal(uncappedRecord.record.limits[0].percent, 0);
+  assert.equal(uncappedRecord.record.limits[0].title, "Spend (no cap)");
+
+  // Case 2: $0 funded credits account (/credits returns total_credits: 0, total_usage: 0).
+  const zeroCreditsFetch = /** @type {typeof fetch} */ (async (url) => {
+    if (String(url).includes("/credits")) {
+      return jsonResponse({ data: { total_credits: 0, total_usage: 0 } });
+    }
+    return jsonResponse({
+      data: {
+        label: "empty-credits-key",
+        limit: null,
+        limit_remaining: null,
+        usage: 0,
+        is_free_tier: false,
+      },
+    });
+  });
+  const zeroCreditsResult = await fetchOpenRouterQuota(
+    { ...credential, key: "sk-or-v1-FAKE-ZERO-CREDITS" },
+    { now: NOW, fetchFn: zeroCreditsFetch },
+  );
+  assert.equal(zeroCreditsResult.ok, true);
+  assert.equal(zeroCreditsResult.windows[0].id, "credits");
+  assert.equal(zeroCreditsResult.windows[0].usedPercent, null);
+
+  const zeroCreditsRecord = buildRecord(zeroCreditsResult, { now: NOW });
+  assert.ok(zeroCreditsRecord);
+  assert.equal(zeroCreditsRecord.id, "pi-openrouter");
+  assert.equal(zeroCreditsRecord.record.ready, true, "$0 funded OpenRouter credits must emit ready: true");
+  assert.equal(zeroCreditsRecord.record.usageStatusText, "");
+  assert.equal(zeroCreditsRecord.record.authHelpText, "");
+  assert.equal(zeroCreditsRecord.record.limits.length, 1);
+  assert.equal(zeroCreditsRecord.record.limits[0].percent, 1);
+  assert.equal(zeroCreditsRecord.record.limits[0].title, "Credits");
+});
+
+test("JD2-I01 & JD2-I03: syncOmarchyAssets honours env.HOME for stamp path and invalidates on SVG or manifest edits", () => {
+  const root = tempDir();
+  try {
+    const fakeHome = join(root, "home");
+    const assetsDir = join(root, "bundled-assets");
+    const pluginsDir = join(fakeHome, ".config", "omarchy", "plugins");
+    const agentsDir = join(pluginsDir, "omarchy.agents");
+    const preExistingDir = join(pluginsDir, "custom-panel");
+
+    mkdirSync(assetsDir, { recursive: true });
+    mkdirSync(agentsDir, { recursive: true });
+    mkdirSync(preExistingDir, { recursive: true });
+    writeFileSync(join(assetsDir, "claude.svg"), "<svg>v1</svg>");
+    writeFileSync(join(agentsDir, "manifest.json"), JSON.stringify({ id: "omarchy.agents", name: "Agents" }));
+    writeFileSync(join(preExistingDir, "manifest.json"), JSON.stringify({ id: "user.other", name: "Other" }));
+
+    // JD2-I03: passing only env.HOME (without options.home) must write stamp under env.HOME, not host home.
+    const first = syncOmarchyAssets({ env: { HOME: fakeHome }, assetsDir });
+    assert.ok(first.includes(join(agentsDir, "assets", "pi-claude.svg")));
+    const stampPath = join(fakeHome, ".local", "state", "pi-quota", "omarchy-assets-sync.json");
+    assert.equal(existsSync(stampPath), true, "stamp must be persisted under env.HOME");
+    assert.equal(existsSync(join(preExistingDir, "assets")), false);
+
+    // Steady-state hit.
+    assert.deepEqual(syncOmarchyAssets({ env: { HOME: fakeHome }, assetsDir }), []);
+
+    // JD2-I01 (a): in-place SVG edit (with assetsDir mtime restored!) invalidates stamp even in a fresh process where cachedSvgBundle is null.
+    const origAssetsDirStat = statSync(assetsDir);
+    writeFileSync(join(assetsDir, "claude.svg"), "<svg>v2-updated-icon</svg>");
+    utimesSync(assetsDir, origAssetsDirStat.atime, origAssetsDirStat.mtime);
+
+    const publishUrl = new URL("../src/omarchy/publish.js", import.meta.url).href;
+    const childOut = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { syncOmarchyAssets } from ${JSON.stringify(publishUrl)};
+         console.log(JSON.stringify(syncOmarchyAssets({ env: { HOME: ${JSON.stringify(fakeHome)} }, assetsDir: ${JSON.stringify(assetsDir)} })));`,
+      ],
+      { encoding: "utf-8" },
+    );
+    const syncedInChild = JSON.parse(childOut.trim());
+    assert.ok(
+      syncedInChild.includes(join(agentsDir, "assets", "pi-claude.svg")),
+      "fresh process must invalidate stamp on in-place SVG edit",
+    );
+    assert.equal(readFileSync(join(agentsDir, "assets", "pi-claude.svg"), "utf-8"), "<svg>v2-updated-icon</svg>");
+
+    // JD2-I01 (b): editing manifest.json inside a pre-existing directory (with pluginsDir mtime unchanged) invalidates stamp.
+    const origPluginsDirStat = statSync(pluginsDir);
+    writeFileSync(join(preExistingDir, "manifest.json"), JSON.stringify({ id: "user.agents", name: "AI Agents" }));
+    utimesSync(pluginsDir, origPluginsDirStat.atime, origPluginsDirStat.mtime);
+
+    const afterManifestEdit = syncOmarchyAssets({ env: { HOME: fakeHome }, assetsDir });
+    assert.ok(
+      afterManifestEdit.includes(join(preExistingDir, "assets", "pi-claude.svg")),
+      "editing manifest.json inside pre-existing directory must invalidate stamp",
+    );
+    assert.equal(readFileSync(join(preExistingDir, "assets", "pi-claude.svg"), "utf-8"), "<svg>v2-updated-icon</svg>");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("JD2-I06: inspectNativeRecords normalizes numeric Unix-second updatedAt epochs", () => {
+  const dir = tempDir();
+  try {
+    const freshUnixSec = Math.floor((NOW - 5 * 60_000) / 1000);
+    const staleUnixSec = Math.floor((NOW - 45 * 60_000) / 1000);
+    const freshUnixMs = NOW - 5 * 60_000;
+
+    // Fresh Unix-second epoch (< 1e11) must be treated as fresh, NOT stale.
+    writeFileSync(
+      join(dir, "codex.json"),
+      JSON.stringify({ ready: true, limits: [{ percent: 0.25 }], updatedAt: freshUnixSec }),
+    );
+    const freshSecInspected = inspectNativeRecords(dir, { now: NOW });
+    assert.equal(freshSecInspected.hasLimits.has("codex"), true, "fresh Unix-second updatedAt must count as fresh");
+    assert.equal(freshSecInspected.emptyLimits.has("codex"), false);
+
+    // Stale Unix-second epoch must still be rejected as stale.
+    writeFileSync(
+      join(dir, "codex.json"),
+      JSON.stringify({ ready: true, limits: [{ percent: 0.25 }], updatedAt: staleUnixSec }),
+    );
+    const staleSecInspected = inspectNativeRecords(dir, { now: NOW });
+    assert.equal(staleSecInspected.hasLimits.has("codex"), false, "stale Unix-second updatedAt must be treated as stale");
+    assert.equal(staleSecInspected.emptyLimits.has("codex"), true);
+
+    // Fresh Unix-millisecond epoch (>= 1e11) continues to work unchanged.
+    writeFileSync(
+      join(dir, "codex.json"),
+      JSON.stringify({ ready: true, limits: [{ percent: 0.25 }], updatedAt: freshUnixMs }),
+    );
+    const freshMsInspected = inspectNativeRecords(dir, { now: NOW });
+    assert.equal(freshMsInspected.hasLimits.has("codex"), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
