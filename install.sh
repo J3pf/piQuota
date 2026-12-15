@@ -82,6 +82,58 @@ ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
 fail() { printf '\033[31m✗\033[0m %s\n' "$*"; exit 1; }
 
+resolve_path() {
+  local target="$1"
+  if [[ -L "$target" ]]; then
+    local parent base resolved_parent
+    parent="$(dirname -- "$target")"
+    base="$(basename -- "$target")"
+    if [[ -d "$parent" ]]; then
+      resolved_parent="$(cd -- "$parent" 2>/dev/null && pwd -P)"
+      if [[ "$resolved_parent" == "/" ]]; then
+        printf '/%s\n' "$base"
+      else
+        printf '%s/%s\n' "$resolved_parent" "$base"
+      fi
+    else
+      printf '%s\n' "$target"
+    fi
+    return
+  fi
+  if [[ -d "$target" ]]; then
+    (cd -- "$target" 2>/dev/null && pwd -P) || printf '%s\n' "$target"
+    return
+  fi
+  local parent base resolved_parent
+  parent="$(dirname -- "$target")"
+  base="$(basename -- "$target")"
+  if [[ -d "$parent" ]]; then
+    resolved_parent="$(cd -- "$parent" 2>/dev/null && pwd -P)"
+    if [[ "$resolved_parent" == "/" ]]; then
+      printf '/%s\n' "$base"
+    else
+      printf '%s/%s\n' "$resolved_parent" "$base"
+    fi
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+validate_prefix() {
+  if [[ -z "$PREFIX" ]]; then
+    fail "Refusing empty PI_QUOTA_PREFIX."
+  fi
+  local here_real home_real prefix_real
+  here_real="$(cd -- "$HERE" 2>/dev/null && pwd -P || printf '%s' "$HERE")"
+  home_real="$(cd -- "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
+  prefix_real="$(resolve_path "$PREFIX")"
+  if [[ -z "$prefix_real" || "$prefix_real" == "/" || "$prefix_real" == "$HOME" || "$prefix_real" == "$home_real" || "$prefix_real" == "$HERE" || "$prefix_real" == "$here_real" ]]; then
+    fail "Refusing unsafe PI_QUOTA_PREFIX: $PREFIX (resolves to $prefix_real)"
+  fi
+}
+
+validate_prefix
+
 # --- Uninstallation ---
 if [[ "$MODE" == "uninstall" ]]; then
   echo "Uninstalling pi-quota..."
@@ -94,6 +146,23 @@ if [[ "$MODE" == "uninstall" ]]; then
   # Only the pi-*.json records piQuota wrote; Omarchy's own records stay.
   OMARCHY_DIR="${PI_QUOTA_OMARCHY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/usage}"
   rm -f "$OMARCHY_DIR"/pi-*.json
+  # Remove only pi-*.svg icons from Omarchy agents/quota plugins; never touch non-prefixed SVGs.
+  OMARCHY_PLUGINS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
+  if [[ -d "$OMARCHY_PLUGINS_DIR" ]]; then
+    for plugin_dir in "$OMARCHY_PLUGINS_DIR"/*; do
+      [[ -d "$plugin_dir/assets" ]] || continue
+      plugin_name="$(basename -- "$plugin_dir")"
+      case "$plugin_name" in
+        agents|*.agents|quota|*.quota)
+          rm -f "$plugin_dir/assets"/pi-*.svg
+          ;;
+      esac
+    done
+  fi
+  rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/pi-quota/omarchy-assets-sync.json"
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell -q omarchy.agents refresh >/dev/null 2>&1 || true
+  fi
   # The rail slot only exists for the extension that reads it, so leaving it behind
   # would keep a patched third-party package with no consumer. Revert before deleting
   # the CLI shim and installed tree.
@@ -110,7 +179,11 @@ if [[ "$MODE" == "uninstall" ]]; then
     fi
   fi
   rm -f "$EXT_DIR/quota-panel.ts"
-  rm -rf "$PREFIX"
+  if [[ -L "$PREFIX" ]]; then
+    rm -f "$PREFIX"
+  else
+    rm -rf "$PREFIX"
+  fi
   ok "removed the tree, the shims, the Pi extension and background services"
   warn "credentials and settings were left untouched"
   exit 0
@@ -280,11 +353,28 @@ if [[ "$OMARCHY_TIMER" == "true" ]]; then
     warn "systemctl not found: the Omarchy timer needs systemd. Run \`piquota omarchy\` from your own scheduler."
   else
     mkdir -p "$UNIT_DIR"
-    # The shipped unit uses %h/.local/bin; follow PI_QUOTA_BIN_DIR when it differs.
-    # Rewrite ExecStart without sed so metacharacters in BIN_DIR (|, &, \) are safe.
+    # The shipped unit uses %h/.local/bin; follow PI_QUOTA_BIN_DIR and the active
+    # Node.js binary directory (nvm/fnm/nodenv/Homebrew) without sed so path
+    # metacharacters (|, &, \) stay safe.
+    NODE_BIN_DIR="$(dirname -- "$(command -v node)")"
     SERVICE_TMP="$(mktemp "$UNIT_DIR/piquota-omarchy.service.XXXXXX")"
     while IFS= read -r line || [[ -n "$line" ]]; do
-      if [[ "$line" == ExecStart=* ]]; then
+      if [[ "$line" == Environment=\"PATH=*\" ]]; then
+        BASE_UNIT_PATH="${line#Environment=\"PATH=}"
+        BASE_UNIT_PATH="${BASE_UNIT_PATH%\"}"
+        EXTRA_PATH=""
+        for dir_entry in "$BIN_DIR" "$NODE_BIN_DIR"; do
+          case ":$EXTRA_PATH:$BASE_UNIT_PATH:" in
+            *":$dir_entry:"*) ;;
+            *) EXTRA_PATH="${EXTRA_PATH:+${EXTRA_PATH}:}$dir_entry" ;;
+          esac
+        done
+        if [[ -n "$EXTRA_PATH" ]]; then
+          printf 'Environment="PATH=%s:%s"\n' "$EXTRA_PATH" "$BASE_UNIT_PATH"
+        else
+          printf '%s\n' "$line"
+        fi
+      elif [[ "$line" == ExecStart=* ]]; then
         if [[ "$BIN_DIR" == *[[:space:]]* ]]; then
           printf 'ExecStart="%s/piquota" omarchy\n' "$BIN_DIR"
         else

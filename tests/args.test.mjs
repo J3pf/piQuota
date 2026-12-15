@@ -24,6 +24,13 @@ import { parseArgs } from "../src/cli/args.js";
 import { authOpenCode } from "../src/cli/commands/auth.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
 import { explainLines, resolveFamilies } from "../src/cli/explain.js";
+import {
+  FAMILIES as CORE_FAMILIES,
+  FAMILY_ALIASES as CORE_FAMILY_ALIASES,
+  enabledFamilies as coreEnabledFamilies,
+  resolveFamilies as coreResolveFamilies,
+} from "../src/families.js";
+import { FAMILY_ALIASES } from "../src/cli/explain.js";
 import { sanitizeReportForExport } from "../src/model.js";
 import { recordBackoff } from "../src/providers/backoff.js";
 import { ansiPalette } from "../src/render/theme.js";
@@ -397,6 +404,76 @@ test("partial-family --sync-omarchy without a full cache never prunes unrelated 
       readFileSync(existingClaude, "utf-8"),
       '{"id":"pi-claude","ready":true}',
       "partial --sync-omarchy without a full cache must not delete unrelated pi-*.json records",
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("src/families.js shares canonical definitions with engine.js and explain.js re-exports", () => {
+  assert.strictEqual(FAMILIES, CORE_FAMILIES);
+  assert.strictEqual(enabledFamilies, coreEnabledFamilies);
+  assert.strictEqual(FAMILY_ALIASES, CORE_FAMILY_ALIASES);
+  assert.strictEqual(resolveFamilies, coreResolveFamilies);
+});
+
+test("warm healthy cache hit in CLI skips mergeLastGood without touching last-good.json (P-H4)", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-warm-"));
+  try {
+    const cacheDir = join(home, ".cache", "pi-quota");
+    mkdirSync(cacheDir, { recursive: true });
+    const now = Date.now();
+    const healthyProvider = {
+      family: "codex",
+      label: "Codex (Pi)",
+      account: "acct_ok",
+      plan: "plus",
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 15,
+          remainingPercent: 85,
+          resetsAt: null,
+          resetsInSec: 3600,
+          windowSeconds: 18000,
+          note: null,
+        },
+      ],
+      error: null,
+      ok: true,
+      updatedAt: new Date(now).toISOString(),
+      source: "/tmp/auth.json",
+      expiresInMin: 60,
+    };
+    writeFileSync(
+      join(cacheDir, "usage.json"),
+      JSON.stringify({
+        savedAt: now,
+        partial: false,
+        familySavedAt: { codex: now },
+        report: {
+          engine: "pi-quota",
+          schemaVersion: 1,
+          readOnly: true,
+          generatedAt: new Date(now).toISOString(),
+          sources: [],
+          warnings: [],
+          providers: [healthyProvider],
+          byFamily: { codex: [healthyProvider] },
+        },
+      }),
+    );
+
+    const res = runCli(["codex", "--json"], { home });
+    assert.equal(res.status, 0, `stderr was: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.cache.used, true);
+    assert.equal(parsed.providers[0].ok, true);
+    assert.throws(
+      () => readFileSync(join(cacheDir, "last-good.json"), "utf-8"),
+      { code: "ENOENT" },
+      "warm healthy cache hit must skip mergeLastGood and never write last-good.json",
     );
   } finally {
     rmSync(home, { recursive: true, force: true });

@@ -48,21 +48,61 @@ function reason(error) {
 }
 
 /**
+ * Replace JS/TS line (`// ...`) and block comments with spaces (preserving
+ * newlines, string literals, and exact character offsets).
+ *
+ * @param {string} source
+ * @returns {string}
+ */
+function maskComments(source) {
+  return source.replace(
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    (token) => {
+      if (token.startsWith('"') || token.startsWith("'")) return token;
+      return token.replace(/[^\n]/g, " ");
+    },
+  );
+}
+
+/**
+ * Strip JS/TS line and block comments while keeping string literals intact.
+ *
+ * @param {string} source
+ * @returns {string}
+ */
+function stripComments(source) {
+  return source.replace(
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    (token) => (token.startsWith('"') || token.startsWith("'") ? token : ""),
+  );
+}
+
+/**
  * Every `const|let|var sections = [...]` allowlist in the file, each with its own
  * offsets and declaration keyword so a rewrite can replace exactly one of them.
  * Matches simple `.map()` chains (gentle-pi 3.x), filtered/chained pipelines like
- * `.filter(...).map()` (gentle-pi 4.x+), and un-chained declarations.
+ * `.filter(...).map()` (gentle-pi 4.x+), and un-chained declarations, ignoring
+ * commented-out declarations and brackets inside comments.
  *
  * @param {string} text
  * @returns {Array<{ text: string, keyword: string, inner: string, index: number }>}
  */
 function findSectionAllowlists(text) {
+  const masked = maskComments(text);
   const pattern = /\b(const|let|var)\s+sections\s*=\s*\[([^\]]*)\]/g;
   /** @type {Array<{ text: string, keyword: string, inner: string, index: number }>} */
   const found = [];
   let match;
-  while ((match = pattern.exec(text)) !== null) {
-    found.push({ text: match[0], keyword: match[1], inner: match[2], index: match.index });
+  while ((match = pattern.exec(masked)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const openBracket = start + match[0].indexOf("[");
+    found.push({
+      text: text.slice(start, end),
+      keyword: match[1],
+      inner: text.slice(openBracket + 1, end - 1),
+      index: start,
+    });
   }
   return found;
 }
@@ -72,47 +112,100 @@ function findSectionAllowlists(text) {
  * @returns {string[]}
  */
 function keysOf(inner) {
+  const stripped = stripComments(inner);
   const pattern = /["']([^"']+)["']/g;
   /** @type {string[]} */
   const keys = [];
   let match;
-  while ((match = pattern.exec(inner)) !== null) keys.push(match[1]);
+  while ((match = pattern.exec(stripped)) !== null) keys.push(match[1]);
   return keys;
 }
 
 /**
- * Append a key while preserving the spacing and quote style of the entries already present,
- * stripping any trailing comma so we never produce a sparse array (`,,`).
+ * Reject allowlists containing unclosed comments, non-literal expressions, or
+ * comment-only empty arrays where appending safely is ambiguous.
+ *
+ * @param {string} inner
+ * @returns {string | null} Diagnostic detail when unsafe, or `null` when safe.
+ */
+function unsafeAllowlistReason(inner) {
+  const stripped = stripComments(inner);
+  if (/\/\*/.test(stripped)) {
+    return "rail section allowlist contains an unclosed block comment; refusing to guess";
+  }
+  const residual = stripped.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|,|\s/g, "");
+  if (residual !== "") {
+    return "rail section allowlist contains non-literal expressions; refusing to guess";
+  }
+  if (keysOf(inner).length === 0 && stripped !== inner) {
+    return "empty rail section allowlist contains comments; refusing to guess";
+  }
+  return null;
+}
+
+/**
+ * Append a key while preserving the spacing, comments, and quote style of the
+ * entries already present, stripping any trailing comma so we never produce a
+ * sparse array (`,,`) or append inside a trailing line comment.
  *
  * @param {string} inner
  * @param {string} part
  * @returns {string}
  */
 function appendPart(inner, part) {
-  const quote = /'/.test(inner) && !/"/.test(inner) ? "'" : '"';
+  const stripped = stripComments(inner);
+  const quote = /'/.test(stripped) && !/"/.test(stripped) ? "'" : '"';
   const entry = `${quote}${part}${quote}`;
-  const trimmed = inner.replace(/\s+$/, "").replace(/\s*,\s*$/, "");
-  return trimmed === "" ? entry : `${trimmed}, ${entry}`;
+  if (stripped === inner) {
+    const trimmed = inner.replace(/\s+$/, "").replace(/\s*,\s*$/, "");
+    return trimmed === "" ? entry : `${trimmed}, ${entry}`;
+  }
+  const masked = maskComments(inner);
+  const literalPattern = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
+  let lastEnd = -1;
+  let match;
+  while ((match = literalPattern.exec(masked)) !== null) {
+    lastEnd = match.index + match[0].length;
+  }
+  if (lastEnd < 0) return entry;
+  return `${inner.slice(0, lastEnd)}, ${entry}${inner.slice(lastEnd)}`;
 }
 
 /**
- * Drop a key together with the comma that joined it, so the remaining entries keep
- * their original text and `["a", "b", "quota"]` becomes `["a", "b"]` rather than a
- * list with a dangling separator.
+ * Drop a key together with the comma that joined it (outside comments), so the
+ * remaining entries and comments keep their original bytes and
+ * `["a", "b", "quota"]` becomes `["a", "b"]` rather than a list with a dangling
+ * separator.
  *
  * @param {string} inner
  * @param {string} part
  * @returns {string}
  */
 function dropPart(inner, part) {
+  const masked = maskComments(inner);
   const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const trailing = new RegExp(`,\\s*["']${escaped}["']\\s*$`);
-  if (trailing.test(inner)) return inner.replace(trailing, "");
-  const leading = new RegExp(`["']${escaped}["']\\s*,\\s*`);
-  if (leading.test(inner)) return inner.replace(leading, "");
+
+  const trailingPattern = new RegExp(`,\\s*["']${escaped}["']`, "g");
+  let lastTrailing = null;
+  let match;
+  while ((match = trailingPattern.exec(masked)) !== null) {
+    lastTrailing = match;
+  }
+  if (lastTrailing) {
+    return inner.slice(0, lastTrailing.index) + inner.slice(lastTrailing.index + lastTrailing[0].length);
+  }
+
+  const leading = new RegExp(`["']${escaped}["']\\s*,\\s*`).exec(masked);
+  if (leading) {
+    return inner.slice(0, leading.index) + inner.slice(leading.index + leading[0].length);
+  }
+
   // The part can be the only entry, and then there is no comma to remove with it.
-  const only = new RegExp(`^\\s*["']${escaped}["']\\s*$`);
-  if (only.test(inner)) return "";
+  const only = new RegExp(`["']${escaped}["']`).exec(masked);
+  if (only) {
+    if (stripComments(inner) === inner) return "";
+    return inner.slice(0, only.index) + inner.slice(only.index + only[0].length);
+  }
   return inner;
 }
 
@@ -182,6 +275,11 @@ export function inspectRailPatch({ layoutPath }) {
   }
   if (allowlists.length > 1) {
     return { state: "unknown", sections: [], detail: `expected one rail section allowlist, found ${allowlists.length}` };
+  }
+
+  const unsafeReason = unsafeAllowlistReason(allowlists[0].inner);
+  if (unsafeReason) {
+    return { state: "unknown", sections: [], detail: unsafeReason };
   }
 
   const sections = keysOf(allowlists[0].inner);

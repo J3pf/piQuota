@@ -5,7 +5,7 @@
  * says so, and a write failure is reported with a non-zero exit code.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveAuthPaths } from "../../auth/pi-auth.js";
@@ -14,30 +14,67 @@ import { publishRecords, resolveOmarchyDir } from "../../omarchy/publish.js";
 import { buildRecords } from "../../omarchy/record.js";
 import { err, out } from "../output.js";
 
+/** Default maximum age (30 minutes) before a native Omarchy record is considered stale. */
+export const DEFAULT_MAX_NATIVE_AGE_MS = 30 * 60_000;
+
 /**
  * Inspect Omarchy's usage directory once for native `claude.json` and `codex.json`
- * files and whether each carries non-empty rate-limit windows.
+ * files and whether each carries fresh, ready, non-placeholder rate-limit windows.
  *
- * @param {string} targetDir
+ * @param {string} [targetDir]
+ * @param {{ env?: Record<string, string | undefined>, now?: number, maxNativeAgeMs?: number }} [options]
  * @returns {{ native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> }}
  */
-function inspectNativeRecords(targetDir) {
+export function inspectNativeRecords(targetDir, options = {}) {
+  const env = options.env ?? process.env;
+  const dir = targetDir ?? resolveOmarchyDir({ env });
+  const now = options.now ?? Date.now();
+  const maxNativeAgeMs = options.maxNativeAgeMs ?? DEFAULT_MAX_NATIVE_AGE_MS;
   const native = new Set();
   const hasLimits = new Set();
   const emptyLimits = new Set();
   try {
     for (const family of ["claude", "codex"]) {
-      const filePath = join(targetDir, `${family}.json`);
-      if (!existsSync(filePath)) continue;
+      const filePath = join(dir, `${family}.json`);
+      let raw;
+      try {
+        raw = readFileSync(filePath, { encoding: "utf-8", flag: "r" });
+      } catch (error) {
+        if (/** @type {{ code?: string }} */ (error)?.code !== "ENOENT") {
+          native.add(family);
+        }
+        continue;
+      }
       native.add(family);
       try {
-        const parsed = JSON.parse(readFileSync(filePath, "utf-8"));
-        if (Array.isArray(parsed?.limits)) {
-          if (parsed.limits.length > 0) {
-            hasLimits.add(family);
-          } else {
-            emptyLimits.add(family);
-          }
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const readyOk = parsed.ready === undefined ? true : parsed.ready === true;
+        const hasLimitsArray = Array.isArray(parsed.limits);
+        const hasValidLimit =
+          hasLimitsArray &&
+          parsed.limits.some(
+            (limit) =>
+              limit &&
+              typeof limit === "object" &&
+              typeof limit.percent === "number" &&
+              Number.isFinite(limit.percent) &&
+              limit.percent >= 0,
+          );
+        let freshOk = true;
+        if (parsed.updatedAt !== undefined) {
+          const ts =
+            typeof parsed.updatedAt === "number"
+              ? parsed.updatedAt
+              : typeof parsed.updatedAt === "string" && parsed.updatedAt.trim() !== ""
+                ? Date.parse(parsed.updatedAt)
+                : NaN;
+          freshOk = Number.isFinite(ts) && now - ts <= maxNativeAgeMs;
+        }
+        if (readyOk && hasValidLimit && freshOk) {
+          hasLimits.add(family);
+        } else if (hasLimitsArray || parsed.ready === false || !freshOk) {
+          emptyLimits.add(family);
         }
       } catch {}
     }
@@ -56,7 +93,6 @@ function inspectNativeRecords(targetDir) {
 function hasPiAnthropicCredential(env = process.env) {
   for (const authPath of resolveAuthPaths({ env })) {
     try {
-      if (!existsSync(authPath)) continue;
       const parsed = JSON.parse(readFileSync(authPath, { encoding: "utf-8", flag: "r" }));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.anthropic) {
         return true;
@@ -95,7 +131,7 @@ function parseExplicitSkip(env) {
  */
 export function nativeFamilies(dir, env = process.env) {
   const targetDir = dir ?? resolveOmarchyDir({ env });
-  return inspectNativeRecords(targetDir).native;
+  return inspectNativeRecords(targetDir, { env }).native;
 }
 
 /**
@@ -104,13 +140,24 @@ export function nativeFamilies(dir, env = process.env) {
  *
  * @param {Record<string, string | undefined>} [env]
  * @param {string} [dir]
+ * @param {{ native?: Set<string>, hasLimits?: Set<string>, emptyLimits?: Set<string>, inspected?: { native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> }, now?: number, maxNativeAgeMs?: number }} [inspectedOrOptions]
  * @returns {Set<string>}
  */
-export function preSkippedFamilies(env = process.env, dir) {
+export function preSkippedFamilies(env = process.env, dir, inspectedOrOptions) {
   const explicit = parseExplicitSkip(env);
   if (explicit) return explicit;
   const targetDir = dir ?? resolveOmarchyDir({ env });
-  const { native, hasLimits, emptyLimits } = inspectNativeRecords(targetDir);
+  const preInspected =
+    inspectedOrOptions && inspectedOrOptions.native instanceof Set
+      ? /** @type {{ native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> }} */ (inspectedOrOptions)
+      : inspectedOrOptions?.inspected;
+  const { native, hasLimits, emptyLimits } =
+    preInspected ??
+    inspectNativeRecords(targetDir, {
+      env,
+      now: inspectedOrOptions?.now,
+      maxNativeAgeMs: inspectedOrOptions?.maxNativeAgeMs,
+    });
   const skip = new Set();
   if (hasLimits.has("codex")) {
     skip.add("codex");
@@ -128,22 +175,24 @@ export function preSkippedFamilies(env = process.env, dir) {
  * collector already covers that provider. Their stale pi-*.json is removed.
  *
  * Defaults to skipping `claude` when Omarchy's native `claude.json` exists in
- * the destination directory (unless `claude.json` has an empty `limits` array
- * and Pi's `claude` provider has live quota windows), and skipping `codex` when
- * native `codex.json` already carries non-empty `limits`.
+ * the destination directory (unless `claude.json` has an empty, unready, or stale
+ * `limits` payload and Pi's `claude` provider has live quota windows), and skipping
+ * `codex` when native `codex.json` already carries fresh, ready, valid `limits`.
  *
  * @param {Record<string, string | undefined>} env
  * @param {string} [dir]
  * @param {import("../../model.js").QuotaResult[]} [providers]
  * @param {{ native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> }} [inspected]
+ * @param {{ now?: number, maxNativeAgeMs?: number }} [options]
  * @returns {Set<string>}
  */
-export function skippedFamilies(env, dir, providers, inspected) {
+export function skippedFamilies(env, dir, providers, inspected, options = {}) {
   const explicit = parseExplicitSkip(env);
   if (explicit) return explicit;
   const skip = new Set();
   const targetDir = dir ?? resolveOmarchyDir({ env });
-  const { native, hasLimits, emptyLimits } = inspected ?? inspectNativeRecords(targetDir);
+  const { native, hasLimits, emptyLimits } =
+    inspected ?? inspectNativeRecords(targetDir, { env, now: options.now, maxNativeAgeMs: options.maxNativeAgeMs });
   if (native.has("claude")) {
     const piClaudeHealthy =
       Array.isArray(providers) &&
@@ -163,6 +212,9 @@ export function skippedFamilies(env, dir, providers, inspected) {
  *   load: () => Promise<import("../../engine.js").PiQuotaReport>,
  *   dir?: string,
  *   env?: Record<string, string | undefined>,
+ *   inspected?: { native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> },
+ *   now?: number,
+ *   maxNativeAgeMs?: number,
  *   quiet?: boolean,
  *   notify?: boolean,
  *   prune?: boolean,
@@ -180,8 +232,13 @@ export async function runOmarchyCommand(options) {
 
   const env = options.env ?? process.env;
   const targetDir = options.dir ?? resolveOmarchyDir({ env });
-  const inspected = inspectNativeRecords(targetDir);
-  const skip = skippedFamilies(env, options.dir, report.providers, inspected);
+  const inspected =
+    options.inspected ??
+    inspectNativeRecords(targetDir, { env, now: options.now, maxNativeAgeMs: options.maxNativeAgeMs });
+  const skip = skippedFamilies(env, options.dir, report.providers, inspected, {
+    now: options.now,
+    maxNativeAgeMs: options.maxNativeAgeMs,
+  });
   const records = buildRecords(
     skip.size > 0 ? { ...report, providers: (report.providers ?? []).filter((p) => !skip.has(p?.family)) } : report,
     { nativeFamilies: inspected.native },

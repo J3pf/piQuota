@@ -6,7 +6,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { nativeFamilies, preSkippedFamilies, runOmarchyCommand, skippedFamilies } from "../src/cli/commands/omarchy.js";
+import {
+  inspectNativeRecords,
+  nativeFamilies,
+  preSkippedFamilies,
+  runOmarchyCommand,
+  skippedFamilies,
+} from "../src/cli/commands/omarchy.js";
 import { collectQuota } from "../src/engine.js";
 import { publishRecords, resolveOmarchyDir, syncOmarchyAssets } from "../src/omarchy/publish.js";
 import { buildRecord, buildRecords, describeError } from "../src/omarchy/record.js";
@@ -721,5 +727,165 @@ test("partial-family --sync-omarchy never reads expired cache, never re-runs mer
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("inspectNativeRecords requires ready !== false, finite percent >= 0, and fresh updatedAt (L-H13, P-M6)", async () => {
+  const dir = tempDir();
+  try {
+    const freshIso = new Date(NOW - 5 * 60_000).toISOString();
+    const staleIso = new Date(NOW - 45 * 60_000).toISOString();
+
+    // Unready or placeholder native codex.json must NOT suppress pi-codex.json.
+    writeFileSync(join(dir, "codex.json"), JSON.stringify({ ready: false, limits: [{ percent: 0.2 }], updatedAt: freshIso }));
+    assert.deepEqual([...preSkippedFamilies({}, dir, { now: NOW })], []);
+
+    writeFileSync(join(dir, "codex.json"), JSON.stringify({ ready: true, limits: [{ percent: -1 }], updatedAt: freshIso }));
+    assert.deepEqual([...preSkippedFamilies({}, dir, { now: NOW })], []);
+
+    // Stale or unparseable updatedAt must NOT suppress pi-codex.json.
+    writeFileSync(join(dir, "codex.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.2 }], updatedAt: staleIso }));
+    assert.deepEqual([...preSkippedFamilies({}, dir, { now: NOW })], []);
+
+    writeFileSync(join(dir, "codex.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.2 }], updatedAt: "not-a-date" }));
+    assert.deepEqual([...preSkippedFamilies({}, dir, { now: NOW })], []);
+
+    // Fresh, ready, valid native codex.json DOES suppress codex.
+    writeFileSync(join(dir, "codex.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.2 }], updatedAt: freshIso }));
+    const inspected = inspectNativeRecords(dir, { now: NOW });
+    assert.equal(inspected.hasLimits.has("codex"), true);
+    assert.deepEqual([...preSkippedFamilies({}, dir, inspected)], ["codex"]);
+
+    // Stale native claude.json with a distinct Pi anthropic credential is NOT skipped.
+    const fakeAuth = join(dir, "auth.json");
+    writeFileSync(fakeAuth, '{"anthropic":{"access":"tok"}}');
+    writeFileSync(join(dir, "claude.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.4 }], updatedAt: staleIso }));
+    const staleClaudeInspected = inspectNativeRecords(dir, { now: NOW });
+    assert.equal(staleClaudeInspected.emptyLimits.has("claude"), true);
+    assert.deepEqual([...preSkippedFamilies({ PI_QUOTA_AUTH_PATH: fakeAuth }, dir, staleClaudeInspected)], ["codex"]);
+
+    // Reusing `inspected` in runOmarchyCommand publishes pi-claude.json and omits codex.
+    const report = {
+      providers: [provider({ family: "claude" }), provider({ family: "codex" })],
+    };
+    const code = await runOmarchyCommand({
+      load: async () => /** @type {any} */ (report),
+      dir,
+      env: {},
+      inspected: staleClaudeInspected,
+      quiet: true,
+    });
+    assert.equal(code, 0);
+    assert.equal(existsSync(join(dir, "pi-claude.json")), true);
+    assert.equal(existsSync(join(dir, "pi-codex.json")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("syncOmarchyAssets narrows plugin matching to agents/quota and gates steady-state ticks with a fingerprint (P-H11, L-H12)", () => {
+  const home = tempDir();
+  try {
+    const pluginsDir = join(home, ".config", "omarchy", "plugins");
+    const agentsDir = join(pluginsDir, "omarchy.agents");
+    const manifestMatchedDir = join(pluginsDir, "custom-panel");
+    const ignoredNames = ["battery-status", "system-stats", "git-status", "disk-usage"];
+
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(join(agentsDir, "manifest.json"), JSON.stringify({ id: "omarchy.agents", name: "Agents" }));
+    mkdirSync(manifestMatchedDir, { recursive: true });
+    writeFileSync(join(manifestMatchedDir, "manifest.json"), JSON.stringify({ id: "user.agents", name: "AI Agents" }));
+
+    for (const name of ignoredNames) {
+      const dir = join(pluginsDir, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "manifest.json"), JSON.stringify({ id: `user.${name}`, name }));
+    }
+
+    const first = syncOmarchyAssets({ home });
+    assert.ok(first.length > 0);
+    assert.equal(existsSync(join(agentsDir, "assets", "pi-claude.svg")), true);
+    assert.equal(existsSync(join(manifestMatchedDir, "assets", "pi-claude.svg")), true);
+    for (const name of ignoredNames) {
+      assert.equal(
+        existsSync(join(pluginsDir, name, "assets")),
+        false,
+        `unrelated plugin ${name} must never be polluted with agent SVGs`,
+      );
+    }
+
+    // Fingerprint stamp written under ~/.local/state/pi-quota/
+    const stampPath = join(home, ".local", "state", "pi-quota", "omarchy-assets-sync.json");
+    assert.equal(existsSync(stampPath), true, "asset sync must persist state fingerprint stamp");
+
+    // Steady-state second pass short-circuits via fingerprint stamp.
+    assert.deepEqual(syncOmarchyAssets({ home }), []);
+
+    // Deleting a synced pi-*.svg invalidates the fingerprint and restores it.
+    rmSync(join(agentsDir, "assets", "pi-claude.svg"));
+    const restored = syncOmarchyAssets({ home });
+    assert.ok(restored.includes(join(agentsDir, "assets", "pi-claude.svg")));
+    assert.equal(existsSync(join(agentsDir, "assets", "pi-claude.svg")), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("publishRecords short-circuits when records are empty and prune is false (P-H11)", () => {
+  const root = tempDir();
+  try {
+    const missingDir = join(root, "does-not-exist-yet");
+    const result = publishRecords([], { dir: missingDir, prune: false });
+    assert.deepEqual(result, { dir: missingDir, written: [], created: [], removed: [] });
+    assert.equal(existsSync(missingDir), false, "empty non-pruning publish must not create dir or touch disk");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildRecord omits notConfigured providers, buildRecords prefers healthy entries, and openrouter window titles stay semantic (L-H13, L-M13, L-M5)", () => {
+  // notConfigured flag omits record even when error text is non-missing.
+  assert.equal(
+    buildRecord(provider({ ok: false, notConfigured: true, windows: [], error: "token expired" }), { now: NOW }),
+    null,
+  );
+
+  // buildRecords prefers ok: true over failed/notConfigured siblings for the same family.
+  const records = buildRecords(
+    /** @type {any} */ ({
+      providers: [
+        provider({ family: "claude", ok: false, notConfigured: true, windows: [], error: "no claude credential" }),
+        provider({ family: "claude", ok: false, windows: [], error: "HTTP 503" }),
+        provider({ family: "claude", ok: true, plan: "max" }),
+        provider({ family: "codex", ok: false, notConfigured: true, windows: [], error: "no codex credential" }),
+        provider({ family: "codex", ok: false, windows: [], error: "HTTP 401 unauthorized" }),
+      ],
+    }),
+    { now: NOW },
+  );
+  assert.equal(records.length, 2);
+  assert.equal(records[0].id, "pi-claude");
+  assert.equal(records[0].record.ready, true);
+  assert.equal(records[0].record.tierLabel, "max");
+  assert.equal(records[1].id, "pi-codex");
+  assert.equal(records[1].record.ready, false);
+
+  // OpenRouter titles use semantic labels/fallbacks instead of "Session".
+  const openrouter = buildRecord(
+    provider({
+      family: "openrouter",
+      label: "OpenRouter (Pi)",
+      windows: [
+        { id: "5h", label: "Credits", usedPercent: 50, remainingPercent: 50, note: "$10.00 / $20.00" },
+        { id: "limit", label: "", usedPercent: 25, remainingPercent: 75 },
+        { id: "credits", label: "", usedPercent: 10, remainingPercent: 90 },
+        { id: "spend", label: "", usedPercent: 0, remainingPercent: 100 },
+      ],
+    }),
+    { now: NOW },
+  );
+  assert.deepEqual(
+    openrouter.record.limits.map((l) => l.title),
+    ["Credits", "Key limit", "Credits", "Spend"],
+  );
 });
 

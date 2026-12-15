@@ -8,9 +8,11 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { runGentlePiCommand } from "../src/cli/commands/gentle-pi.js";
@@ -399,5 +401,125 @@ test("runRailPatchAction and runGentlePiCommand share CLI behavior without stale
   } finally {
     if (previous === undefined) delete process.env.PI_QUOTA_GENTLE_PI_DIR;
     else process.env.PI_QUOTA_GENTLE_PI_DIR = previous;
+  }
+});
+
+test("rail-patch strips JS/TS comments in keysOf, inserts safely before trailing comments, and rejects unsafe layouts (L-M14)", () => {
+  // Commented-out "quota" must NOT falsely report state === "patched".
+  const commentedOut = `const sections = [\n  "footer",\n  // "quota"\n  "todo" /* "quota" */\n].map((k) => k);\n`;
+  const c1 = fixture(commentedOut);
+  assert.equal(inspectRailPatch({ layoutPath: c1.layoutPath }).state, "unpatched");
+  assert.deepEqual(inspectRailPatch({ layoutPath: c1.layoutPath }).sections, ["footer", "todo"]);
+
+  const applied1 = applyRailPatch({ layoutPath: c1.layoutPath });
+  assert.equal(applied1.ok, true);
+  assert.equal(applied1.state, "patched");
+  assert.deepEqual(inspectRailPatch({ layoutPath: c1.layoutPath }).sections, ["footer", "todo", "quota"]);
+  const patched1 = readFileSync(c1.layoutPath, "utf-8");
+  assert.ok(patched1.includes('"todo", "quota" /* "quota" */'), "must insert before trailing block comment");
+
+  const reverted1 = revertRailPatch({ layoutPath: c1.layoutPath });
+  assert.equal(reverted1.ok, true);
+  assert.equal(readFileSync(c1.layoutPath, "utf-8"), commentedOut, "revert must be byte-exact even with inline comments");
+
+  // Trailing line comment after the last entry must not swallow the appended "quota".
+  const trailingLineComment = `const sections = [\n  "footer",\n  "todo", // keep last\n];\n`;
+  const c2 = fixture(trailingLineComment);
+  assert.equal(applyRailPatch({ layoutPath: c2.layoutPath }).ok, true);
+  assert.equal(inspectRailPatch({ layoutPath: c2.layoutPath }).state, "patched");
+  assert.deepEqual(inspectRailPatch({ layoutPath: c2.layoutPath }).sections, ["footer", "todo", "quota"]);
+  assert.ok(readFileSync(c2.layoutPath, "utf-8").includes('"todo", "quota", // keep last'));
+  assert.equal(revertRailPatch({ layoutPath: c2.layoutPath }).ok, true);
+  assert.equal(readFileSync(c2.layoutPath, "utf-8"), trailingLineComment);
+
+  // Comment-only empty arrays and non-literal spreads are rejected as unknown.
+  const commentOnlyEmpty = fixture(`const sections = [ /* empty */ ];\n`);
+  assert.equal(inspectRailPatch({ layoutPath: commentOnlyEmpty.layoutPath }).state, "unknown");
+  assert.equal(applyRailPatch({ layoutPath: commentOnlyEmpty.layoutPath }).ok, false);
+
+  const nonLiteral = fixture(`const sections = ["footer", ...extra];\n`);
+  assert.equal(inspectRailPatch({ layoutPath: nonLiteral.layoutPath }).state, "unknown");
+  assert.equal(applyRailPatch({ layoutPath: nonLiteral.layoutPath }).ok, false);
+});
+
+test("systemd timer cadence and install.sh safety guards, PATH prepending, and SVG uninstall cleanup (P-M10, L-M14)", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const timerText = readFileSync(join(repoRoot, "contrib", "systemd", "piquota-omarchy.timer"), "utf-8");
+  assert.match(timerText, /^OnCalendar=\*:0\/5$/m);
+  assert.match(timerText, /^Persistent=true$/m);
+  assert.match(timerText, /^RandomizedDelaySec=15s$/m);
+
+  const sandbox = mkdtempSync(join(tmpdir(), "pi-quota-install-test-"));
+  try {
+    const fakeHome = join(sandbox, "home");
+    const fakeBin = join(sandbox, "bin");
+    const fakeExt = join(sandbox, "ext");
+    const fakePrefix = join(sandbox, "prefix");
+    const fakeXdgConfig = join(sandbox, "xdg-config");
+    const fakeXdgState = join(sandbox, "xdg-state");
+    const fakeTools = join(sandbox, "tools");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakeTools, { recursive: true });
+
+    // Stub systemctl and omarchy-shell so install.sh exercises systemd generation & uninstall refresh safely.
+    const omarchyLog = join(sandbox, "omarchy-shell.log");
+    const fakeSystemctl = join(fakeTools, "systemctl");
+    writeFileSync(fakeSystemctl, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(fakeSystemctl, 0o755);
+    const fakeOmarchyShell = join(fakeTools, "omarchy-shell");
+    writeFileSync(fakeOmarchyShell, `#!/usr/bin/env bash\necho "$*" >> "${omarchyLog}"\n`);
+    chmodSync(fakeOmarchyShell, 0o755);
+
+    const baseEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      XDG_CONFIG_HOME: fakeXdgConfig,
+      XDG_STATE_HOME: fakeXdgState,
+      PI_QUOTA_BIN_DIR: fakeBin,
+      PI_QUOTA_EXT_DIR: fakeExt,
+      PI_QUOTA_GENTLE_PI_DIR: join(sandbox, "no-gentle-pi"),
+      PATH: `${fakeTools}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+    };
+
+    // Unsafe PI_QUOTA_PREFIX values (/, $HOME, repo root) must be rejected cleanly.
+    for (const badPrefix of ["/", fakeHome, repoRoot]) {
+      const rejected = spawnSync("bash", [join(repoRoot, "install.sh"), "--uninstall"], {
+        encoding: "utf-8",
+        env: { ...baseEnv, PI_QUOTA_PREFIX: badPrefix },
+      });
+      assert.notEqual(rejected.status, 0, `install.sh must reject unsafe PI_QUOTA_PREFIX=${badPrefix}`);
+      assert.match(`${rejected.stdout}${rejected.stderr}`, /Refusing unsafe PI_QUOTA_PREFIX/);
+    }
+
+    // Install with --copy --omarchy-timer and verify Node's bin dir + BIN_DIR are prepended to systemd PATH.
+    const installed = spawnSync("bash", [join(repoRoot, "install.sh"), "--copy", "--omarchy-timer"], {
+      encoding: "utf-8",
+      env: { ...baseEnv, PI_QUOTA_PREFIX: fakePrefix },
+    });
+    assert.equal(installed.status, 0, `install failed: ${installed.stdout}\n${installed.stderr}`);
+
+    const unitPath = join(fakeXdgConfig, "systemd", "user", "piquota-omarchy.service");
+    const unitContent = readFileSync(unitPath, "utf-8");
+    const pathLine = unitContent.split("\n").find((line) => line.startsWith('Environment="PATH='));
+    assert.ok(pathLine, "installed systemd unit must include Environment=PATH");
+    assert.ok(pathLine.includes(fakeBin), "systemd PATH must include custom BIN_DIR");
+    assert.ok(pathLine.includes(dirname(process.execPath)), "systemd PATH must include Node binary dir");
+
+    // Seed Omarchy plugin SVGs (both native non-prefixed and pi-prefixed) and verify --uninstall removes only pi-*.svg.
+    const agentsAssets = join(fakeXdgConfig, "omarchy", "plugins", "omarchy.agents", "assets");
+    mkdirSync(agentsAssets, { recursive: true });
+    writeFileSync(join(agentsAssets, "claude.svg"), "<svg>native</svg>");
+    writeFileSync(join(agentsAssets, "pi-claude.svg"), "<svg>pi</svg>");
+
+    const uninstalled = spawnSync("bash", [join(repoRoot, "install.sh"), "--uninstall"], {
+      encoding: "utf-8",
+      env: { ...baseEnv, PI_QUOTA_PREFIX: fakePrefix },
+    });
+    assert.equal(uninstalled.status, 0, `uninstall failed: ${uninstalled.stdout}\n${uninstalled.stderr}`);
+    assert.equal(existsSync(join(agentsAssets, "pi-claude.svg")), false, "--uninstall must remove pi-*.svg");
+    assert.equal(existsSync(join(agentsAssets, "claude.svg")), true, "--uninstall must preserve non-prefixed SVGs");
+    assert.match(readFileSync(omarchyLog, "utf-8"), /-q omarchy\.agents refresh/);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
   }
 });

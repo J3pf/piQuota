@@ -21,7 +21,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -288,7 +288,7 @@ type ErrorKind = "transient" | "throttle" | "expired" | "auth" | "missing" | "un
 export function errorKind(error: string | null | undefined): ErrorKind {
   if (!error || typeof error !== "string") return "unknown";
   if (
-    /token expired|token -?\d+m|expires in -\d+|sign-in expired|re-authenticate|expired or rejected|rejected by .* zen|rejected; run \/login|reconnect OpenCode in Pi/i.test(
+    /token expired|token -\d+m|expires in -\d+|sign-in expired|API key expired|re-authenticate|expired or rejected|rejected by .*zen|rejected; run \/login|reconnect OpenCode in Pi/i.test(
       error,
     )
   ) {
@@ -297,11 +297,11 @@ export function errorKind(error: string | null | undefined): ErrorKind {
   if (/HTTP 429|rate limited|backing off|throttle/i.test(error)) {
     return "throttle";
   }
-  if (/\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|token rejected|not signed in|API key rejected/i.test(error)) {
+  if (/\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|token rejected|not signed in|API key rejected|access token refresh failed|access token unusable/i.test(error)) {
     return "auth";
   }
   if (
-    /no [a-z-]+ credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i.test(
+    /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i.test(
       error,
     )
   ) {
@@ -357,11 +357,19 @@ export function errorCaption(error: string | null | undefined): string {
  *
  *   Claude:○ 0%   Codex:○ 8%   Agy:○ 4%   Agy C/G:○ 4%   OP-Go:○ 3%
  */
-export function renderLine(report: QuotaReport, theme: Theme, activeFamily: string | null = null): string {
+export function renderLine(
+  report: QuotaReport,
+  theme: Theme,
+  activeFamily: string | null = null,
+  maxWidth?: number,
+): string {
   // Only display providers that are configured in Pi.
   // A provider that is simply not configured does not belong in the editor line.
   const active = report.providers.filter((provider) => provider.notConfigured !== true);
-  if (active.length === 0) return theme.fg("dim", "quota: no providers configured in Pi");
+  if (active.length === 0) {
+    const empty = theme.fg("dim", "quota: no providers configured in Pi");
+    return typeof maxWidth === "number" && maxWidth > 0 ? clipVisible(empty, maxWidth) : empty;
+  }
 
   const ordered = activeFamily
     ? [
@@ -411,32 +419,56 @@ export function renderLine(report: QuotaReport, theme: Theme, activeFamily: stri
         ),
       ];
     }
+    if (!provider.ok) {
+      return [renderToken(provider, "Agy", null, BRAND.antigravity)];
+    }
     const { gemini, claudeGpt } = antigravityGroupWindows(provider);
-    return [
-      renderToken(provider, "Agy", gemini.window, BRAND.antigravity, gemini.windowTag),
-      renderToken(provider, "Agy C/G", claudeGpt.window, AGY_CG_COLOR, claudeGpt.windowTag),
-    ];
+    const groupTokens: string[] = [];
+    if (gemini.window) {
+      groupTokens.push(renderToken(provider, "Agy", gemini.window, BRAND.antigravity, gemini.windowTag));
+    }
+    if (claudeGpt.window) {
+      groupTokens.push(renderToken(provider, "Agy C/G", claudeGpt.window, AGY_CG_COLOR, claudeGpt.windowTag));
+    }
+    if (groupTokens.length === 0) {
+      const fallback = selectActiveWindow(provider);
+      groupTokens.push(
+        renderToken(
+          provider,
+          "Agy",
+          fallback.window ?? headline(provider),
+          BRAND.antigravity,
+          fallback.window ? fallback.windowTag : null,
+        ),
+      );
+    }
+    return groupTokens;
   });
-  return tokens.join("  ");
+  const line = tokens.join("  ");
+  return typeof maxWidth === "number" && maxWidth > 0 ? clipVisible(line, maxWidth) : line;
 }
 
 function visibleLength(text: string): number {
-  return text.replace(/\u001b\[[0-9;]*m/g, "").length;
+  return [...text.replace(/\u001b\[[0-9;]*m/g, "")].length;
 }
 
 /**
- * Clip themed text to a visible width without cutting an ANSI sequence in half.
- * gentle-pi drops the entire rail when one card line overflows its column, so a
- * long error caption must shorten the line instead of widening it.
+ * Clip themed text to a visible width without cutting an ANSI sequence or
+ * Unicode surrogate pair in half. gentle-pi drops the entire rail when one
+ * card line overflows its column, so a long error caption must shorten the
+ * line instead of widening it.
  */
 function clipVisible(text: string, width: number): string {
   if (width <= 0) return "";
   if (visibleLength(text) <= width) return text;
-  const tokens = text.match(/\u001b\[[0-9;]*m|[\s\S]/g) ?? [];
+  if (width === 1) return "\u2026";
+  const tokens = text.match(/\u001b\[[0-9;]*m|[\s\S]/gu) ?? [];
   let out = "";
   let used = 0;
+  let hasAnsi = false;
   for (const token of tokens) {
     if (token.startsWith("\u001b")) {
+      hasAnsi = true;
       out += token;
       continue;
     }
@@ -444,7 +476,7 @@ function clipVisible(text: string, width: number): string {
     out += token;
     used += 1;
   }
-  return `${out}\u2026\u001b[0m`;
+  return `${out}\u2026${hasAnsi ? "\u001b[0m" : ""}`;
 }
 
 const WEEKLY_ALERT_PERCENT = 60;
@@ -495,6 +527,7 @@ function selectActiveWindow(
   provider: QuotaProvider | undefined,
   matchFiveHour: (window: QuotaWindow) => boolean = isFiveHour,
   matchWeekly: (window: QuotaWindow) => boolean = isWeekly,
+  fallbackToFirst = true,
 ): { provider: QuotaProvider | undefined; window: QuotaWindow | null; windowTag: "7d" | null } {
   const fiveHour = provider?.windows.find(matchFiveHour) ?? null;
   const weekly = provider?.windows.find(matchWeekly) ?? null;
@@ -507,7 +540,8 @@ function selectActiveWindow(
   ) {
     return { provider, window: weekly, windowTag: "7d" };
   }
-  return { provider, window: fiveHour ?? provider?.windows[0] ?? null, windowTag: null };
+  const fallback = fallbackToFirst ? (provider?.windows[0] ?? null) : null;
+  return { provider, window: fiveHour ?? fallback, windowTag: null };
 }
 
 const isAgyGeminiFiveHour = (window: QuotaWindow): boolean =>
@@ -521,8 +555,8 @@ const isAgyClaudeGptWeekly = (window: QuotaWindow): boolean =>
 
 function antigravityGroupWindows(provider: QuotaProvider | undefined) {
   return {
-    gemini: selectActiveWindow(provider, isAgyGeminiFiveHour, isAgyGeminiWeekly),
-    claudeGpt: selectActiveWindow(provider, isAgyClaudeGptFiveHour, isAgyClaudeGptWeekly),
+    gemini: selectActiveWindow(provider, isAgyGeminiFiveHour, isAgyGeminiWeekly, false),
+    claudeGpt: selectActiveWindow(provider, isAgyClaudeGptFiveHour, isAgyClaudeGptWeekly, false),
   };
 }
 
@@ -538,14 +572,31 @@ function buildCompactQuotaRows(report: QuotaReport | null): CompactQuotaRow[] {
   if (!report) return [];
   const providerFor = (family: string): QuotaProvider | undefined =>
     report.providers.find((provider) => provider.family === family);
-  const agy = antigravityGroupWindows(providerFor("antigravity"));
+  const agyProvider = providerFor("antigravity");
   const allRows: CompactQuotaRow[] = [
     { label: "Claude: ", color: BRAND.claude, ...selectActiveWindow(providerFor("claude")) },
     { label: "Codex:  ", color: BRAND.codex, ...selectActiveWindow(providerFor("codex")) },
-    { label: "Agy:    ", color: BRAND.antigravity, ...agy.gemini },
-    { label: "Agy C/G:", color: AGY_CG_COLOR, ...agy.claudeGpt },
-    { label: "OP-Go:  ", color: BRAND["opencode-go"], ...selectActiveWindow(providerFor("opencode-go")) },
   ];
+  if (agyProvider) {
+    const showingLastKnown = Boolean(agyProvider.note && /last known values/i.test(agyProvider.note));
+    if (!agyProvider.ok && !showingLastKnown) {
+      allRows.push({ label: "Agy:    ", color: BRAND.antigravity, provider: agyProvider, window: null, windowTag: null });
+    } else {
+      const agy = antigravityGroupWindows(agyProvider);
+      if (agy.gemini.window) {
+        allRows.push({ label: "Agy:    ", color: BRAND.antigravity, ...agy.gemini });
+      }
+      if (agy.claudeGpt.window) {
+        allRows.push({ label: "Agy C/G:", color: AGY_CG_COLOR, ...agy.claudeGpt });
+      }
+      if (!agy.gemini.window && !agy.claudeGpt.window) {
+        allRows.push({ label: "Agy:    ", color: BRAND.antigravity, ...selectActiveWindow(agyProvider) });
+      }
+    }
+  } else {
+    allRows.push({ label: "Agy:    ", color: BRAND.antigravity, provider: undefined, window: null, windowTag: null });
+  }
+  allRows.push({ label: "OP-Go:  ", color: BRAND["opencode-go"], ...selectActiveWindow(providerFor("opencode-go")) });
   if (providerFor("copilot")) {
     allRows.push({ label: "Copilot:", color: BRAND.copilot, ...selectActiveWindow(providerFor("copilot")) });
   }
@@ -584,8 +635,17 @@ function formatCompactRow(
   const name = paint(color, label);
   const showingLastKnownValues = Boolean(provider?.note && /last known values/i.test(provider.note));
   if (!provider || (!provider.ok && !showingLastKnownValues)) {
-    const message = `! ${provider ? errorCaption(provider.error) : "not configured"}`;
-    return { left: `${name} ${options.styleError ? theme.fg("error", message) : message}`, right: "" };
+    const kind = provider ? errorKind(provider.error) : "missing";
+    const glyph = provider ? errorGlyph(provider.error) : "·";
+    const caption = provider ? errorCaption(provider.error) : "not configured";
+    const tone =
+      kind === "transient" || kind === "throttle"
+        ? "warning"
+        : kind === "expired" || kind === "auth"
+          ? "error"
+          : "dim";
+    const message = `${glyph} ${caption}`;
+    return { left: `${name} ${options.styleError ? theme.fg(tone, message) : message}`, right: "" };
   }
   const used = usedOf(window);
   if (used === null) {
@@ -605,24 +665,34 @@ function formatCompactRow(
   };
 }
 
-/** Compact five-row quota widget aligned to the right edge of the editor. */
+/** Compact quota widget aligned to the right edge of the editor, clipped to `totalWidth`. */
 export function renderBox(report: QuotaReport, theme: Theme, totalWidth?: number): string[] {
   const rows = buildCompactQuotaRows(report);
   const content = rows.map((row) =>
     formatCompactRow(row, theme, { styleError: true, showStaleIndicator: false, showResetWhenUnknown: true }),
   );
-  const innerWidth = Math.max(25, ...content.map(({ left, right }) => visibleLength(left) + (right ? 2 + visibleLength(right) : 0)));
+  const width = Math.max(1, totalWidth ?? (process.stdout.columns || 80));
+  const rawInnerWidth = Math.max(
+    25,
+    ...content.map(({ left, right }) => visibleLength(left) + (right ? 2 + visibleLength(right) : 0)),
+  );
+  const innerWidth = width >= 5 ? Math.min(rawInnerWidth, width - 4) : 1;
+  const header =
+    innerWidth >= 6
+      ? `╭─ Quota ${"─".repeat(innerWidth - 6)}╮`
+      : clipVisible(`╭─ Quota ╮`, width);
   const box = [
-    `╭─ Quota ${"─".repeat(Math.max(0, innerWidth - 6))}╮`,
+    header,
     ...content.map(({ left, right }) => {
-      const padding = right
-        ? " ".repeat(Math.max(1, innerWidth - visibleLength(left) - visibleLength(right)))
-        : " ".repeat(Math.max(0, innerWidth - visibleLength(left)));
-      return `│ ${left}${padding}${right} │`;
+      const fitsRight = right !== "" && visibleLength(left) + 2 + visibleLength(right) <= innerWidth;
+      const rightText = fitsRight ? right : "";
+      const leftRoom = Math.max(1, innerWidth - (rightText ? visibleLength(rightText) + 1 : 0));
+      const leftText = clipVisible(left, leftRoom);
+      const padding = " ".repeat(Math.max(0, innerWidth - visibleLength(leftText) - visibleLength(rightText)));
+      return clipVisible(`│ ${leftText}${padding}${rightText} │`, width);
     }),
-    `╰${"─".repeat(innerWidth + 2)}╯`,
+    clipVisible(`╰${"─".repeat(innerWidth + 2)}╯`, width),
   ];
-  const width = totalWidth ?? (process.stdout.columns || 80);
   return box.map((line) => `${" ".repeat(Math.max(0, width - visibleLength(line)))}${line}`);
 }
 
@@ -737,22 +807,29 @@ function mergeWarnings(existing: string[] | undefined, incoming: string[] | unde
   return merged;
 }
 
+const AGENT_END_TTL_SEC = 30;
+
 type RefreshRequest = {
   ctx: UiContext;
   bypassCache: boolean;
   bypassBackoff: boolean;
+  ttlSec: number | null;
   onlyFamily: string | null;
 };
 
 type RefreshOptions = {
   bypassCache?: boolean;
   bypassBackoff?: boolean;
+  ttlSec?: number | null;
   onlyFamily?: string | null;
   wait?: boolean;
 };
 
 export default function quotaPanelExtension(pi: ExtensionAPI): void {
   let report: QuotaReport | null = null;
+  let reportVersion = 0;
+  let sessionEpoch = 0;
+  let latestCtx: UiContext | null = null;
   let activeRefresh: Promise<void> | null = null;
   let pendingRefresh: RefreshRequest | null = null;
   let cachedOmarchyPresent: boolean | undefined;
@@ -769,6 +846,13 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
   let disposed = false;
   /** True once the installed gentle-pi is known to paint a rail slot for this card. */
   let railMode = false;
+  let widgetMode: "none" | "dynamic" | "panel" = "none";
+  let mountedTui: any = null;
+  let mountedInvalidateSidebar: (() => void) | null = null;
+
+  function isAnySurfaceVisible(): boolean {
+    return panelVisible || lineVisible || boxVisible || statusVisible;
+  }
 
   /**
    * Load the rail inspector from the installed CLI tree. A missing patcher disables
@@ -780,7 +864,13 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
   } | null> {
     const cli = resolveCliPath();
     if (!cli) return null;
-    const modulePath = join(dirname(cli), "..", "src", "gentle-pi", "rail-patch.js");
+    let resolvedCli = cli;
+    try {
+      resolvedCli = realpathSync(cli);
+    } catch {
+      // Keep the original path if realpath fails.
+    }
+    const modulePath = join(dirname(resolvedCli), "..", "src", "gentle-pi", "rail-patch.js");
     if (!existsSync(modulePath)) return null;
     try {
       return await import(pathToFileURL(modulePath).href);
@@ -790,44 +880,47 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
   }
 
   /** Inspect the gentle-pi rail slot without changing package files. */
-  async function syncRailPatch(): Promise<void> {
-    railMode = false;
+  async function syncRailPatch(epoch: number): Promise<void> {
     const patcher = await loadRailPatcher();
-    if (!patcher) return;
+    if (disposed || epoch !== sessionEpoch) return;
+    if (!patcher) {
+      railMode = false;
+      return;
+    }
     const layout = patcher.resolveGentlePiLayout();
-    if (!layout.present) return;
+    if (!layout.present) {
+      railMode = false;
+      return;
+    }
     const inspection = patcher.inspectRailPatch({ layoutPath: layout.layoutPath });
+    if (disposed || epoch !== sessionEpoch) return;
     railMode = inspection.state === "patched";
   }
 
-  async function runCli(args: string[]): Promise<QuotaReport | null> {
+  async function runCli(args: string[]): Promise<{ report: QuotaReport | null; error: string | null }> {
     const cli = resolveCliPath();
     if (!cli) {
-      lastError = "piquota not installed: run install.sh from the pi-quota repo";
-      return null;
+      return { report: null, error: "piquota not installed: run install.sh from the pi-quota repo" };
     }
     try {
       const runner = /node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node";
       const result = await pi.exec(runner, [cli, ...args], { timeout: EXEC_TIMEOUT_MS });
       if (!result.stdout || result.stdout.trim() === "") {
-        lastError = result.stderr?.trim() || "piquota produced no output";
-        return null;
+        return { report: null, error: result.stderr?.trim() || "piquota produced no output" };
       }
       const parsed = JSON.parse(result.stdout) as QuotaReport;
       if (!parsed || !Array.isArray(parsed.providers)) {
-        lastError = "piquota output was not a quota report";
-        return null;
+        return { report: null, error: "piquota output was not a quota report" };
       }
-      lastError = null;
-      return parsed;
+      return { report: parsed, error: null };
     } catch (error) {
-      lastError = (error as { message?: string })?.message ?? String(error);
-      return null;
+      return { report: null, error: (error as { message?: string })?.message ?? String(error) };
     }
   }
 
   function paintUi(ctx: UiContext): void {
     if (disposed) return;
+    latestCtx = ctx;
     const theme = ctx.ui.theme;
     const activeFamily = resolveActiveFamily(ctx.model);
 
@@ -845,40 +938,58 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     }
 
     if (panelVisible && report) {
+      widgetMode = "panel";
+      mountedTui = null;
+      mountedInvalidateSidebar = null;
       ctx.ui.setWidget(WIDGET_KEY, renderPanel(report, theme), { placement: "aboveEditor" });
       return;
     }
 
     if (!boxVisible && !lineVisible && !(panelVisible && !report && lastError)) {
-      ctx.ui.setWidget(WIDGET_KEY, undefined);
+      if (widgetMode !== "none") {
+        widgetMode = "none";
+        mountedTui = null;
+        mountedInvalidateSidebar = null;
+        ctx.ui.setWidget(WIDGET_KEY, undefined);
+      }
       return;
     }
 
+    // Keep one persistent widget factory per session instead of tearing down and
+    // remounting on every refresh. Updates advance `reportVersion` and nudge the
+    // mounted TUI / sidebar cache directly.
+    if (widgetMode === "dynamic") {
+      mountedInvalidateSidebar?.();
+      mountedTui?.requestRender?.();
+      return;
+    }
+
+    widgetMode = "dynamic";
     ctx.ui.setWidget(
       WIDGET_KEY,
       (tui: any, widgetTheme: Theme) => {
         const rawState = tui?.terminal?.[SIDEBAR_STATE_KEY];
         const activeTheme = widgetTheme || theme;
-        const digest = () =>
-          report
-            ? `${report.generatedAt}:${report.providers
-                .map((provider) =>
-                  provider.windows
-                    .map((window) => [window.id, window.usedPercent, window.remainingPercent, window.resetsAt, window.resetsInSec].join(","))
-                    .join(";"),
-                )
-                .join("|")}`
-            : lastError
-              ? `error:${lastError}`
-              : "loading";
+        const digest = () => `v${reportVersion}:${lastError ? "err" : report ? "ok" : "loading"}`;
         let nativeQuotaRendered = false;
         const nativeQuotaLengths = new Map<number, number>();
         const quotaRanges = new Map<number, { footerHeight: number; start: number; count: number }>();
+
+        let cachedCardKey = "";
+        let cachedCardLines: string[] = [];
+        const renderMemoizedCard = (w: number): string[] => {
+          const key = `${reportVersion}|${w}|${colorEnabled() ? 1 : 0}`;
+          if (key === cachedCardKey) return cachedCardLines;
+          cachedCardLines = renderSidebarCard(report, activeTheme, w, lastError);
+          cachedCardKey = key;
+          return cachedCardLines;
+        };
+
         const rail = {
           digest,
           render: (w: number) => {
             nativeQuotaRendered = true;
-            const lines = renderSidebarCard(report, activeTheme, w, lastError);
+            const lines = renderMemoizedCard(w);
             nativeQuotaLengths.set(w, lines.length);
             return lines;
           },
@@ -889,7 +1000,9 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
               loose: Array.from({ length: count }, (_, index) => index),
             };
           },
-          invalidate() {},
+          invalidate() {
+            cachedCardKey = "";
+          },
         };
 
         let registeredState: any = null;
@@ -899,6 +1012,9 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
             cache.revision++;
           }
         };
+
+        mountedTui = tui;
+        mountedInvalidateSidebar = invalidateSidebarCache;
 
         const ensureSidebarRegistration = (targetState: any): boolean => {
           if (!targetState?.parts) return false;
@@ -917,11 +1033,15 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
           // (carded) rail surfaces.
           if (!railMode && targetState.parts.has("footer")) {
             const currentFooter = targetState.parts.get("footer");
-            if (currentFooter && !(currentFooter as any).__piQuotaChained) {
-              const originalFooter = currentFooter;
+            if (currentFooter && (currentFooter as any).__piQuotaOwner !== rail) {
+              let originalFooter = currentFooter;
+              while (originalFooter && (originalFooter as any).__piQuotaOriginal) {
+                originalFooter = (originalFooter as any).__piQuotaOriginal;
+              }
               const chainedFooter = {
                 ...originalFooter,
                 __piQuotaChained: true,
+                __piQuotaOwner: rail,
                 __piQuotaOriginal: originalFooter,
                 digest() {
                   const fd = originalFooter.digest?.() ?? "";
@@ -933,7 +1053,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
                     quotaRanges.set(w, { footerHeight: fl.length, start: fl.length, count: 0 });
                     return fl;
                   }
-                  const ql = renderSidebarCard(report, activeTheme, w, lastError);
+                  const ql = renderMemoizedCard(w);
                   if (!ql || ql.length === 0) {
                     quotaRanges.set(w, { footerHeight: fl.length, start: fl.length, count: 0 });
                     return fl;
@@ -964,6 +1084,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
                   return originalFooter.handleMouse?.(forwarded);
                 },
                 invalidate() {
+                  cachedCardKey = "";
                   originalFooter.invalidate?.();
                 },
               };
@@ -980,6 +1101,9 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
 
         ensureSidebarRegistration(rawState);
 
+        let cachedRenderKey = "";
+        let cachedRenderLines: string[] = [];
+
         return {
           render: (w: number) => {
             const liveState = tui?.terminal?.[SIDEBAR_STATE_KEY] ?? rawState;
@@ -990,29 +1114,58 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
             const cols = tui?.terminal?.columns ?? process.stdout.columns ?? 0;
             const isRailActive = Boolean(liveState && (liveState.active || (cols >= NARROW_WIDTH_NO_SIDEBAR && isFullscreen)));
             if (isRailActive) return [];
+
+            const currentActiveFamily = resolveActiveFamily((latestCtx ?? ctx).model);
+            let surfaceMode: "loading" | "line" | "box" | "none";
             if (!report) {
-              return [
-                lastError
-                  ? activeTheme.fg("error", `quota unavailable: ${lastError}`)
-                  : activeTheme.fg("dim", "quota …"),
-              ];
+              surfaceMode = "loading";
+            } else if ((liveState !== undefined || w < NARROW_WIDTH_SIDEBAR) && !explicitBox) {
+              surfaceMode = "line";
+            } else if (boxVisible) {
+              surfaceMode = "box";
+            } else if (lineVisible) {
+              surfaceMode = "line";
+            } else {
+              surfaceMode = "none";
             }
-            // When gentle-pi is present and the sidebar is inactive (narrow screen / breakpoint < 140),
-            // or when the terminal is narrow (< 100), collapse to a single line like gentle-pi's other
-            // components do, unless the user explicitly requested the box with `/quota box`.
-            if ((liveState !== undefined || w < NARROW_WIDTH_SIDEBAR) && !explicitBox) {
-              return [renderLine(report, activeTheme, activeFamily)];
+
+            const renderKey = `${reportVersion}|${currentActiveFamily ?? ""}|${w}|${surfaceMode}|${colorEnabled() ? 1 : 0}`;
+            if (renderKey === cachedRenderKey) {
+              return cachedRenderLines;
             }
-            if (boxVisible) return renderBox(report, activeTheme, w);
-            if (lineVisible) return [renderLine(report, activeTheme, activeFamily)];
-            return [];
+
+            let lines: string[];
+            if (surfaceMode === "loading") {
+              const text = lastError
+                ? activeTheme.fg("error", `quota unavailable: ${lastError}`)
+                : activeTheme.fg("dim", "quota …");
+              lines = [clipVisible(text, w)];
+            } else if (surfaceMode === "line" && report) {
+              lines = [renderLine(report, activeTheme, currentActiveFamily, w)];
+            } else if (surfaceMode === "box" && report) {
+              lines = renderBox(report, activeTheme, w);
+            } else {
+              lines = [];
+            }
+
+            cachedRenderKey = renderKey;
+            cachedRenderLines = lines;
+            return lines;
           },
           dispose: () => {
             const targetState = tui?.terminal?.[SIDEBAR_STATE_KEY] ?? registeredState ?? rawState;
             if (targetState?.parts?.get(RAIL_KEY) === rail) targetState.parts.delete(RAIL_KEY);
             const currentFooter = targetState?.parts?.get("footer");
-            if (currentFooter?.__piQuotaChained && currentFooter.__piQuotaOriginal) {
+            if (
+              currentFooter?.__piQuotaChained &&
+              currentFooter.__piQuotaOriginal &&
+              (!currentFooter.__piQuotaOwner || currentFooter.__piQuotaOwner === rail)
+            ) {
               targetState.parts.set("footer", currentFooter.__piQuotaOriginal);
+            }
+            if (mountedTui === tui) {
+              mountedTui = null;
+              mountedInvalidateSidebar = null;
             }
             invalidateSidebarCache();
           },
@@ -1040,28 +1193,34 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
       pendingRefresh.onlyFamily && nextReq.onlyFamily && pendingRefresh.onlyFamily === nextReq.onlyFamily
         ? pendingRefresh.onlyFamily
         : null;
+    const mergedTtl =
+      pendingRefresh.ttlSec !== null && nextReq.ttlSec !== null
+        ? Math.min(pendingRefresh.ttlSec, nextReq.ttlSec)
+        : (pendingRefresh.ttlSec ?? nextReq.ttlSec);
     pendingRefresh = {
       ctx: nextReq.ctx,
       bypassCache: pendingRefresh.bypassCache || nextReq.bypassCache,
       bypassBackoff: pendingRefresh.bypassBackoff || nextReq.bypassBackoff,
+      ttlSec: mergedTtl,
       onlyFamily: mergedFamily,
     };
   }
 
-  async function executeRefresh(req: RefreshRequest): Promise<void> {
-    const { ctx, bypassCache, bypassBackoff, onlyFamily } = req;
-    const cacheFlag = bypassBackoff ? "--force" : bypassCache ? "--no-cache" : null;
-    const baseArgs =
-      onlyFamily && report
-        ? cacheFlag
-          ? ["--json", onlyFamily, cacheFlag]
-          : ["--json", onlyFamily]
-        : cacheFlag
-          ? ["--json", cacheFlag]
-          : ["--json"];
+  async function executeRefresh(req: RefreshRequest, epoch: number): Promise<void> {
+    const { ctx, bypassCache, bypassBackoff, ttlSec, onlyFamily } = req;
+    const cacheArgs = bypassBackoff
+      ? ["--force"]
+      : typeof ttlSec === "number" && ttlSec > 0
+        ? ["--ttl", String(ttlSec)]
+        : bypassCache
+          ? ["--no-cache"]
+          : [];
+    const baseArgs = onlyFamily && report ? ["--json", onlyFamily, ...cacheArgs] : ["--json", ...cacheArgs];
     const cliArgs = isOmarchyPresent() ? [...baseArgs, "--sync-omarchy"] : baseArgs;
-    const next = await runCli(cliArgs);
-    if (disposed) return;
+    const outcome = await runCli(cliArgs);
+    if (disposed || epoch !== sessionEpoch) return;
+    lastError = outcome.error;
+    const next = outcome.report;
     if (next) {
       if (onlyFamily && report) {
         const updatedProviders = next.providers.filter((provider) => provider.family === onlyFamily);
@@ -1091,27 +1250,31 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
               [onlyFamily]: updatedProviders,
             },
           };
-        } else {
-          report = next;
         }
+        // When an `onlyFamily` refresh returns 0 matching providers, preserve
+        // the existing multi-provider report rather than wiping it out.
       } else {
         report = next;
       }
     }
-    paintUi(ctx);
+    reportVersion += 1;
+    paintUi(latestCtx ?? ctx);
   }
 
   async function refresh(ctx: UiContext, options: RefreshOptions = {}): Promise<void> {
+    const epoch = sessionEpoch;
+    latestCtx = ctx;
     const req: RefreshRequest = {
       ctx,
       bypassCache: Boolean(options.bypassCache),
       bypassBackoff: Boolean(options.bypassBackoff),
+      ttlSec: options.ttlSec ?? null,
       onlyFamily: options.onlyFamily ?? null,
     };
     if (activeRefresh) {
-      if (req.bypassBackoff || req.bypassCache) {
+      if (req.bypassBackoff || req.bypassCache || req.ttlSec !== null) {
         queuePendingRefresh(req);
-        while (activeRefresh) {
+        while (activeRefresh && !disposed && epoch === sessionEpoch) {
           await activeRefresh;
         }
       } else if (options.wait) {
@@ -1123,8 +1286,9 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     const loop = (async () => {
       let current: RefreshRequest | null = req;
       try {
-        while (current && !disposed) {
-          await executeRefresh(current);
+        while (current && !disposed && epoch === sessionEpoch) {
+          await executeRefresh(current, epoch);
+          if (disposed || epoch !== sessionEpoch) break;
           current = pendingRefresh;
           pendingRefresh = null;
         }
@@ -1140,17 +1304,35 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     // SAFETY: Pi's session context implements UiContext when hasUI is true.
     const ui = ctx as unknown as UiContext;
     if (!ui.hasUI) return;
+    const epoch = ++sessionEpoch;
     disposed = false;
+    latestCtx = ui;
+    activeRefresh = null;
+    pendingRefresh = null;
+    widgetMode = "none";
+    mountedTui = null;
+    mountedInvalidateSidebar = null;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (agentEndTimer) {
+      clearTimeout(agentEndTimer);
+      agentEndTimer = null;
+    }
     // Resolve the native rail mode before the first paint.
-    await syncRailPatch();
-    if (disposed) return;
-    paintUi(ui);
-    void refresh(ui);
-    if (timer) clearInterval(timer);
-    if (disposed) return;
+    await syncRailPatch(epoch);
+    if (disposed || epoch !== sessionEpoch) return;
+    paintUi(latestCtx ?? ui);
+    if (isAnySurfaceVisible()) {
+      void refresh(latestCtx ?? ui);
+    }
+    if (disposed || epoch !== sessionEpoch) return;
     timer = setInterval(() => {
-      if (!ui.hasUI || disposed) return;
-      void refresh(ui);
+      const currentCtx = latestCtx ?? ui;
+      if (!currentCtx.hasUI || disposed || epoch !== sessionEpoch) return;
+      if (!isAnySurfaceVisible()) return;
+      void refresh(currentCtx);
     }, REFRESH_MS);
     // SAFETY: Node.js Timer provides unref to prevent hanging process exit.
     (timer as unknown as { unref?: () => void }).unref?.();
@@ -1167,17 +1349,23 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     // SAFETY: Pi's agent_end context implements UiContext when hasUI is true.
     const ui = ctx as unknown as UiContext;
     if (!ui.hasUI || disposed) return;
+    latestCtx = ui;
+    if (!isAnySurfaceVisible()) return;
     if (agentEndTimer) clearTimeout(agentEndTimer);
+    const epoch = sessionEpoch;
     const debounceMs = Number(process.env.PI_QUOTA_EVENT_DEBOUNCE_MS) || AGENT_END_DEBOUNCE_MS;
     agentEndTimer = setTimeout(() => {
       agentEndTimer = null;
-      if (!ui.hasUI || disposed) return;
-      // Automatic post-turn refresh bypasses the TTL cache (--no-cache) without
-      // clearing active 429 backoff cooldowns (--force is reserved for manual refreshes).
-      void refresh(ui, {
-        bypassCache: true,
+      const currentCtx = latestCtx ?? ui;
+      if (!currentCtx.hasUI || disposed || epoch !== sessionEpoch) return;
+      if (!isAnySurfaceVisible()) return;
+      // Automatic post-turn refresh uses a short TTL (--ttl 30) so `withCache()`
+      // refreshes and populates usage.json while preserving 429 backoff cooldowns
+      // (--force is reserved for manual refreshes).
+      void refresh(currentCtx, {
+        ttlSec: AGENT_END_TTL_SEC,
         bypassBackoff: false,
-        onlyFamily: resolveActiveFamily(ui.model),
+        onlyFamily: resolveActiveFamily(currentCtx.model),
       });
     }, debounceMs);
     // SAFETY: Node.js Timer provides unref to prevent hanging process exit.
@@ -1187,8 +1375,14 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async (_event, ctx) => {
     // SAFETY: Pi's session_shutdown context implements UiContext when hasUI is true.
     const ui = ctx as unknown as UiContext;
+    sessionEpoch += 1;
     disposed = true;
+    latestCtx = null;
+    activeRefresh = null;
     pendingRefresh = null;
+    widgetMode = "none";
+    mountedTui = null;
+    mountedInvalidateSidebar = null;
     if (timer) {
       clearInterval(timer);
       timer = null;
@@ -1205,6 +1399,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
 
   const handler = async (args: string, ctx: UiContext): Promise<void> => {
     if (!ctx.hasUI) return;
+    latestCtx = ctx;
     const action = args.trim().toLowerCase();
 
     switch (action) {
@@ -1218,33 +1413,42 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
         );
         return;
       case "line":
-      case "widget":
+      case "widget": {
+        const wasHidden = !isAnySurfaceVisible();
         lineVisible = true;
         boxVisible = false;
         explicitBox = false;
         panelVisible = false;
         if (!report) await refresh(ctx, { wait: true });
+        else if (wasHidden) void refresh(ctx);
         paintUi(ctx);
         ctx.ui.notify("Quota line pinned above the editor", "info");
         return;
-      case "panel":
+      }
+      case "panel": {
+        const wasHidden = !isAnySurfaceVisible();
         panelVisible = true;
         lineVisible = false;
         boxVisible = false;
         explicitBox = false;
         if (!report) await refresh(ctx, { wait: true });
+        else if (wasHidden) void refresh(ctx);
         paintUi(ctx);
         ctx.ui.notify("Quota panel shown above the editor", "info");
         return;
-      case "box":
+      }
+      case "box": {
+        const wasHidden = !isAnySurfaceVisible();
         lineVisible = true;
         boxVisible = true;
         explicitBox = true;
         panelVisible = false;
         if (!report) await refresh(ctx, { wait: true });
+        else if (wasHidden) void refresh(ctx);
         paintUi(ctx);
         ctx.ui.notify("Quota box pinned above the editor", "info");
         return;
+      }
       case "hide":
       case "off":
         panelVisible = false;
@@ -1254,11 +1458,15 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
         paintUi(ctx);
         ctx.ui.notify("Quota line hidden", "info");
         return;
-      case "status":
+      case "status": {
+        const wasHidden = !isAnySurfaceVisible();
         statusVisible = true;
+        if (!report) await refresh(ctx, { wait: true });
+        else if (wasHidden) void refresh(ctx);
         paintUi(ctx);
         ctx.ui.notify("Also showing quota in the footer (may be truncated when the bar is full)", "info");
         return;
+      }
       case "nostatus":
         statusVisible = false;
         paintUi(ctx);

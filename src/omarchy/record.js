@@ -91,6 +91,20 @@ function windowTitle(window, provider) {
     return "Monthly";
   }
 
+  if (provider?.family === "openrouter") {
+    if (window.label) return window.label;
+    switch (window.id) {
+      case "limit":
+        return "Key limit";
+      case "credits":
+        return "Credits";
+      case "spend":
+        return "Spend";
+      default:
+        return "Credits";
+    }
+  }
+
   switch (window.id) {
     case "5h":
       return "Session";
@@ -230,7 +244,7 @@ export function buildRecord(provider, options = {}) {
   const limits = mapLimits(provider.windows, provider);
   const failed = !provider.ok || limits.length === 0;
 
-  if (failed && errorKind(provider.error) === "missing") return null;
+  if (failed && (provider.notConfigured === true || errorKind(provider.error) === "missing")) return null;
 
   const status = failed
     ? describeError(provider.family, provider.error ?? "no usage windows", provider.sourceKind)
@@ -265,24 +279,47 @@ export function buildRecord(provider, options = {}) {
 }
 
 /**
- * One record per family (the first result wins, matching the other renderers).
- * Never throws: a malformed provider entry is skipped.
+ * One record per family, preferring healthy (`ok: true`) entries over degraded
+ * ones while preserving first-seen family order. Never throws: a malformed or
+ * unconfigured provider entry is skipped without blocking sibling entries.
  *
  * @param {import("../engine.js").PiQuotaReport} report
  * @param {{ now?: number, nativeFamilies?: Set<string> }} [options]
  * @returns {Array<{ id: string, record: Record<string, unknown> }>}
  */
 export function buildRecords(report, options = {}) {
+  const providers = Array.isArray(report?.providers) ? report.providers : [];
+  /** @type {Map<string, import("../model.js").QuotaResult[]>} */
+  const byFamily = new Map();
+  for (const provider of providers) {
+    if (!provider || typeof provider.family !== "string" || !provider.family) continue;
+    let list = byFamily.get(provider.family);
+    if (!list) {
+      list = [];
+      byFamily.set(provider.family, list);
+    }
+    list.push(provider);
+  }
+
   const seen = new Set();
   const records = [];
-  for (const provider of report?.providers ?? []) {
-    if (!provider || typeof provider.family !== "string" || seen.has(provider.family)) continue;
-    seen.add(provider.family);
-    try {
-      const built = buildRecord(provider, options);
-      if (built) records.push(built);
-    } catch {
-      // A broken entry must not take the other providers' records down with it.
+  for (const [family, entries] of byFamily) {
+    if (seen.has(family)) continue;
+    const ordered = [
+      ...entries.filter((entry) => entry.ok === true),
+      ...entries.filter((entry) => entry.ok !== true),
+    ];
+    for (const provider of ordered) {
+      try {
+        const built = buildRecord(provider, options);
+        if (built) {
+          seen.add(family);
+          records.push(built);
+          break;
+        }
+      } catch {
+        // A broken entry must not take the other providers' records down with it.
+      }
     }
   }
   return records;

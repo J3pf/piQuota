@@ -16,21 +16,24 @@ import { readFileSync } from "node:fs";
 
 import { clearCache, withCache } from "../src/cache.js";
 import { parseArgs } from "../src/cli/args.js";
-import { runAuthCommand } from "../src/cli/commands/auth.js";
-import { runGentlePiCommand } from "../src/cli/commands/gentle-pi.js";
-import { preSkippedFamilies, runOmarchyCommand } from "../src/cli/commands/omarchy.js";
-import { explainLines, resolveFamilies } from "../src/cli/explain.js";
 import { err, out } from "../src/cli/output.js";
-import { collectQuota, enabledFamilies } from "../src/engine.js";
+import { enabledFamilies, resolveFamilies } from "../src/families.js";
 import { redact } from "../src/http.js";
 import { sanitizeReportForExport } from "../src/model.js";
-import { mergeLastGood } from "../src/sticky.js";
-import { renderBoxWidget, renderCompact, renderPanel, renderStatusLine } from "../src/render/panel.js";
-import { ansiPalette } from "../src/render/theme.js";
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version;
+/** @type {string | null} */
+let cachedVersion = null;
 
-const HELP = `piquota ${VERSION} — read-only quota from Pi's provider credentials
+function readVersion() {
+  if (cachedVersion === null) {
+    cachedVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version;
+  }
+  return cachedVersion;
+}
+
+function buildHelp() {
+  const version = readVersion();
+  return `piquota ${version} — read-only quota from Pi's provider credentials
 
 Usage:
   piquota [families...] [flags]
@@ -79,6 +82,18 @@ Guarantees:
     The edit is one array literal, it is reversible with \`piquota gentle-pi revert\`,
     and the previous revision is kept next to the file as a \`.pi-quota-backup\`.
 `;
+}
+
+/**
+ * True when every provider in a warm cached report already succeeded with at
+ * least one rate-limit window, so `mergeLastGood` cannot restore or update anything.
+ *
+ * @param {{ providers?: Array<{ ok?: boolean, windows?: unknown[] }> }} report
+ * @returns {boolean}
+ */
+function isWarmHealthyReport(report) {
+  return Array.isArray(report?.providers) && report.providers.every((p) => p.ok && (p.windows?.length ?? 0) > 0);
+}
 
 async function main() {
   const argv = process.argv.slice(2);
@@ -88,11 +103,11 @@ async function main() {
   const refresh = !argv.includes("--no-refresh");
 
   if (args.help) {
-    process.stdout.write(HELP);
+    process.stdout.write(buildHelp());
     return 0;
   }
   if (args.version) {
-    out(`piquota ${VERSION}`);
+    out(`piquota ${readVersion()}`);
     return 0;
   }
   if (args.clearCache) {
@@ -103,44 +118,60 @@ async function main() {
 
   if (args.unknown.length > 0) {
     err(`unknown flag: ${args.unknown.join(" ")}\n`);
-    process.stdout.write(HELP);
+    process.stdout.write(buildHelp());
     return 2;
   }
 
   if (command === "auth") {
+    const { runAuthCommand } = await import("../src/cli/commands/auth.js");
     const sub = bare[1] ?? "status";
     return runAuthCommand(sub, argv);
   }
 
   if (command === "gentle-pi") {
+    const { runGentlePiCommand } = await import("../src/cli/commands/gentle-pi.js");
     const sub = bare[1] ?? "status";
     return runGentlePiCommand(sub);
   }
 
   if (command === "omarchy") {
-    const preSkip = preSkippedFamilies(process.env);
+    const { inspectNativeRecords, preSkippedFamilies, runOmarchyCommand } = await import(
+      "../src/cli/commands/omarchy.js"
+    );
+    const inspected = inspectNativeRecords(undefined, { env: process.env });
+    const preSkip = preSkippedFamilies(process.env, undefined, inspected);
     const excludeFamilies = preSkip.size > 0 ? preSkip : undefined;
     const requiredFamilies = enabledFamilies({ env: process.env }).filter((family) => !preSkip.has(family));
     const load = async () => {
-      const loadFresh = () =>
-        collectQuota({ excludeFamilies, timeoutMs: args.timeoutMs, refresh, force: args.force });
-      const fresh = args.noCache
-        ? await loadFresh()
-        : (
-            await withCache(
-              {
-                ttlMs: args.ttlMs,
-                force: args.force,
-                merge: Boolean(excludeFamilies),
-                excludeFamilies,
-                requiredFamilies,
-              },
-              loadFresh,
-            )
-          ).report;
+      const loadFresh = async () => {
+        const { collectQuota } = await import("../src/engine.js");
+        return collectQuota({ excludeFamilies, timeoutMs: args.timeoutMs, refresh, force: args.force });
+      };
+      let fresh;
+      let cached = false;
+      if (args.noCache) {
+        fresh = await loadFresh();
+      } else {
+        const result = await withCache(
+          {
+            ttlMs: args.ttlMs,
+            force: args.force,
+            merge: Boolean(excludeFamilies),
+            excludeFamilies,
+            requiredFamilies,
+          },
+          loadFresh,
+        );
+        fresh = result.report;
+        cached = result.cached;
+      }
+      if (cached && isWarmHealthyReport(fresh)) {
+        return fresh;
+      }
+      const { mergeLastGood } = await import("../src/sticky.js");
       return mergeLastGood(fresh, {}).report;
     };
-    return runOmarchyCommand({ load });
+    return runOmarchyCommand({ load, inspected });
   }
 
   const { families, unknown, explicit } = resolveFamilies(
@@ -149,7 +180,7 @@ async function main() {
 
   if (unknown.length > 0) {
     err(`unknown argument: ${unknown.join(" ")}\n`);
-    process.stdout.write(HELP);
+    process.stdout.write(buildHelp());
     return 2;
   }
 
@@ -159,7 +190,16 @@ async function main() {
     explicit,
   });
   const requestedFamilies = families.length > 0 ? selected : undefined;
-  const load = () => collectQuota({ families: requestedFamilies, explicit, timeoutMs: args.timeoutMs, refresh, force: args.force });
+  const load = async () => {
+    const { collectQuota } = await import("../src/engine.js");
+    return collectQuota({
+      families: requestedFamilies,
+      explicit,
+      timeoutMs: args.timeoutMs,
+      refresh,
+      force: args.force,
+    });
+  };
 
   let report;
   let cached = false;
@@ -181,10 +221,17 @@ async function main() {
     ageMs = result.ageMs;
   }
 
-  const { report: reportWithHistory, restored } = mergeLastGood(report, {});
-  report = reportWithHistory;
+  /** @type {string[]} */
+  let restored = [];
+  if (!(cached && isWarmHealthyReport(report))) {
+    const { mergeLastGood } = await import("../src/sticky.js");
+    const merged = mergeLastGood(report, {});
+    report = merged.report;
+    restored = merged.restored;
+  }
   if (args.syncOmarchy) {
     try {
+      const { runOmarchyCommand } = await import("../src/cli/commands/omarchy.js");
       await runOmarchyCommand({
         load: async () => report,
         quiet: true,
@@ -198,12 +245,17 @@ async function main() {
     process.stderr.write(`note: showing last known values for ${restored.join(", ")}\n`);
   }
 
-  const paint = ansiPalette({ color: args.color });
-
   if (args.json) {
     out(JSON.stringify({ ...sanitizeReportForExport(report), cache: { used: cached, ageMs } }, null, 2));
     return report.providers.some((provider) => provider.ok) ? 0 : 1;
   }
+
+  const [{ ansiPalette }, { renderBoxWidget, renderCompact, renderPanel, renderStatusLine }] = await Promise.all([
+    import("../src/render/theme.js"),
+    import("../src/render/panel.js"),
+  ]);
+  const paint = ansiPalette(args.color === false ? { color: false } : {});
+
   if (args.status) {
     out(renderStatusLine(report.providers, paint));
     return report.providers.some((provider) => provider.ok) ? 0 : 1;
@@ -221,6 +273,7 @@ async function main() {
     }
   }
   if (args.explain) {
+    const { explainLines } = await import("../src/cli/explain.js");
     for (const line of explainLines(selected)) out(line);
   }
 

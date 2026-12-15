@@ -3,7 +3,9 @@ Description=Refresh piQuota usage records for the Omarchy Agents panel every 5 m
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=5min
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=15s
 AccuracySec=30s
 
 [Install]

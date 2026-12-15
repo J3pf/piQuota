@@ -38,38 +38,9 @@ import { fetchQuota as fetchCopilot } from "./providers/copilot.js";
 import { fetchQuota as fetchOpenRouter } from "./providers/openrouter.js";
 import { fetchQuota as fetchGithubActions } from "./providers/github-actions.js";
 
-/** Canonical family order used by every surface. */
-export const FAMILIES = ["claude", "codex", "antigravity", "opencode-go", "github-actions"];
+import { FAMILIES, enabledFamilies } from "./families.js";
 
-/**
- * Return the ordered families enabled for a run.
- *
- * GitHub Actions joins a default family list only when the env flag is truthy.
- * A positional family selection sets `explicit` to record user consent directly,
- * independent of whether the requested array has been copied or transformed.
- *
- * @param {{ env?: Record<string, string | undefined>, requested?: string[], explicit?: boolean }} [input]
- * @returns {string[]}
- */
-export function enabledFamilies(input = {}) {
-  const env = input.env ?? process.env;
-  const requested = input.requested;
-  const families = requested ?? FAMILIES;
-  const explicit = input.explicit ?? false;
-  const includeGithubActions = isTruthyFlag(env.PI_QUOTA_GITHUB_ACTIONS) || explicit;
-  /** @type {Set<string>} */
-  const seen = new Set();
-  /** @type {string[]} */
-  const normalized = [];
-  for (const raw of families) {
-    const family = String(raw ?? "").trim().toLowerCase();
-    if (!family || seen.has(family)) continue;
-    if (family === "github-actions" && !includeGithubActions) continue;
-    seen.add(family);
-    normalized.push(family);
-  }
-  return normalized;
-}
+export { FAMILIES, enabledFamilies };
 const GH_CLI_CREDENTIAL = {
   family: "github-actions",
   label: "GitHub Actions",

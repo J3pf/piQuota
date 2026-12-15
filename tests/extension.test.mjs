@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -124,6 +124,7 @@ const REPORT = {
       windows: [
         { id: "gemini-5h", label: "Gemini · 5h", usedPercent: 62, remainingPercent: 38, resetsAt: null, resetsInSec: 300, note: null },
         { id: "gemini-weekly", label: "Gemini · weekly", usedPercent: 3, remainingPercent: 97, resetsAt: null, resetsInSec: 900000, note: null },
+        { id: "claude-gpt-5h", label: "Claude/GPT · 5h", usedPercent: 18, remainingPercent: 82, resetsAt: null, resetsInSec: 1800, note: null },
       ],
       error: null,
       ok: true,
@@ -465,7 +466,8 @@ test("the line shows used percent, not remaining", { skip: TS_SKIP }, async () =
   assert.match(visible, /Claude:\s+○\s+4%/);
   assert.match(visible, /Codex:\s+○\s+19%/);
   assert.match(visible, /Agy:\s+◕\s+62%/);
-  assert.match(visible, /OP-Go:\s+!/);
+  assert.match(visible, /Agy C\/G:\s+○\s+18%/);
+  assert.match(visible, /OP-Go:\s+\?\s+unavailable/);
   assert.equal(/left/.test(visible), false, "must not report remaining");
 });
 
@@ -907,7 +909,7 @@ test("agent_end triggers a debounced quota refresh and agent_start cancels pendi
   }
 });
 
-test("agent_end refreshes only the active model family with --no-cache while manual /quota refresh uses --force", { skip: TS_SKIP }, async () => {
+test("agent_end refreshes only the active model family with --ttl 30 while manual /quota refresh uses --force", { skip: TS_SKIP }, async () => {
   const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
   process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "25";
   try {
@@ -930,7 +932,9 @@ test("agent_end refreshes only the active model family with --no-cache while man
 
     const autoCall = recordedArgs.filter((a) => a.includes("--json")).at(-1) ?? [];
     assert.ok(autoCall.includes("claude"), `expected selective family 'claude' in args: ${JSON.stringify(autoCall)}`);
-    assert.ok(autoCall.includes("--no-cache"), `expected '--no-cache' in args: ${JSON.stringify(autoCall)}`);
+    const ttlIdx = autoCall.indexOf("--ttl");
+    assert.ok(ttlIdx >= 0 && autoCall[ttlIdx + 1] === "30", `expected '--ttl 30' in args: ${JSON.stringify(autoCall)}`);
+    assert.equal(autoCall.includes("--no-cache"), false, `agent_end must use '--ttl 30' rather than '--no-cache': ${JSON.stringify(autoCall)}`);
     assert.equal(autoCall.includes("--force"), false, `agent_end must never pass '--force' (would clear 429 backoff): ${JSON.stringify(autoCall)}`);
     assert.equal(autoCall.includes("--sync-omarchy"), false, `hermetic HOME/XDG_STATE_HOME must not leak host Omarchy dir: ${JSON.stringify(autoCall)}`);
 
@@ -1086,5 +1090,335 @@ test("errorKind, errorCaption, and agy-cli panel metadata stay synced with provi
   await quota.definition.handler("panel", harness.ctx);
   const panel = plain(harness.widgets.at(-1).join("\n"));
   assert.match(panel, /agy CLI/, "panel metadata must surface agy CLI when sourceKind is agy-cli");
+});
+
+test("single-group Antigravity omits Agy C/G instead of duplicating Gemini (L-H10)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const theme = { fg: (_key, text) => text, bold: (text) => text };
+  const singleGroupReport = {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    sources: [],
+    warnings: [],
+    providers: [
+      {
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        primaryWindowId: "gemini-5h",
+        account: "fixture@example.com",
+        plan: null,
+        windows: [
+          { id: "gemini-5h", label: "Gemini · 5h", usedPercent: 62, remainingPercent: 38, resetsAt: null, resetsInSec: 300, note: null },
+          { id: "gemini-weekly", label: "Gemini · weekly", usedPercent: 3, remainingPercent: 97, resetsAt: null, resetsInSec: 900000, note: null },
+        ],
+        error: null,
+        ok: true,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 600,
+      },
+    ],
+  };
+
+  const boxText = plain(module.renderBox(singleGroupReport, theme, 80).join("\n"));
+  assert.match(boxText, /Agy:\s+◕\s+62%/);
+  assert.equal(boxText.includes("Agy C/G"), false, "single-group Antigravity must omit Agy C/G in renderBox");
+
+  const lineText = plain(module.renderLine(singleGroupReport, theme));
+  assert.match(lineText, /Agy:◕ 62%/);
+  assert.equal(lineText.includes("Agy C/G"), false, "single-group Antigravity must omit Agy C/G in renderLine");
+});
+
+test("widget factory registers once per session, advances monotonic digest, and memoizes render(w) (P-M8)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  let renderRequests = 0;
+  const harness = makeHarness();
+  module.default(harness.pi);
+  await startSession(harness);
+
+  assert.equal(harness.widgets.length, 1, "widget factory must be registered once per session");
+
+  const state = { active: false, parts: new Map() };
+  const cache = { revision: 0 };
+  const tui = {
+    terminal: {
+      [SIDEBAR_STATE]: state,
+      [Symbol.for("gentle-pi.experimental-sidebar.cache")]: cache,
+    },
+    requestRender: () => {
+      renderRequests += 1;
+    },
+  };
+  const mounted = harness.widgets[0](tui, harness.ctx.ui.theme);
+  const firstDigest = state.parts.get("quota").digest();
+  const firstRender = mounted.render(100);
+  const secondRender = mounted.render(100);
+  assert.strictEqual(secondRender, firstRender, "identical render(w) frame must return memoized array");
+
+  const quota = harness.commands.find((command) => command.name === "quota");
+  await quota.definition.handler("refresh", harness.ctx);
+
+  assert.equal(harness.widgets.length, 1, "refresh must not tear down and re-register the widget factory");
+  assert.ok(renderRequests >= 1, "refresh nudges mounted TUI requestRender");
+  const nextDigest = state.parts.get("quota").digest();
+  assert.notEqual(nextDigest, firstDigest, "monotonic reportVersion must advance rail.digest()");
+  const afterRefreshRender = mounted.render(100);
+  assert.notStrictEqual(afterRefreshRender, firstRender, "version bump invalidates memoized render(w)");
+});
+
+test("hiding surfaces pauses background agent_end polls and re-enabling triggers refresh (P-M9)", { skip: TS_SKIP }, async () => {
+  const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+  process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "20";
+  try {
+    const module = await import(EXTENSION);
+    let execCalls = 0;
+    const harness = makeHarness();
+    const originalExec = harness.pi.exec;
+    harness.pi.exec = async (...args) => {
+      execCalls += 1;
+      return originalExec(...args);
+    };
+    module.default(harness.pi);
+    await startSession(harness);
+    const afterStart = execCalls;
+
+    const quota = harness.commands.find((command) => command.name === "quota");
+    await quota.definition.handler("hide", harness.ctx);
+
+    await harness.handlers.get("agent_end")({}, harness.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(execCalls, afterStart, "agent_end must not poll while all quota surfaces are hidden");
+
+    await quota.definition.handler("line", harness.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.ok(execCalls > afterStart, "re-enabling /quota line after hide must trigger a refresh");
+  } finally {
+    if (previousDebounce === undefined) delete process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+    else process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = previousDebounce;
+  }
+});
+
+test("sessionEpoch isolates overlapping sessions and empty onlyFamily refresh preserves report (L-H11)", { skip: TS_SKIP }, async () => {
+  const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+  process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "20";
+  try {
+    const module = await import(EXTENSION);
+    let releaseSession1;
+    const session1Gate = new Promise((resolve) => {
+      releaseSession1 = resolve;
+    });
+    let callIndex = 0;
+    const session1Report = withFamilies({
+      ...structuredClone(REPORT),
+      providers: [
+        {
+          ...structuredClone(REPORT.providers[0]),
+          windows: [{ id: "5h", label: "5h window", usedPercent: 99, remainingPercent: 1, resetsAt: null, resetsInSec: 60, note: null }],
+        },
+      ],
+    });
+    const session2Report = withFamilies(structuredClone(REPORT));
+    const emptyClaudeReport = withFamilies({
+      generatedAt: "2030-01-01T00:09:00.000Z",
+      sources: [],
+      warnings: [],
+      providers: [],
+    });
+
+    const harness = makeHarness();
+    const ctx1 = {
+      hasUI: true,
+      ui: {
+        theme: harness.ctx.ui.theme,
+        setStatus: (_k, v) => ctx1Statuses.push(v),
+        setWidget: (_k, v) => ctx1Widgets.push(v),
+        notify: () => {},
+      },
+    };
+    const ctx1Statuses = [];
+    const ctx1Widgets = [];
+
+    harness.pi.exec = async () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        await session1Gate;
+        return { stdout: JSON.stringify(session1Report), stderr: "", code: 0 };
+      }
+      if (callIndex === 2) {
+        return { stdout: JSON.stringify(session2Report), stderr: "", code: 0 };
+      }
+      return { stdout: JSON.stringify(emptyClaudeReport), stderr: "", code: 0 };
+    };
+
+    module.default(harness.pi);
+    await harness.handlers.get("session_start")({}, ctx1);
+    await harness.handlers.get("session_shutdown")({}, ctx1);
+    const ctx1WidgetCountAfterShutdown = ctx1Widgets.length;
+
+    // Session 2 starts while Session 1's exec is still hanging.
+    harness.ctx.model = { provider: "anthropic", id: "claude-sonnet-4" };
+    await harness.handlers.get("session_start")({}, harness.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Resolve stale Session 1 exec now: must be ignored without overwriting Session 2's report or painting ctx1.
+    releaseSession1();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(ctx1Widgets.length, ctx1WidgetCountAfterShutdown, "stale Session 1 refresh must not paint ctx1");
+    assert.match(plain(renderWidget(harness.widgets.at(-1)).join("\n")), /Claude:\s+○\s+4%/);
+
+    // Trigger an onlyFamily refresh that returns 0 matching providers: existing report must be preserved.
+    await harness.handlers.get("agent_end")({}, harness.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.match(
+      plain(renderWidget(harness.widgets.at(-1)).join("\n")),
+      /Claude:\s+○\s+4%/,
+      "empty onlyFamily refresh must preserve existing multi-provider report",
+    );
+  } finally {
+    if (previousDebounce === undefined) delete process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+    else process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = previousDebounce;
+  }
+});
+
+test("loadRailPatcher resolves symlinked CLI via realpathSync and chainedFooter unwraps __piQuotaOriginal (L-M11)", { skip: TS_SKIP }, async () => {
+  const gentlePiDir = makeGentlePiFixture(true);
+  const cliReal = makeCliTree();
+  const shimDir = mkdtempSync(join(tmpdir(), "pi-quota-shim-"));
+  const symlinkCli = join(shimDir, "piquota");
+  symlinkSync(cliReal, symlinkCli);
+
+  const prevBin = process.env.PI_QUOTA_BIN;
+  const prevDir = process.env.PI_QUOTA_GENTLE_PI_DIR;
+  process.env.PI_QUOTA_BIN = symlinkCli;
+  process.env.PI_QUOTA_GENTLE_PI_DIR = gentlePiDir;
+  try {
+    const module = await import(EXTENSION);
+    const harness = makeHarness();
+    module.default(harness.pi);
+    await startSession(harness);
+
+    // Because symlinkCli resolved through realpathSync to cliReal's tree, patched gentle-pi is detected (railMode = true),
+    // so footer is NOT wrapped even when footer is present.
+    const originalFooter = {
+      digest: () => "footer",
+      render: () => ["footer"],
+    };
+    const state = { active: true, parts: new Map([["footer", originalFooter]]) };
+    renderWidget(harness.widgets.at(-1), harness.ctx.ui.theme, 100, { terminal: { [SIDEBAR_STATE]: state } });
+    assert.strictEqual(state.parts.get("footer"), originalFooter, "symlinked CLI must resolve patched railMode cleanly");
+  } finally {
+    if (prevBin === undefined) delete process.env.PI_QUOTA_BIN;
+    else process.env.PI_QUOTA_BIN = prevBin;
+    if (prevDir === undefined) delete process.env.PI_QUOTA_GENTLE_PI_DIR;
+    else process.env.PI_QUOTA_GENTLE_PI_DIR = prevDir;
+  }
+
+  // Unpatched rail: mounting a second widget instance unwraps __piQuotaOriginal instead of nesting wrappers.
+  await withRailFixtures(async () => {
+    const module = await import(EXTENSION);
+    const harness = makeHarness();
+    module.default(harness.pi);
+    await startSession(harness);
+
+    const baseFooter = { digest: () => "base", render: () => ["base"] };
+    const staleWrapper = { ...baseFooter, __piQuotaChained: true, __piQuotaOriginal: baseFooter };
+    const state = { active: true, parts: new Map([["footer", staleWrapper]]) };
+    const widget = harness.widgets.at(-1)({ terminal: { [SIDEBAR_STATE]: state } }, harness.ctx.ui.theme);
+    widget.render(100);
+    const activeFooter = state.parts.get("footer");
+    assert.strictEqual(activeFooter.__piQuotaOriginal, baseFooter, "chainedFooter must unwrap stale __piQuotaOriginal");
+    widget.dispose();
+    assert.strictEqual(state.parts.get("footer"), baseFooter, "dispose restores true base footer");
+  });
+});
+
+test("renderLine and renderBox clip cleanly to narrow widths with /u and paint severity glyphs in compact rows (L-M12)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const theme = { fg: (key, text) => `[${key}:${text}]`, bold: (text) => text };
+  const severityReport = {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    sources: [],
+    warnings: [],
+    providers: [
+      {
+        family: "claude",
+        label: "Claude",
+        account: "a",
+        plan: null,
+        windows: [],
+        error: "HTTP 503 upstream",
+        ok: false,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: null,
+      },
+      {
+        family: "codex",
+        label: "Codex",
+        account: "b",
+        plan: null,
+        windows: [],
+        error: "HTTP 429 rate limited",
+        ok: false,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: null,
+      },
+      {
+        family: "antigravity",
+        label: "Agy",
+        account: "c",
+        plan: null,
+        windows: [],
+        error: "token expired",
+        ok: false,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: -5,
+      },
+      {
+        family: "opencode-go",
+        label: "OP-Go",
+        account: "d",
+        plan: null,
+        windows: [],
+        error: "unexpected failure",
+        ok: false,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: null,
+      },
+    ],
+  };
+
+  const box = module.renderBox(severityReport, theme, 80).join("\n");
+  assert.match(box, /Claude:\s+\[warning:~ upstream temporarily unavailable\]/);
+  assert.match(box, /Codex:\s+\[warning:… rate-limited upstream\]/);
+  assert.match(box, /Agy:\s+\[error:! token expired\]/);
+  assert.match(box, /OP-Go:\s+\[dim:\? unavailable\]/);
+
+  // Narrow width clipping for renderLine and renderBox (including astral emoji code points).
+  const plainTheme = { fg: (_key, text) => text, bold: (text) => text };
+  const emojiReport = {
+    ...severityReport,
+    providers: [
+      {
+        family: "🚀alpha-very-long-provider-name",
+        label: "🚀alpha",
+        account: "a",
+        plan: null,
+        windows: [{ id: "5h", label: "5h", usedPercent: 42, remainingPercent: 58, resetsAt: null, resetsInSec: 3600, note: null }],
+        error: null,
+        ok: true,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+      },
+    ],
+  };
+  const clippedLine = plain(module.renderLine(emojiReport, plainTheme, null, 12));
+  assert.ok([...clippedLine].length <= 12, `clipped line exceeded width 12: ${clippedLine}`);
+  assert.equal(clippedLine.isWellFormed(), true, "clipVisible must never split surrogate pairs");
+  const ultraNarrowEmoji = plain(module.renderLine(emojiReport, plainTheme, null, 2));
+  assert.equal(ultraNarrowEmoji, "🚀…", "clipping right after an astral emoji keeps the full code point");
+  assert.equal(ultraNarrowEmoji.isWellFormed(), true, "narrow clipping keeps well-formed UTF-16");
+
+  const narrowBox = module.renderBox(severityReport, plainTheme, 22).map(plain);
+  for (const row of narrowBox) {
+    assert.ok([...row].length <= 22, `narrow box row exceeded width 22: ${row}`);
+  }
 });
 

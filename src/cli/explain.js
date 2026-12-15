@@ -13,53 +13,12 @@ import {
   resolveAuthPaths,
 } from "../auth/pi-auth.js";
 import { describeCache, resolveCachePath } from "../cache.js";
-import { FAMILIES } from "../engine.js";
+import { FAMILIES, FAMILY_ALIASES, resolveFamilies } from "../families.js";
 import { redact } from "../http.js";
 import { resolveCookie } from "../opencode/session.js";
 import { readBackoff, resolveBackoffPath } from "../providers/backoff.js";
 
-export const FAMILY_ALIASES = {
-  claude: "claude",
-  anthropic: "claude",
-  codex: "codex",
-  "openai-codex": "codex",
-  chatgpt: "codex",
-  antigravity: "antigravity",
-  google: "antigravity",
-  agy: "antigravity",
-  "opencode-go": "opencode-go",
-  opencode: "opencode-go",
-  go: "opencode-go",
-  zen: "opencode-go",
-  copilot: "copilot",
-  "github-copilot": "copilot",
-  openrouter: "openrouter",
-  or: "openrouter",
-  "github-actions": "github-actions",
-  gh: "github-actions",
-  actions: "github-actions",
-};
-
-/**
- * @param {string[]} positionals
- * @returns {{ families: string[], unknown: string[], explicit: boolean }}
- */
-export function resolveFamilies(positionals) {
-  /** @type {string[]} */
-  const families = [];
-  /** @type {string[]} */
-  const unknown = [];
-  for (const positional of positionals) {
-    if (positional === "all") continue;
-    const family = FAMILY_ALIASES[positional.toLowerCase()];
-    if (!family) {
-      unknown.push(positional);
-      continue;
-    }
-    if (!families.includes(family)) families.push(family);
-  }
-  return { families, unknown, explicit: families.length > 0 };
-}
+export { FAMILY_ALIASES, resolveFamilies };
 
 /**
  * @param {string[]} families

@@ -8,6 +8,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,11 @@ import { fileURLToPath } from "node:url";
 
 import { writeFileAtomically } from "../fs-utils.js";
 import { isPiRecordId, RECORD_PREFIX } from "./record.js";
+
+const ASSET_SYNC_STAMP_VERSION = 1;
+const AGENT_PLUGIN_DIR_RE = /^(?:(?:[a-z0-9_-]+\.)?agents|(?:[a-z0-9_-]+\.)?quota)$/i;
+const AGENT_MANIFEST_ID_RE = /^(?:(?:[a-z0-9_-]+\.)?agents|(?:[a-z0-9_-]+\.)?quota)$/i;
+const AGENT_MANIFEST_NAME_RE = /^(?:(?:ai|omarchy)\s+)?(?:agents|quota)$/i;
 
 /**
  * `PI_QUOTA_OMARCHY_DIR` wins; otherwise Omarchy's own location under
@@ -32,6 +38,21 @@ export function resolveOmarchyDir(options = {}) {
     explicitXdg ||
     (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(homedir(), ".local", "state"));
   return join(state, "omarchy", "agents", "usage");
+}
+
+/**
+ * Resolve the piQuota state stamp path used to short-circuit steady-state SVG syncs.
+ *
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @returns {string}
+ */
+function resolveAssetSyncStampPath(options = {}) {
+  const env = options.env ?? process.env;
+  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
+  const state =
+    explicitXdg ||
+    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(homedir(), ".local", "state"));
+  return join(state, "pi-quota", "omarchy-assets-sync.json");
 }
 
 /**
@@ -64,14 +85,17 @@ function recordsEqualIgnoringTimestamp(existingRaw, nextRecord) {
 function writeRecord(dir, id, record) {
   const target = join(dir, `${id}.json`);
   const content = `${JSON.stringify(record)}\n`;
-  const existed = existsSync(target);
-  if (existed) {
-    try {
-      const existingRaw = readFileSync(target, "utf-8");
-      if (existingRaw === content || recordsEqualIgnoringTimestamp(existingRaw, record)) {
-        return { path: target, created: false };
-      }
-    } catch {}
+  let existed = false;
+  try {
+    const existingRaw = readFileSync(target, "utf-8");
+    existed = true;
+    if (existingRaw === content || recordsEqualIgnoringTimestamp(existingRaw, record)) {
+      return { path: target, created: false };
+    }
+  } catch (error) {
+    if (/** @type {{ code?: string }} */ (error)?.code !== "ENOENT") {
+      existed = existsSync(target);
+    }
   }
   // The dot-prefixed temp name does not end in `.json`, so Omarchy's `*.json`
   // watcher never sees a half-written file.
@@ -79,27 +103,37 @@ function writeRecord(dir, id, record) {
   return { path: target, created: !existed };
 }
 
-/** @type {Array<{ file: string, buf: Buffer }> | null} */
-let cachedSvgAssets = null;
+/** @type {{ assets: Array<{ file: string, buf: Buffer }>, hash: string } | null} */
+let cachedSvgBundle = null;
 
 /**
  * Load bundled SVG assets from `src/omarchy/assets/` once per process.
  *
- * @returns {Array<{ file: string, buf: Buffer }>}
+ * @returns {{ assets: Array<{ file: string, buf: Buffer }>, hash: string }}
  */
 function loadBundledSvgAssets() {
-  if (cachedSvgAssets) return cachedSvgAssets;
+  if (cachedSvgBundle) return cachedSvgBundle;
   const assetsSrc = fileURLToPath(new URL("assets", import.meta.url));
-  if (!existsSync(assetsSrc)) return [];
   const entries = [];
+  const hasher = createHash("sha256");
   try {
-    for (const file of readdirSync(assetsSrc)) {
-      if (!file.endsWith(".svg")) continue;
-      entries.push({ file, buf: readFileSync(join(assetsSrc, file)) });
+    const files = readdirSync(assetsSrc)
+      .filter((file) => file.endsWith(".svg"))
+      .sort();
+    for (const file of files) {
+      const buf = readFileSync(join(assetsSrc, file));
+      entries.push({ file, buf });
+      hasher.update(file);
+      hasher.update("\0");
+      hasher.update(buf);
+      hasher.update("\0");
     }
-    cachedSvgAssets = entries;
-  } catch {}
-  return entries;
+    const bundle = { assets: entries, hash: hasher.digest("hex") };
+    if (entries.length > 0) cachedSvgBundle = bundle;
+    return bundle;
+  } catch {
+    return { assets: [], hash: "" };
+  }
 }
 
 /**
@@ -128,7 +162,115 @@ function writeBufferIfChanged(srcBuf, dstPath) {
 }
 
 /**
- * Synchronize provider SVG icons into Omarchy agent/stats plugin assets directories if present.
+ * Verify that an Omarchy plugin directory actually targets the Agents/Quota
+ * plugin rather than unrelated plugins such as `battery-status`, `system-stats`,
+ * or `git-status`.
+ *
+ * @param {string} pluginName
+ * @param {string} manifestPath
+ * @returns {boolean}
+ */
+function isOmarchyAgentsPlugin(pluginName, manifestPath) {
+  let raw;
+  try {
+    raw = readFileSync(manifestPath, { encoding: "utf-8", flag: "r" });
+  } catch {
+    return false;
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return false;
+  }
+  const id = typeof manifest.id === "string" ? manifest.id.trim() : "";
+  if (id) {
+    return AGENT_MANIFEST_ID_RE.test(id);
+  }
+  const name = typeof manifest.name === "string" ? manifest.name.trim() : "";
+  if (name && AGENT_MANIFEST_NAME_RE.test(name)) {
+    return true;
+  }
+  return AGENT_PLUGIN_DIR_RE.test(pluginName);
+}
+
+/**
+ * Return true when the persisted asset-sync fingerprint still matches the live
+ * plugins directory, bundled SVG directory, and every synced plugin's assets.
+ *
+ * @param {string} stampPath
+ * @param {string} pluginsDir
+ * @param {number} pluginsDirMtimeMs
+ * @param {string} assetsSrc
+ * @param {number} bundledDirMtimeMs
+ * @returns {boolean}
+ */
+function isAssetSyncStampFresh(stampPath, pluginsDir, pluginsDirMtimeMs, assetsSrc, bundledDirMtimeMs) {
+  let raw;
+  try {
+    raw = readFileSync(stampPath, { encoding: "utf-8", flag: "r" });
+  } catch {
+    return false;
+  }
+  let stamp;
+  try {
+    stamp = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (
+    !stamp ||
+    typeof stamp !== "object" ||
+    stamp.version !== ASSET_SYNC_STAMP_VERSION ||
+    stamp.pluginsDir !== pluginsDir ||
+    stamp.pluginsDirMtimeMs !== pluginsDirMtimeMs ||
+    stamp.bundledDir !== assetsSrc ||
+    stamp.bundledDirMtimeMs !== bundledDirMtimeMs ||
+    typeof stamp.bundledHash !== "string" ||
+    !stamp.bundledHash ||
+    !Array.isArray(stamp.targets)
+  ) {
+    return false;
+  }
+  if (cachedSvgBundle && stamp.bundledHash !== cachedSvgBundle.hash) {
+    return false;
+  }
+  for (const target of stamp.targets) {
+    if (
+      !target ||
+      typeof target.manifestPath !== "string" ||
+      typeof target.assetsDir !== "string" ||
+      typeof target.manifestMtimeMs !== "number" ||
+      typeof target.assetsMtimeMs !== "number" ||
+      !Array.isArray(target.expectedFiles)
+    ) {
+      return false;
+    }
+    try {
+      const manifestStat = statSync(target.manifestPath);
+      if (manifestStat.mtimeMs !== target.manifestMtimeMs) return false;
+      const assetsStat = statSync(target.assetsDir);
+      if (assetsStat.mtimeMs !== target.assetsMtimeMs) return false;
+      const existing = new Set(readdirSync(target.assetsDir));
+      for (const expected of target.expectedFiles) {
+        if (!existing.has(expected)) return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Synchronize provider SVG icons into Omarchy's Agents plugin assets directories if present.
+ *
+ * Uses a lightweight fingerprint file under `~/.local/state/pi-quota/` so
+ * steady-state ticks skip redundant SVG reads while still detecting newly
+ * installed plugins, deleted icons, manifest changes, or bundled icon updates.
  *
  * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
  * @returns {string[]} Paths of written assets.
@@ -137,18 +279,47 @@ export function syncOmarchyAssets(options = {}) {
   const env = options.env ?? process.env;
   const home = options.home ?? (env.HOME || homedir());
   const pluginsDir = join(home, ".config", "omarchy", "plugins");
-  if (!existsSync(pluginsDir)) return [];
+  let pluginsDirStat;
+  try {
+    pluginsDirStat = statSync(pluginsDir);
+    if (!pluginsDirStat.isDirectory()) return [];
+  } catch {
+    return [];
+  }
 
-  const svgAssets = loadBundledSvgAssets();
+  const assetsSrc = fileURLToPath(new URL("assets", import.meta.url));
+  let assetsSrcStat;
+  try {
+    assetsSrcStat = statSync(assetsSrc);
+    if (!assetsSrcStat.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const stampPath = resolveAssetSyncStampPath(options);
+  if (
+    isAssetSyncStampFresh(
+      stampPath,
+      pluginsDir,
+      pluginsDirStat.mtimeMs,
+      assetsSrc,
+      assetsSrcStat.mtimeMs,
+    )
+  ) {
+    return [];
+  }
+
+  const { assets: svgAssets, hash: bundledHash } = loadBundledSvgAssets();
   if (svgAssets.length === 0) return [];
 
+  const expectedFiles = svgAssets.map(({ file }) => `pi-${file}`);
   const copied = [];
+  const targets = [];
   try {
-    for (const plugin of readdirSync(pluginsDir)) {
-      if (!/agent|stat|quota|usage/i.test(plugin)) continue;
+    for (const plugin of readdirSync(pluginsDir).sort()) {
       const pluginDir = join(pluginsDir, plugin);
       const manifestPath = join(pluginDir, "manifest.json");
-      if (!existsSync(manifestPath)) continue;
+      if (!isOmarchyAgentsPlugin(plugin, manifestPath)) continue;
       const targetAssetsDir = join(pluginDir, "assets");
       if (!existsSync(targetAssetsDir)) {
         mkdirSync(targetAssetsDir, { recursive: true });
@@ -161,8 +332,41 @@ export function syncOmarchyAssets(options = {}) {
         if (!existsSync(dstPath) && writeBufferIfChanged(buf, dstPath)) copied.push(dstPath);
         if (writeBufferIfChanged(buf, piDstPath)) copied.push(piDstPath);
       }
+
+      try {
+        const manifestStat = statSync(manifestPath);
+        const assetsStat = statSync(targetAssetsDir);
+        targets.push({
+          pluginDir,
+          manifestPath,
+          manifestMtimeMs: manifestStat.mtimeMs,
+          assetsDir: targetAssetsDir,
+          assetsMtimeMs: assetsStat.mtimeMs,
+          expectedFiles,
+        });
+      } catch {}
     }
   } catch {}
+
+  try {
+    const finalPluginsStat = statSync(pluginsDir);
+    writeFileAtomically(
+      stampPath,
+      JSON.stringify({
+        version: ASSET_SYNC_STAMP_VERSION,
+        pluginsDir,
+        pluginsDirMtimeMs: finalPluginsStat.mtimeMs,
+        bundledDir: assetsSrc,
+        bundledDirMtimeMs: assetsSrcStat.mtimeMs,
+        bundledHash,
+        targets,
+      }),
+      { mode: 0o644, dirMode: 0o755 },
+    );
+  } catch {
+    // Best-effort fingerprint cache; never fail asset sync if state dir is read-only.
+  }
+
   return copied;
 }
 
@@ -200,12 +404,17 @@ function notifyOmarchyShell() {
 export function publishRecords(records, options = {}) {
   const env = options.env ?? process.env;
   const dir = options.dir ?? resolveOmarchyDir(options);
+  const validRecords = Array.isArray(records) ? records.filter((entry) => entry && isPiRecordId(entry.id)) : [];
+
+  if (validRecords.length === 0 && options.prune === false) {
+    return { dir, written: [], created: [], removed: [] };
+  }
+
   mkdirSync(dir, { recursive: true });
 
   const written = [];
   const created = [];
-  for (const { id, record } of records) {
-    if (!isPiRecordId(id)) continue;
+  for (const { id, record } of validRecords) {
     const outcome = writeRecord(dir, id, record);
     written.push(outcome.path);
     if (outcome.created) created.push(outcome.path);
@@ -213,7 +422,7 @@ export function publishRecords(records, options = {}) {
 
   const removed = [];
   if (options.prune !== false) {
-    const keep = new Set(records.map(({ id }) => `${id}.json`));
+    const keep = new Set(validRecords.map(({ id }) => `${id}.json`));
     for (const name of readdirSync(dir)) {
       if (!name.startsWith(RECORD_PREFIX) || !name.endsWith(".json")) continue;
       if (!isPiRecordId(name.slice(0, -".json".length)) || keep.has(name)) continue;
