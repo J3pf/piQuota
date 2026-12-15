@@ -169,6 +169,66 @@ test("loadCodexCliCredential honours CODEX_HOME and PI_QUOTA_CODEX_SOURCE withou
   assert.equal(loadCodexCliCredential({ home: dir, env: { CODEX_HOME: codexHome, PI_QUOTA_CODEX_SOURCE: "pi" } }), null);
 });
 
+test("decodeJwtPayload requires three segments and extractors accept pre-decoded payloads", () => {
+  const payload = {
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_predecoded", chatgpt_plan_type: "team" },
+    "https://api.openai.com/profile": { email: "predecoded@example.com" },
+    exp: 1_893_456_000,
+  };
+  const jwt = makeFakeJwt(payload);
+  const twoPart = jwt.split(".").slice(0, 2).join(".");
+  const fourPart = `${jwt}.extra`;
+  assert.equal(decodeJwtPayload(twoPart), null);
+  assert.equal(decodeJwtPayload(fourPart), null);
+
+  const decoded = decodeJwtPayload(jwt);
+  assert.ok(decoded);
+  assert.equal(extractChatGptAccountId(decoded), "acct_predecoded");
+  assert.equal(extractChatGptPlanType(decoded), "team");
+  assert.equal(extractEmail(decoded), "predecoded@example.com");
+});
+
+test("loadPiCredentials prefers fresher expiresAtMs when the same account appears in multiple stores", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-dedup-fresh-"));
+  const storeA = join(dir, "store-a.json");
+  const storeB = join(dir, "store-b.json");
+  const NOW = 1_800_000_000_000;
+
+  writeFileSync(
+    storeA,
+    JSON.stringify({
+      "openai-codex": {
+        type: "oauth",
+        access: "codex-expired-token",
+        expires: NOW - 60_000,
+        accountId: "acct_shared",
+      },
+    }),
+  );
+  writeFileSync(
+    storeB,
+    JSON.stringify({
+      "openai-codex": {
+        type: "oauth",
+        access: "codex-fresh-token",
+        expires: NOW + 3_600_000,
+        accountId: "acct_shared",
+      },
+    }),
+  );
+
+  const result = loadPiCredentials({ paths: [storeA, storeB], now: NOW });
+  assert.equal(result.credentials.length, 1);
+  assert.equal(result.credentials[0].access, "codex-fresh-token");
+  assert.equal(result.credentials[0].source, storeB);
+
+  // Reverse order: fresh first must not be overwritten by older duplicate.
+  const reverse = loadPiCredentials({ paths: [storeB, storeA], now: NOW });
+  assert.equal(reverse.credentials.length, 1);
+  assert.equal(reverse.credentials[0].access, "codex-fresh-token");
+  assert.equal(reverse.credentials[0].source, storeB);
+});
+
 /**
  * @param {string} path
  * @returns {string}

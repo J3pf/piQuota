@@ -22,7 +22,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmdirSy
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { runCommand } from "../exec.js";
+import { runCommand, runCommandAsync } from "../exec.js";
 import { redact } from "../http.js";
 
 /** Windows-side profiles reachable from WSL, discovered without spawning cmd.exe. */
@@ -93,6 +93,20 @@ function fingerprint(parts) {
 export function resolveClaudeConfigDir(options = {}) {
   const env = options.env ?? process.env;
   return text(env.CLAUDE_CONFIG_DIR) ?? join(options.home ?? homedir(), ".claude");
+}
+
+/**
+ * Primary (highest-priority) candidate credential path without scanning WSL
+ * `/mnt/c/Users` directories.
+ *
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @returns {string}
+ */
+function primaryClaudeCodePath(options = {}) {
+  const env = options.env ?? process.env;
+  const explicit = text(env.PI_QUOTA_CLAUDE_CODE_CREDENTIALS);
+  if (explicit) return explicit;
+  return join(resolveClaudeConfigDir(options), CREDENTIALS_NAME);
 }
 
 /**
@@ -177,64 +191,172 @@ export function resolveClaudeCodeCredentialPaths(options = {}) {
  * display name. It is a large file (project history lives in it), so only the
  * account fields are ever returned from it.
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string, profilePath?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, home?: string, profilePath?: string, credentialPath?: string }} [options]
  * @returns {string[]}
  */
 export function claudeCodeProfilePaths(options = {}) {
   if (options.profilePath) return [options.profilePath];
-  const first = join(resolveClaudeConfigDir(options), PROFILE_NAME);
-  const fallback = join(options.home ?? homedir(), PROFILE_NAME);
-  return fallback === first ? [first] : [first, fallback];
+  /** @type {string[]} */
+  const candidates = [];
+  if (typeof options.credentialPath === "string" && options.credentialPath.trim() !== "") {
+    const credDir = dirname(options.credentialPath);
+    candidates.push(join(credDir, PROFILE_NAME));
+    candidates.push(join(dirname(credDir), PROFILE_NAME));
+  }
+  candidates.push(join(resolveClaudeConfigDir(options), PROFILE_NAME));
+  candidates.push(join(options.home ?? homedir(), PROFILE_NAME));
+  return Array.from(new Set(candidates));
 }
 
 /** @type {Map<string, { mtimeMs: number, size: number, profile: { email?: string, displayName?: string, organizationType?: string } }>} */
 const profileCache = new Map();
 
 /**
+ * @param {string} raw
+ * @param {number} index
+ * @returns {number}
+ */
+function skipJsonWhitespace(raw, index) {
+  let i = index;
+  const len = raw.length;
+  while (i < len) {
+    const ch = raw.charCodeAt(i);
+    if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) break;
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Scan from the opening `"` of a JSON string to its matching unescaped `"`.
+ *
+ * @param {string} raw
+ * @param {number} start
+ * @returns {number}
+ */
+function scanJsonStringEnd(raw, start) {
+  let i = start + 1;
+  const len = raw.length;
+  while (i < len) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 92) {
+      i += 2;
+      continue;
+    }
+    if (ch === 34) return i;
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Advance past one JSON value starting at `start`, returning the index
+ * immediately after the value, or `-1` on malformed input.
+ *
+ * @param {string} raw
+ * @param {number} start
+ * @returns {number}
+ */
+function skipJsonValue(raw, start) {
+  const len = raw.length;
+  if (start >= len) return -1;
+  const first = raw.charCodeAt(start);
+  if (first === 34) {
+    const end = scanJsonStringEnd(raw, start);
+    return end === -1 ? -1 : end + 1;
+  }
+  if (first === 123 || first === 91) {
+    let depth = 0;
+    let i = start;
+    while (i < len) {
+      const ch = raw.charCodeAt(i);
+      if (ch === 34) {
+        const end = scanJsonStringEnd(raw, i);
+        if (end === -1) return -1;
+        i = end + 1;
+        continue;
+      }
+      if (ch === 123 || ch === 91) {
+        depth += 1;
+      } else if (ch === 125 || ch === 93) {
+        depth -= 1;
+        if (depth === 0) return i + 1;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+  let i = start;
+  while (i < len) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 44 || ch === 125 || ch === 93 || ch === 32 || ch === 9 || ch === 10 || ch === 13) break;
+    i += 1;
+  }
+  return i > start ? i : -1;
+}
+
+/**
+ * Fast top-level scanner for `"oauthAccount"` in large `~/.claude.json` files.
+ * Only inspects depth-1 keys of the root object so occurrences inside nested
+ * prompt history strings or `"oauthAccount": null` never confuse the parser.
+ *
+ * @param {string} raw
+ * @returns {{ ok: true, account: Record<string, unknown> | null } | { ok: false }}
+ */
+function extractTopLevelOauthAccount(raw) {
+  let i = skipJsonWhitespace(raw, 0);
+  if (i >= raw.length || raw.charCodeAt(i) !== 123) return { ok: false };
+  i += 1;
+  while (i < raw.length) {
+    i = skipJsonWhitespace(raw, i);
+    if (i >= raw.length) return { ok: false };
+    const ch = raw.charCodeAt(i);
+    if (ch === 125) return { ok: true, account: null };
+    if (ch === 44) {
+      i += 1;
+      continue;
+    }
+    if (ch !== 34) return { ok: false };
+    const keyEnd = scanJsonStringEnd(raw, i);
+    if (keyEnd === -1) return { ok: false };
+    const isOauthAccount = keyEnd - i === 13 && raw.slice(i, keyEnd + 1) === '"oauthAccount"';
+    i = skipJsonWhitespace(raw, keyEnd + 1);
+    if (i >= raw.length || raw.charCodeAt(i) !== 58) return { ok: false };
+    i = skipJsonWhitespace(raw, i + 1);
+    if (i >= raw.length) return { ok: false };
+    if (isOauthAccount) {
+      if (raw.charCodeAt(i) !== 123) return { ok: true, account: null };
+      const valEnd = skipJsonValue(raw, i);
+      if (valEnd === -1) return { ok: false };
+      try {
+        const sliced = JSON.parse(raw.slice(i, valEnd));
+        if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) {
+          return { ok: true, account: /** @type {Record<string, unknown>} */ (sliced) };
+        }
+        return { ok: true, account: null };
+      } catch {
+        return { ok: false };
+      }
+    }
+    const next = skipJsonValue(raw, i);
+    if (next === -1) return { ok: false };
+    i = next;
+  }
+  return { ok: false };
+}
+
+/**
  * Extract the `oauthAccount` JSON object from `~/.claude.json`, slicing out just
- * the `oauthAccount` block on large files (> 64 KB) so megabytes of Claude Code
- * project history do not have to be parsed into a full V8 object tree.
+ * the top-level `oauthAccount` block on large files (> 64 KB) so megabytes of
+ * Claude Code project history do not have to be parsed into a full V8 object tree.
  *
  * @param {string} raw
  * @returns {Record<string, unknown> | null}
  */
 function extractOauthAccountObject(raw) {
   if (raw.length > 65_536) {
-    const keyIdx = raw.indexOf('"oauthAccount"');
-    if (keyIdx === -1) return null;
-    const braceStart = raw.indexOf("{", keyIdx + 14);
-    if (braceStart !== -1) {
-      let depth = 0;
-      let inString = false;
-      let escaped = false;
-      for (let i = braceStart; i < raw.length; i += 1) {
-        const ch = raw[i];
-        if (escaped) {
-          escaped = false;
-          continue;
-        }
-        if (ch === "\\") {
-          escaped = true;
-          continue;
-        }
-        if (ch === '"') {
-          inString = !inString;
-          continue;
-        }
-        if (inString) continue;
-        if (ch === "{") depth += 1;
-        else if (ch === "}") {
-          depth -= 1;
-          if (depth === 0) {
-            try {
-              const sliced = JSON.parse(raw.slice(braceStart, i + 1));
-              if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) return sliced;
-            } catch {}
-            break;
-          }
-        }
-      }
-    }
+    const fast = extractTopLevelOauthAccount(raw);
+    if (fast.ok) return fast.account;
   }
   const parsed = JSON.parse(raw);
   const account = parsed?.oauthAccount;
@@ -242,7 +364,7 @@ function extractOauthAccountObject(raw) {
 }
 
 /**
- * @param {{ env?: Record<string, string | undefined>, home?: string, profilePath?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, home?: string, profilePath?: string, credentialPath?: string }} [options]
  * @returns {{ email?: string, displayName?: string, organizationType?: string }}
  */
 export function readClaudeCodeProfile(options = {}) {
@@ -331,20 +453,12 @@ function keychainApplies(options) {
 }
 
 /**
- * Read Claude Code's login Keychain entry. Read-only (`find-generic-password`),
- * never throws; the first read may raise macOS's own access prompt.
+ * Parse raw stdout (JSON or hex-encoded JSON) from `security find-generic-password -w`.
  *
- * @param {{ keychainReader?: () => string | null }} [options]
+ * @param {string | null | undefined} raw
  * @returns {{ ok: true, oauth: Record<string, unknown> } | { ok: false, error: string }}
  */
-export function readClaudeCodeKeychain(options = {}) {
-  let raw = null;
-  if (typeof options.keychainReader === "function") {
-    raw = options.keychainReader();
-  } else {
-    const result = runCommand("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"], { timeoutMs: 10_000 });
-    if (result.status === 0) raw = result.stdout.trim();
-  }
+function parseKeychainOutput(raw) {
   if (!raw) return { ok: false, error: `no "${KEYCHAIN_SERVICE}" item in the macOS Keychain (or access was denied)` };
 
   // macOS `security find-generic-password -w` prints hex when the secret contains
@@ -368,6 +482,45 @@ export function readClaudeCodeKeychain(options = {}) {
     return { ok: false, error: `the "${KEYCHAIN_SERVICE}" Keychain item has no claudeAiOauth block; run \`claude\` once to sign in` };
   }
   return { ok: true, oauth };
+}
+
+/**
+ * Read Claude Code's login Keychain entry synchronously. Read-only
+ * (`find-generic-password`), never throws; the first read may raise macOS's own
+ * access prompt.
+ *
+ * @param {{ keychainReader?: () => string | null }} [options]
+ * @returns {{ ok: true, oauth: Record<string, unknown> } | { ok: false, error: string }}
+ */
+export function readClaudeCodeKeychain(options = {}) {
+  let raw = null;
+  if (typeof options.keychainReader === "function") {
+    raw = options.keychainReader();
+  } else {
+    const result = runCommand("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"], { timeoutMs: 10_000 });
+    if (result.status === 0) raw = result.stdout.trim();
+  }
+  return parseKeychainOutput(raw);
+}
+
+/**
+ * Non-blocking macOS Keychain reader using `runCommandAsync` so Keychain I/O
+ * never stalls sibling providers on the event loop.
+ *
+ * @param {{ keychainReader?: () => string | null | Promise<string | null>, timeoutMs?: number }} [options]
+ * @returns {Promise<{ ok: true, oauth: Record<string, unknown> } | { ok: false, error: string }>}
+ */
+export async function readClaudeCodeKeychainAsync(options = {}) {
+  let raw = null;
+  if (typeof options.keychainReader === "function") {
+    raw = await options.keychainReader();
+  } else {
+    const result = await runCommandAsync("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"], {
+      timeoutMs: options.timeoutMs ?? 10_000,
+    });
+    if (result.status === 0) raw = result.stdout.trim();
+  }
+  return parseKeychainOutput(raw);
 }
 
 /**
@@ -400,12 +553,14 @@ export function recoverStaleClaudeLock(configDir, options = {}) {
   const now = options.now ?? Date.now();
   const staleMs = options.staleMs ?? DEFAULT_STALE_LOCK_MS;
 
+  /** @type {number | undefined} */
+  let ageMs;
   try {
     const stat = lstatSync(lockPath);
     if (!stat.isDirectory()) {
       return { recovered: false, lockPath, error: "lock path is not a directory" };
     }
-    const ageMs = Math.max(0, now - stat.mtimeMs);
+    ageMs = Math.max(0, now - stat.mtimeMs);
     if (ageMs < staleMs) {
       return { recovered: false, lockPath, ageMs };
     }
@@ -415,6 +570,7 @@ export function recoverStaleClaudeLock(configDir, options = {}) {
     return {
       recovered: false,
       lockPath,
+      ...(ageMs !== undefined ? { ageMs } : {}),
       error: /** @type {{ message?: string }} */ (error)?.message ?? String(error),
     };
   }
@@ -443,6 +599,120 @@ function inspectStaleClaudeLock(configDir, options = {}) {
   } catch {
     return null;
   }
+}
+
+/**
+ * @param {import("./pi-auth.js").PiCredential} credential
+ * @param {number} now
+ * @returns {boolean}
+ */
+function isCredentialFresh(credential, now) {
+  return credential.expiresAtMs === null || credential.expiresAtMs > now;
+}
+
+/**
+ * Inspect or recover stale `.oauth_refresh.lock` directories across the
+ * candidate config directories (including `~/.claude` on macOS when credentials
+ * live only in Keychain and `paths` is empty).
+ *
+ * @param {string[]} paths
+ * @param {boolean} useKeychain
+ * @param {{ env?: Record<string, string | undefined>, home?: string, now?: number, staleMs?: number, recoverStaleLock?: boolean }} options
+ * @returns {{
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ * }}
+ */
+function inspectOrRecoverLocks(paths, useKeychain, options) {
+  /** @type {Set<string>} */
+  const dirs = new Set(paths.map((p) => dirname(p)));
+  if (dirs.size === 0 && useKeychain) {
+    dirs.add(resolveClaudeConfigDir(options));
+  }
+  const staleMs = options.staleMs ?? DEFAULT_STALE_LOCK_MS;
+  let recoveredLock = null;
+  let staleLock = null;
+  for (const dir of dirs) {
+    if (options.recoverStaleLock === true) {
+      const recovery = recoverStaleClaudeLock(dir, { now: options.now, staleMs });
+      if (recovery.recovered) {
+        recoveredLock = recovery;
+      } else if (!staleLock && recovery.error && typeof recovery.ageMs === "number" && recovery.ageMs >= staleMs) {
+        staleLock = { lockPath: recovery.lockPath, ageMs: recovery.ageMs };
+      }
+    } else if (!staleLock) {
+      staleLock = inspectStaleClaudeLock(dir, { now: options.now, staleMs });
+    }
+  }
+  return { recoveredLock, staleLock };
+}
+
+/**
+ * Build a normalized Claude Code credential from a parsed `claudeAiOauth` block.
+ *
+ * @param {Record<string, unknown>} oauth
+ * @param {string} source
+ * @param {{ env?: Record<string, string | undefined>, home?: string, profilePath?: string }} options
+ * @param {string | undefined} [credentialPath]
+ */
+function buildClaudeCodeCredential(oauth, source, options, credentialPath) {
+  const access = text(oauth.accessToken);
+  if (!access) return null;
+  const email = readClaudeCodeProfile({ ...options, credentialPath }).email ?? null;
+  return {
+    provider: "claude-code",
+    family: "claude",
+    label: DEFAULT_LABEL,
+    sourceKind: "claude-code",
+    source,
+    identity: email ?? fingerprint(["claude-code", access]),
+    access,
+    // Only the access token's own expiry is exposed. The refresh token and its
+    // expiry are never read or carried, because nothing here may act on them.
+    expiresAtMs: epochMs(oauth.expiresAt),
+    accountId: null,
+    projectId: null,
+    email,
+    planType: text(oauth.subscriptionType),
+    rateLimitTier: text(oauth.rateLimitTier),
+    kind: "oauth",
+  };
+}
+
+/**
+ * Scan file candidates in priority order, returning immediately on the first
+ * fresh token and retaining the freshest expired token as a fallback while
+ * remaining stores (and macOS Keychain) are checked.
+ *
+ * @param {string[]} paths
+ * @param {number} now
+ * @param {{ env?: Record<string, string | undefined>, home?: string, profilePath?: string }} options
+ */
+function scanClaudeCodeFiles(paths, now, options) {
+  let fresh = null;
+  let expiredFallback = null;
+  let lastError = null;
+
+  for (const path of paths) {
+    const read = readClaudeCodeCredentialFile(path);
+    if (!read.ok) {
+      lastError = read.error;
+      continue;
+    }
+    const credential = buildClaudeCodeCredential(read.oauth, path, options, path);
+    if (!credential) {
+      lastError = `no Claude Code access token in ${path}; run \`claude\` once to sign in`;
+      continue;
+    }
+    if (isCredentialFresh(credential, now)) {
+      fresh = credential;
+      break;
+    }
+    if (!expiredFallback || (credential.expiresAtMs ?? 0) > (expiredFallback.expiresAtMs ?? 0)) {
+      expiredFallback = credential;
+    }
+  }
+  return { fresh, expiredFallback, lastError };
 }
 
 /**
@@ -481,86 +751,145 @@ function inspectStaleClaudeLock(configDir, options = {}) {
  * }}
  */
 export function loadClaudeCodeCredential(options = {}) {
+  const now = options.now ?? Date.now();
   const paths = options.paths ?? resolveClaudeCodeCredentialPaths(options);
   const useKeychain = keychainApplies(options);
   if (paths.length === 0 && !useKeychain) {
     return {
       ok: false,
       credential: null,
-      error: missingMessage(claudeCodeCandidatePaths(options)[0]),
+      error: missingMessage(primaryClaudeCodePath(options)),
       paths: [],
       recoveredLock: null,
       staleLock: null,
     };
   }
 
-  /**
-   * @param {Record<string, unknown>} oauth
-   * @param {string} source
-   */
-  const toCredential = (oauth, source) => {
-    const access = text(oauth.accessToken);
-    if (!access) return null;
-    const email = readClaudeCodeProfile(options).email ?? null;
-    return {
-      provider: "claude-code",
-      family: "claude",
-      label: DEFAULT_LABEL,
-      sourceKind: "claude-code",
-      source,
-      identity: email ?? fingerprint(["claude-code", access]),
-      access,
-      // Only the access token's own expiry is exposed. The refresh token and its
-      // expiry are never read or carried, because nothing here may act on them.
-      expiresAtMs: epochMs(oauth.expiresAt),
-      accountId: null,
-      projectId: null,
-      email,
-      planType: text(oauth.subscriptionType),
-      rateLimitTier: text(oauth.rateLimitTier),
-      kind: "oauth",
-    };
-  };
-
-  let lastError = null;
-  let recoveredLock = null;
-  let staleLock = null;
-  for (const path of paths) {
-    if (options.recoverStaleLock === true) {
-      const recovery = recoverStaleClaudeLock(dirname(path), { now: options.now, staleMs: options.staleMs });
-      if (recovery.recovered) recoveredLock = recovery;
-    } else if (!staleLock) {
-      staleLock = inspectStaleClaudeLock(dirname(path), { now: options.now, staleMs: options.staleMs });
-    }
-    const read = readClaudeCodeCredentialFile(path);
-    if (!read.ok) {
-      lastError = read.error;
-      continue;
-    }
-
-    const credential = toCredential(read.oauth, path);
-    if (!credential) {
-      lastError = `no Claude Code access token in ${path}; run \`claude\` once to sign in`;
-      continue;
-    }
-    return { ok: true, paths, recoveredLock, staleLock, credential };
+  const { recoveredLock, staleLock } = inspectOrRecoverLocks(paths, useKeychain, options);
+  const scanned = scanClaudeCodeFiles(paths, now, options);
+  if (scanned.fresh) {
+    return { ok: true, paths, recoveredLock, staleLock, credential: scanned.fresh };
   }
+
+  let expiredFallback = scanned.expiredFallback;
+  let lastError = scanned.lastError;
 
   if (useKeychain) {
     const read = readClaudeCodeKeychain(options);
     if (read.ok) {
-      const credential = toCredential(read.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`);
-      if (credential) return { ok: true, paths, recoveredLock, staleLock, credential };
-      lastError = `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
+      const credential = buildClaudeCodeCredential(read.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`, options);
+      if (credential) {
+        if (isCredentialFresh(credential, now)) {
+          return { ok: true, paths, recoveredLock, staleLock, credential };
+        }
+        if (!expiredFallback || (credential.expiresAtMs ?? 0) > (expiredFallback.expiresAtMs ?? 0)) {
+          expiredFallback = credential;
+        }
+      } else {
+        lastError = lastError ?? `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
+      }
     } else {
       lastError = lastError ?? read.error;
     }
   }
 
+  if (expiredFallback) {
+    return { ok: true, paths, recoveredLock, staleLock, credential: expiredFallback };
+  }
+
   return {
     ok: false,
     credential: null,
-    error: lastError ?? missingMessage(claudeCodeCandidatePaths(options)[0]),
+    error: lastError ?? missingMessage(primaryClaudeCodePath(options)),
+    paths,
+    recoveredLock,
+    staleLock,
+  };
+}
+
+/**
+ * Async variant of `loadClaudeCodeCredential` that uses `runCommandAsync` for
+ * macOS Keychain lookups so sibling providers are never stalled on the event loop.
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   platform?: string,
+ *   usersRoot?: string,
+ *   paths?: string[] | null,
+ *   profilePath?: string,
+ *   keychainReader?: () => string | null | Promise<string | null>,
+ *   now?: number,
+ *   staleMs?: number,
+ *   recoverStaleLock?: boolean,
+ *   timeoutMs?: number,
+ * }} [options]
+ * @returns {Promise<{
+ *   ok: true,
+ *   credential: import("./pi-auth.js").PiCredential & { sourceKind: string, rateLimitTier: string | null },
+ *   paths: string[],
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ * } | {
+ *   ok: false,
+ *   credential: null,
+ *   error: string,
+ *   paths: string[],
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ * }>}
+ */
+export async function loadClaudeCodeCredentialAsync(options = {}) {
+  const now = options.now ?? Date.now();
+  const paths = options.paths ?? resolveClaudeCodeCredentialPaths(options);
+  const useKeychain = keychainApplies(options);
+  if (paths.length === 0 && !useKeychain) {
+    return {
+      ok: false,
+      credential: null,
+      error: missingMessage(primaryClaudeCodePath(options)),
+      paths: [],
+      recoveredLock: null,
+      staleLock: null,
+    };
+  }
+
+  const { recoveredLock, staleLock } = inspectOrRecoverLocks(paths, useKeychain, options);
+  const scanned = scanClaudeCodeFiles(paths, now, options);
+  if (scanned.fresh) {
+    return { ok: true, paths, recoveredLock, staleLock, credential: scanned.fresh };
+  }
+
+  let expiredFallback = scanned.expiredFallback;
+  let lastError = scanned.lastError;
+
+  if (useKeychain) {
+    const read = await readClaudeCodeKeychainAsync(options);
+    if (read.ok) {
+      const credential = buildClaudeCodeCredential(read.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`, options);
+      if (credential) {
+        if (isCredentialFresh(credential, now)) {
+          return { ok: true, paths, recoveredLock, staleLock, credential };
+        }
+        if (!expiredFallback || (credential.expiresAtMs ?? 0) > (expiredFallback.expiresAtMs ?? 0)) {
+          expiredFallback = credential;
+        }
+      } else {
+        lastError = lastError ?? `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
+      }
+    } else {
+      lastError = lastError ?? read.error;
+    }
+  }
+
+  if (expiredFallback) {
+    return { ok: true, paths, recoveredLock, staleLock, credential: expiredFallback };
+  }
+
+  return {
+    ok: false,
+    credential: null,
+    error: lastError ?? missingMessage(primaryClaudeCodePath(options)),
     paths,
     recoveredLock,
     staleLock,
@@ -626,7 +955,7 @@ export function describeClaudeCodeSource(options = {}) {
     lockAgeSec,
     expiresInMin: null,
     plan: null,
-    error: path === null ? missingMessage(claudeCodeCandidatePaths(options)[0]) : null,
+    error: path === null ? missingMessage(primaryClaudeCodePath(options)) : null,
   };
   /**
    * @param {Record<string, unknown>} oauth
@@ -654,6 +983,7 @@ export function describeClaudeCodeSource(options = {}) {
   };
 
   let firstFileResult = null;
+  let expiredOkResult = null;
   for (const candidatePath of paths) {
     const read = readClaudeCodeCredentialFile(candidatePath);
     if (!read.ok) {
@@ -667,7 +997,13 @@ export function describeClaudeCodeSource(options = {}) {
       candidatePath,
       `no Claude Code access token in ${candidatePath}; run \`claude\` once to sign in`,
     );
-    if (candidate.ok) return candidate;
+    if (candidate.ok) {
+      if (candidate.expiresInMin === null || candidate.expiresInMin > 0) return candidate;
+      if (!expiredOkResult || (candidate.expiresInMin ?? -Infinity) > (expiredOkResult.expiresInMin ?? -Infinity)) {
+        expiredOkResult = candidate;
+      }
+      continue;
+    }
     if (!firstFileResult) firstFileResult = candidate;
   }
 
@@ -679,11 +1015,18 @@ export function describeClaudeCodeSource(options = {}) {
         `macOS Keychain (${KEYCHAIN_SERVICE})`,
         `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"`,
       );
-      if (candidate.ok || !firstFileResult) return candidate;
-    } else if (!firstFileResult) {
+      if (candidate.ok) {
+        if (candidate.expiresInMin === null || candidate.expiresInMin > 0) return candidate;
+        if (!expiredOkResult || (candidate.expiresInMin ?? -Infinity) > (expiredOkResult.expiresInMin ?? -Infinity)) {
+          expiredOkResult = candidate;
+        }
+      } else if (!firstFileResult && !expiredOkResult) {
+        return candidate;
+      }
+    } else if (!firstFileResult && !expiredOkResult) {
       return { ...described, ok: false, error: keychain.error };
     }
   }
 
-  return firstFileResult ?? described;
+  return expiredOkResult ?? firstFileResult ?? described;
 }

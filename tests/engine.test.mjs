@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { collectQuota } from "../src/engine.js";
+import { collectQuota, enabledFamilies } from "../src/engine.js";
+import { backoffKey, backoffState, clearBackoff, readBackoff, recordBackoff, resolveBackoffDir, resolveBackoffPath } from "../src/providers/backoff.js";
 import { clearCache, readCache, withCache, writeCache } from "../src/cache.js";
 import {
   agyUsageBody,
@@ -294,7 +295,7 @@ test("with no Claude Code store, Pi's own anthropic entry is used", async () => 
   assert.equal(calls[0].init.headers.Authorization, "Bearer sk-ant-oat01-FAKE-access-for-fixtures-only");
 });
 
-test("an expired Claude Code token is not silently replaced by Pi's anthropic token", async () => {
+test("claude auto mode prefers fresh Pi over expired Claude Code, while pinned claude-code keeps expired token", async () => {
   const home = mkdtempSync(join(tmpdir(), "pi-quota-claude-src-"));
   const usersRoot = join(home, "no-windows-profiles");
   mkdirSync(join(home, ".claude"), { recursive: true });
@@ -303,12 +304,40 @@ test("an expired Claude Code token is not silently replaced by Pi's anthropic to
     JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat01-FAKE-expired", expiresAt: NOW - 60_000, subscriptionType: "pro" } }),
   );
 
-  const { fetchFn, calls } = fullRoutes();
-  const report = await collectQuota({ paths: [FIXTURE], now: NOW, fetchFn, families: ["claude"], env: {}, home, usersRoot, stores: [], allowBrowser: false });
+  // In auto mode, fresh Pi is promoted over expired Claude Code.
+  const autoRoutes = fullRoutes();
+  const autoReport = await collectQuota({
+    paths: [FIXTURE],
+    now: NOW,
+    fetchFn: autoRoutes.fetchFn,
+    families: ["claude"],
+    env: {},
+    home,
+    usersRoot,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(autoReport.providers[0].ok, true);
+  assert.equal(autoReport.providers[0].sourceKind, "pi");
+  assert.equal(autoReport.claudeSource.mode, "pi");
+  assert.equal(autoRoutes.calls[0].init.headers.Authorization, "Bearer sk-ant-oat01-FAKE-access-for-fixtures-only");
 
-  assert.equal(report.providers[0].sourceKind, "claude-code", "the preferred source is the only one tried");
-  assert.equal(calls[0].init.headers.Authorization, "Bearer sk-ant-oat01-FAKE-expired");
-  assert.ok(report.warnings.some((warning) => /claude: the Claude Code token expired/.test(warning)));
+  // When pinned to claude-code, the expired Claude Code token is still tried and warned.
+  const pinnedRoutes = fullRoutes();
+  const pinnedReport = await collectQuota({
+    paths: [FIXTURE],
+    now: NOW,
+    fetchFn: pinnedRoutes.fetchFn,
+    families: ["claude"],
+    env: { PI_QUOTA_CLAUDE_SOURCE: "claude-code" },
+    home,
+    usersRoot,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(pinnedReport.providers[0].sourceKind, "claude-code", "pinned source is the only one tried");
+  assert.equal(pinnedRoutes.calls[0].init.headers.Authorization, "Bearer sk-ant-oat01-FAKE-expired");
+  assert.ok(pinnedReport.warnings.some((warning) => /claude: the Claude Code token expired/.test(warning)));
 });
 
 test("PI_QUOTA_CLAUDE_SOURCE=pi overrides the default preference", async () => {
@@ -1151,5 +1180,382 @@ test("withCache rejects partial-family and excluded-family caches for full and o
     assert.equal(secondOmarchyLoads, 0);
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("claude runtime fallback updates claudeSource.mode and corrupt Claude Code store preserves error", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-claude-rt-fallback-"));
+  const usersRoot = join(home, "no-windows-profiles");
+  try {
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    writeFileSync(
+      join(home, ".claude", ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: { accessToken: "sk-ant-oat01-FAKE-fresh-401", expiresAt: NOW + 3_600_000, subscriptionType: "max" },
+      }),
+    );
+
+    const calls = [];
+    const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+      calls.push(init?.headers?.Authorization);
+      if (init?.headers?.Authorization === "Bearer sk-ant-oat01-FAKE-fresh-401") {
+        return jsonResponse({ error: { message: "unauthorized" } }, { status: 401 });
+      }
+      return jsonResponse(claudeUsageBody());
+    });
+
+    const report = await collectQuota({
+      paths: [FIXTURE],
+      now: NOW,
+      fetchFn,
+      families: ["claude"],
+      env: {},
+      home,
+      usersRoot,
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(calls.length, 2, "fresh Claude Code is tried first, then Pi fallback on 401");
+    assert.equal(report.byFamily.claude[0].ok, true);
+    assert.equal(report.byFamily.claude[0].sourceKind, "pi");
+    assert.equal(report.claudeSource.mode, "pi", "claudeSource.mode updates after runtime fallback");
+
+    // Corrupt existing Claude Code store with empty Pi store preserves real parse error instead of generic notConfigured.
+    const emptyPi = join(home, "empty-pi.json");
+    writeFileSync(emptyPi, "{}");
+    writeFileSync(join(home, ".claude", ".credentials.json"), "{ invalid json");
+
+    const corruptReport = await collectQuota({
+      paths: [emptyPi],
+      now: NOW,
+      fetchFn,
+      families: ["claude"],
+      env: {},
+      home,
+      usersRoot,
+      stores: [],
+      allowBrowser: false,
+    });
+    const claude = corruptReport.byFamily.claude[0];
+    assert.equal(claude.ok, false);
+    assert.equal(claude.notConfigured, false);
+    assert.match(claude.error ?? "", /cannot parse/);
+    assert.match(corruptReport.claudeSource.unavailable ?? "", /cannot parse/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("source-scoped per-key backoff isolates native CLIs from Pi 429s and guards corrupt non-finite entries", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-scoped-backoff-"));
+  try {
+    // 1. Per-key files avoid cross-family overwrites and support explicit single-file backoffPath.
+    recordBackoff(backoffKey("claude", "pi"), { retryAfterSec: 360, now: NOW, home });
+    recordBackoff(backoffKey("codex", "pi"), { retryAfterSec: 420, now: NOW, home });
+    assert.equal(existsSync(resolveBackoffDir({ home })), true);
+    assert.equal(backoffState(backoffKey("claude", "pi"), { now: NOW, home }).active, true);
+    assert.equal(backoffState(backoffKey("codex", "pi"), { now: NOW, home }).active, true);
+    const merged = readBackoff({ home });
+    assert.ok(merged["claude:pi"] > NOW);
+    assert.ok(merged["codex:pi"] > NOW);
+
+    // Explicit backoffPath continues to use a single file cleanly.
+    const customPath = join(home, "custom-backoff.json");
+    recordBackoff("claude", { retryAfterSec: 360, now: NOW, backoffPath: customPath });
+    assert.equal(backoffState("claude", { now: NOW, backoffPath: customPath }).active, true);
+    assert.equal(clearBackoff("claude", { backoffPath: customPath }), true);
+    assert.equal(clearBackoff("claude", { backoffPath: customPath }), false);
+
+    // Non-finite corrupt values never permanently lock out a provider.
+    const corruptPath = join(home, "corrupt-backoff.json");
+    writeFileSync(corruptPath, JSON.stringify({ claude: "not-a-number", codex: null, antigravity: -5 }));
+    assert.equal(backoffState("claude", { now: NOW, path: corruptPath }).active, false);
+    assert.equal(backoffState("codex", { now: NOW, path: corruptPath }).active, false);
+    assert.equal(backoffState("antigravity", { now: NOW, path: corruptPath }).active, false);
+
+    // 2. A 429 on codex:pi must NOT block codex:codex-cli when switching sources.
+    const piStore = join(home, "pi-auth.json");
+    const codexStore = join(home, "codex-auth.json");
+    writeFileSync(
+      piStore,
+      JSON.stringify({
+        "openai-codex": { type: "oauth", access: "pi-codex-token", expires: NOW + 3_600_000, accountId: "acc-pi" },
+      }),
+    );
+    const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+    const payload = Buffer.from(
+      JSON.stringify({
+        exp: Math.floor(NOW / 1000) + 3600,
+        "https://api.openai.com/auth": { chatgpt_account_id: "acc-cli", chatgpt_plan_type: "pro" },
+      }),
+    ).toString("base64url");
+    writeFileSync(
+      codexStore,
+      JSON.stringify({ tokens: { access_token: `${header}.${payload}.sig`, account_id: "acc-cli" } }),
+    );
+
+    const rateLimitedPi = await collectQuota({
+      paths: [piStore],
+      codexAuthPath: codexStore,
+      claudeCodePaths: [],
+      families: ["codex"],
+      now: NOW,
+      home,
+      env: { PI_QUOTA_CODEX_SOURCE: "pi" },
+      fetchFn: async () => jsonResponse({}, { status: 429, headers: { "retry-after": "600" } }),
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(rateLimitedPi.byFamily.codex[0].ok, false);
+    assert.equal(backoffState("codex:pi", { now: NOW, home }).active, true);
+    assert.equal(backoffState("codex:codex-cli", { now: NOW, home }).active, false);
+
+    // Switching to codex-cli succeeds immediately even while codex:pi is in backoff!
+    const cliReport = await collectQuota({
+      paths: [piStore],
+      codexAuthPath: codexStore,
+      claudeCodePaths: [],
+      families: ["codex"],
+      now: NOW,
+      home,
+      env: { PI_QUOTA_CODEX_SOURCE: "codex-cli" },
+      fetchFn: async () => jsonResponse({ ...codexUsageBody(), plan_type: "pro" }),
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(cliReport.byFamily.codex[0].ok, true);
+    assert.equal(cliReport.byFamily.codex[0].sourceKind, "codex-cli");
+    assert.equal(backoffState("codex:pi", { now: NOW, home }).active, true, "codex:pi backoff stays intact");
+
+    // 3. Legacy monolithic backoff.json is still honored read-only during upgrade.
+    const legacyHome = mkdtempSync(join(tmpdir(), "pi-quota-legacy-backoff-"));
+    try {
+      const legacyPath = resolveBackoffPath({ home: legacyHome });
+      mkdirSync(join(legacyHome, ".cache", "pi-quota"), { recursive: true });
+      writeFileSync(legacyPath, JSON.stringify({ claude: NOW + 300_000 }));
+      assert.equal(backoffState("claude", { now: NOW, home: legacyHome }).active, true);
+      assert.equal(clearBackoff("claude", { home: legacyHome }), true);
+      assert.equal(backoffState("claude", { now: NOW, home: legacyHome }).active, false);
+    } finally {
+      rmSync(legacyHome, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("enabledFamilies normalizes and deduplicates, CODEX_HOME appears in missing message, and refresh-only antigravity with refresh=false promotes agy", async () => {
+  assert.deepEqual(
+    enabledFamilies({ requested: [" Claude ", "claude", "CODEX", "", "codex"] }),
+    ["claude", "codex"],
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-engine-edge-"));
+  try {
+    const emptyPi = join(dir, "empty.json");
+    writeFileSync(emptyPi, "{}");
+    const customCodexHome = join(dir, "my-codex-home");
+    const missingCodex = await collectQuota({
+      paths: [emptyPi],
+      claudeCodePaths: [],
+      families: ["codex"],
+      now: NOW,
+      home: dir,
+      env: { PI_QUOTA_CODEX_SOURCE: "codex-cli", CODEX_HOME: customCodexHome },
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(missingCodex.byFamily.codex[0].ok, false);
+    assert.equal(missingCodex.byFamily.codex[0].error?.includes(join(customCodexHome, "auth.json")), true);
+
+    // Refresh-only antigravity credential (no access token) with refresh: false cannot run -> promotes agy.
+    const refreshOnlyPi = join(dir, "refresh-only.json");
+    writeFileSync(
+      refreshOnlyPi,
+      JSON.stringify({
+        antigravity: { type: "oauth", refresh: "1//FAKE-only-refresh", projectId: "proj-1" },
+      }),
+    );
+    let agyRuns = 0;
+    const agyReport = await collectQuota({
+      paths: [refreshOnlyPi],
+      claudeCodePaths: [],
+      families: ["antigravity"],
+      now: NOW,
+      home: dir,
+      refresh: false,
+      env: { PI_QUOTA_AGY_BIN: "/opt/agy" },
+      runCommand: () => {
+        agyRuns += 1;
+        return { status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null };
+      },
+      fetchFn: async () => {
+        throw new Error("Pi HTTP must not run when access is missing and refresh is disabled");
+      },
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(agyRuns, 1);
+    assert.equal(agyReport.byFamily.antigravity[0].ok, true);
+    assert.equal(agyReport.byFamily.antigravity[0].sourceKind, "agy-cli");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fallback 429 records fallback backoff and surfaces failure reason, and async Keychain runs concurrently with sibling families", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-fallback-429-"));
+  const usersRoot = join(home, "no-windows-profiles");
+  try {
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    writeFileSync(
+      join(home, ".claude", ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: { accessToken: "sk-ant-oat01-FAKE-cc-401", expiresAt: NOW + 3_600_000, subscriptionType: "pro" },
+      }),
+    );
+
+    const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+      if (init?.headers?.Authorization === "Bearer sk-ant-oat01-FAKE-cc-401") {
+        return jsonResponse({ error: { message: "unauthorized" } }, { status: 401 });
+      }
+      return jsonResponse({}, { status: 429, headers: { "retry-after": "360" } });
+    });
+
+    const report = await collectQuota({
+      paths: [FIXTURE],
+      now: NOW,
+      fetchFn,
+      families: ["claude"],
+      env: {},
+      home,
+      usersRoot,
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(report.byFamily.claude[0].ok, false);
+    assert.equal(backoffState("claude:pi", { now: NOW, home }).active, true, "fallback 429 must be recorded under claude:pi");
+    assert.equal(backoffState("claude:claude-code", { now: NOW, home }).active, false);
+    assert.ok(report.warnings.some((w) => /fallback .*throttled upstream/.test(w)));
+    assert.ok(report.warnings.some((w) => /fallback failed/.test(w)));
+
+    // Async Keychain resolution runs inside Promise.all without delaying sibling codex fetch.
+    const macHome = mkdtempSync(join(tmpdir(), "pi-quota-mac-parallel-"));
+    try {
+      /** @type {string[]} */
+      const events = [];
+      const parallelReport = await collectQuota({
+        paths: [FIXTURE],
+        now: NOW,
+        home: macHome,
+        platform: "darwin",
+        families: ["claude", "codex"],
+        env: {},
+        keychainReader: async () => {
+          events.push("keychain-start");
+          await new Promise((r) => setTimeout(r, 40));
+          events.push("keychain-end");
+          return JSON.stringify({
+            claudeAiOauth: { accessToken: "sk-ant-keychain-ok", expiresAt: NOW + 3_600_000, subscriptionType: "max" },
+          });
+        },
+        fetchFn: async (url) => {
+          if (String(url).includes("chatgpt.com")) {
+            events.push("codex-fetch");
+            return jsonResponse(codexUsageBody());
+          }
+          events.push("claude-fetch");
+          return jsonResponse(claudeUsageBody());
+        },
+        stores: [],
+        allowBrowser: false,
+      });
+      assert.equal(parallelReport.byFamily.claude[0].ok, true);
+      assert.equal(parallelReport.byFamily.codex[0].ok, true);
+      assert.ok(
+        events.indexOf("codex-fetch") < events.indexOf("keychain-end"),
+        `codex should fetch concurrently before slow keychain resolves: ${events.join(", ")}`,
+      );
+    } finally {
+      rmSync(macHome, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("multi-account credentials within a family run in parallel and dedup fallbacks by identity", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-multi-acct-"));
+  try {
+    const store1 = join(dir, "store1.json");
+    const store2 = join(dir, "store2.json");
+    const codexCliStore = join(dir, "codex-cli.json");
+
+    writeFileSync(
+      store1,
+      JSON.stringify({
+        "openai-codex": { type: "oauth", access: "pi-token-a", expires: NOW + 3_600_000, accountId: "acct-a" },
+      }),
+    );
+    writeFileSync(
+      store2,
+      JSON.stringify({
+        "openai-codex": { type: "oauth", access: "pi-token-b", expires: NOW + 3_600_000, accountId: "acct-b" },
+      }),
+    );
+    // Codex CLI holds the same identity `acct-a` already present in store1 (with a different access token).
+    const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+    const payload = Buffer.from(
+      JSON.stringify({
+        exp: Math.floor(NOW / 1000) + 3600,
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct-a", chatgpt_plan_type: "plus" },
+      }),
+    ).toString("base64url");
+    const cliAccess = `${header}.${payload}.sig`;
+    writeFileSync(
+      codexCliStore,
+      JSON.stringify({ tokens: { access_token: cliAccess, account_id: "acct-a" } }),
+    );
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seenTokens = [];
+    const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+      const auth = String(init?.headers?.Authorization ?? "");
+      seenTokens.push(auth);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight -= 1;
+      if (auth === "Bearer pi-token-b") {
+        return jsonResponse({ detail: "unauthorized" }, { status: 401 });
+      }
+      return jsonResponse(codexUsageBody());
+    });
+
+    const report = await collectQuota({
+      paths: [store1, store2],
+      codexAuthPath: codexCliStore,
+      claudeCodePaths: [],
+      families: ["codex"],
+      now: NOW,
+      home: dir,
+      env: {},
+      fetchFn,
+      stores: [],
+      allowBrowser: false,
+    });
+
+    assert.equal(maxInFlight, 2, "multiple credentials in the same family must execute in parallel");
+    assert.equal(report.byFamily.codex.length, 2);
+    assert.equal(report.byFamily.codex[0].ok, true);
+    assert.equal(report.byFamily.codex[1].ok, false);
+    assert.equal(
+      seenTokens.includes(`Bearer ${cliAccess}`),
+      false,
+      "fallback whose identity matches another primary credential must be skipped to prevent duplicate cards",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

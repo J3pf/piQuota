@@ -16,7 +16,13 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { extractChatGptAccountId, extractChatGptPlanType, extractEmail, extractExpiresAtMs } from "./jwt.js";
+import {
+  decodeJwtPayload,
+  extractChatGptAccountId,
+  extractChatGptPlanType,
+  extractEmail,
+  extractExpiresAtMs,
+} from "./jwt.js";
 import { redact } from "../http.js";
 
 /** Pi provider key -> normalized quota family. */
@@ -222,11 +228,12 @@ export function normalizeCredential(provider, raw, source) {
   const key = text(raw.key);
   if (!access && !refresh && !key) return null;
 
-  const accountId = text(raw.accountId) ?? (access ? extractChatGptAccountId(access) : null);
-  const email = text(raw.email) ?? (access ? extractEmail(access) : null);
+  const accessPayload = access ? decodeJwtPayload(access) : null;
+  const accountId = text(raw.accountId) ?? (accessPayload ? extractChatGptAccountId(accessPayload) : null);
+  const email = text(raw.email) ?? (accessPayload ? extractEmail(accessPayload) : null);
   const projectId = text(raw.projectId) ?? text(raw.project_id);
-  const planType = text(raw.planType) ?? (access ? extractChatGptPlanType(access) : null);
-  const expiresAtMs = epochMs(raw.expires) ?? (access ? extractExpiresAtMs(access) : null);
+  const planType = text(raw.planType) ?? (accessPayload ? extractChatGptPlanType(accessPayload) : null);
+  const expiresAtMs = epochMs(raw.expires) ?? (accessPayload ? extractExpiresAtMs(accessPayload) : null);
 
   const secretMaterial = access ?? key ?? refresh ?? "";
   const identity = accountId ?? email ?? projectId ?? fingerprint([provider, secretMaterial]);
@@ -302,6 +309,30 @@ export function readAuthStore(path) {
 }
 
 /**
+ * Decide whether a duplicate credential for the same `${family}:${identity}`
+ * should supersede the previously seen one (preferring fresher expiry).
+ *
+ * @param {PiCredential} candidate
+ * @param {PiCredential} existing
+ * @param {number} now
+ * @returns {boolean}
+ */
+function isFresherDuplicate(candidate, existing, now) {
+  const candExp = candidate.expiresAtMs ?? null;
+  const existExp = existing.expiresAtMs ?? null;
+  if (candExp !== null && existExp !== null) {
+    return candExp > existExp;
+  }
+  if (candExp !== null && existExp === null) {
+    return candExp > now;
+  }
+  if (candExp === null && existExp !== null) {
+    return existExp <= now;
+  }
+  return false;
+}
+
+/**
  * Load every Pi credential from every resolvable store, de-duplicated.
  *
  * @param {{
@@ -310,19 +341,21 @@ export function readAuthStore(path) {
  *   platform?: string,
  *   usersRoot?: string,
  *   paths?: string[],
+ *   now?: number,
  * }} [options]
  * @returns {PiAuthLoadResult}
  */
 export function loadPiCredentials(options = {}) {
   const paths = options.paths ?? resolveAuthPaths(options);
+  const now = options.now ?? Date.now();
   /** @type {PiCredential[]} */
   const credentials = [];
   /** @type {string[]} */
   const warnings = [];
   /** @type {string[]} */
   const usedPaths = [];
-  /** @type {Set<string>} */
-  const seen = new Set();
+  /** @type {Map<string, number>} */
+  const seenIndex = new Map();
   /** @type {Set<string>} */
   const rawProviders = new Set();
   let hasOpenAiChatGptOAuth = false;
@@ -335,8 +368,14 @@ export function loadPiCredentials(options = {}) {
     if (result.hasOpenAiChatGptOAuth) hasOpenAiChatGptOAuth = true;
     for (const credential of result.credentials) {
       const key = `${credential.family}:${credential.identity}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const existingIdx = seenIndex.get(key);
+      if (existingIdx !== undefined) {
+        if (isFresherDuplicate(credential, credentials[existingIdx], now)) {
+          credentials[existingIdx] = credential;
+        }
+        continue;
+      }
+      seenIndex.set(key, credentials.length);
       credentials.push(credential);
     }
   }
@@ -366,6 +405,26 @@ export function normalizeCodexSourceMode(value) {
 }
 
 /**
+ * Resolve the Codex CLI auth file path, honoring `codexAuthPath`,
+ * `PI_QUOTA_CODEX_AUTH_PATH`, and `CODEX_HOME`.
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   codexAuthPath?: string | null,
+ * }} [options]
+ * @returns {string}
+ */
+export function resolveCodexCliAuthPath(options = {}) {
+  const env = options.env ?? process.env;
+  const explicitPath = options.codexAuthPath ?? text(env.PI_QUOTA_CODEX_AUTH_PATH);
+  if (explicitPath) return explicitPath;
+  const codexHome = text(env.CODEX_HOME);
+  if (codexHome) return join(codexHome, "auth.json");
+  return join(options.home ?? homedir(), ".codex", "auth.json");
+}
+
+/**
  * Read-only reader for the Codex CLI store (`$CODEX_HOME/auth.json` or `~/.codex/auth.json`).
  *
  * Used in `auto` mode when Pi's own `auth.json` has no `openai-codex` entry, when
@@ -391,8 +450,7 @@ export function loadCodexCliCredential(options = {}) {
   if (!explicitPath && Array.isArray(options.paths)) {
     return null;
   }
-  const codexHome = text(env.CODEX_HOME);
-  const candidatePath = explicitPath ?? (codexHome ? join(codexHome, "auth.json") : join(options.home ?? homedir(), ".codex", "auth.json"));
+  const candidatePath = resolveCodexCliAuthPath(options);
   if (!existsSync(candidatePath)) return null;
 
   let parsed;
@@ -408,13 +466,17 @@ export function loadCodexCliCredential(options = {}) {
   if (!access) return null;
   const idToken = text(tokens.id_token);
 
-  const accountId =
-    text(tokens.account_id) ??
-    extractChatGptAccountId(access) ??
-    (idToken ? extractChatGptAccountId(idToken) : null);
-  const email = extractEmail(access) ?? (idToken ? extractEmail(idToken) : null);
-  const planType = extractChatGptPlanType(access) ?? (idToken ? extractChatGptPlanType(idToken) : null);
-  const expiresAtMs = extractExpiresAtMs(access);
+  const accessPayload = decodeJwtPayload(access);
+  let accountId = text(tokens.account_id) ?? extractChatGptAccountId(accessPayload);
+  let email = extractEmail(accessPayload);
+  let planType = extractChatGptPlanType(accessPayload);
+  if (idToken && (!accountId || !email || !planType)) {
+    const idPayload = decodeJwtPayload(idToken);
+    if (!accountId) accountId = extractChatGptAccountId(idPayload);
+    if (!email) email = extractEmail(idPayload);
+    if (!planType) planType = extractChatGptPlanType(idPayload);
+  }
+  const expiresAtMs = extractExpiresAtMs(accessPayload);
   const identity = accountId ?? email ?? fingerprint(["openai-codex", access]);
 
   return {

@@ -15,10 +15,13 @@ import test from "node:test";
 
 import {
   claudeCodeCandidatePaths,
+  claudeCodeProfilePaths,
   describeClaudeCodeSource,
   loadClaudeCodeCredential,
+  loadClaudeCodeCredentialAsync,
   KEYCHAIN_SERVICE,
   OAUTH_REFRESH_LOCK_NAME,
+  readClaudeCodeKeychainAsync,
   readClaudeCodeProfile,
   recoverStaleClaudeLock,
   resolveClaudeCodeCredentialPaths,
@@ -497,4 +500,167 @@ test("an empty stub in the first Claude Code path falls through to the next cand
   const fromKeychain = loadClaudeCodeCredential({ home: darwinHome, env: {}, platform: "darwin", keychainReader: () => keychainBlob() });
   assert.equal(fromKeychain.ok, true);
   assert.equal(fromKeychain.credential.source, `macOS Keychain (${KEYCHAIN_SERVICE})`);
+});
+
+test("expired Claude Code file credentials fall through to fresher files or Keychain, and remain fallback if none are fresh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-claude-expired-fallthrough-"));
+  const expiredPath = join(dir, "expired.json");
+  const freshPath = join(dir, "fresh.json");
+  writeFileSync(
+    expiredPath,
+    JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-expired", expiresAt: FIXED_NOW - 60_000, subscriptionType: "pro" } }),
+  );
+  writeFileSync(
+    freshPath,
+    JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-fresh", expiresAt: FIXED_NOW + 3_600_000, subscriptionType: "max" } }),
+  );
+
+  // Fresh second file beats expired first file.
+  const loaded = loadClaudeCodeCredential({ paths: [expiredPath, freshPath], env: {}, platform: "linux", now: FIXED_NOW });
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.credential.access, "sk-ant-fresh");
+  assert.equal(loaded.credential.source, freshPath);
+
+  // When only expired file exists, it is returned as fallback instead of failing.
+  const onlyExpired = loadClaudeCodeCredential({ paths: [expiredPath], env: {}, platform: "linux", now: FIXED_NOW });
+  assert.equal(onlyExpired.ok, true);
+  assert.equal(onlyExpired.credential.access, "sk-ant-expired");
+
+  // On macOS, an expired ~/.claude/.credentials.json falls through to a fresh Keychain item (sync and async).
+  const darwinHome = mkdtempSync(join(tmpdir(), "pi-quota-claude-darwin-expired-"));
+  mkdirSync(join(darwinHome, ".claude"), { recursive: true });
+  writeFileSync(
+    join(darwinHome, ".claude", ".credentials.json"),
+    JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-file-expired", expiresAt: FIXED_NOW - 60_000, subscriptionType: "pro" } }),
+  );
+  const fromKeychainSync = loadClaudeCodeCredential({
+    home: darwinHome,
+    env: {},
+    platform: "darwin",
+    now: FIXED_NOW,
+    keychainReader: () => keychainBlob({ accessToken: "sk-ant-keychain-fresh", expiresAt: FIXED_NOW + 3_600_000 }),
+  });
+  assert.equal(fromKeychainSync.ok, true);
+  assert.equal(fromKeychainSync.credential.access, "sk-ant-keychain-fresh");
+  assert.equal(fromKeychainSync.credential.source, `macOS Keychain (${KEYCHAIN_SERVICE})`);
+
+  const fromKeychainAsync = await loadClaudeCodeCredentialAsync({
+    home: darwinHome,
+    env: {},
+    platform: "darwin",
+    now: FIXED_NOW,
+    keychainReader: async () => keychainBlob({ accessToken: "sk-ant-keychain-async", expiresAt: FIXED_NOW + 3_600_000 }),
+  });
+  assert.equal(fromKeychainAsync.ok, true);
+  assert.equal(fromKeychainAsync.credential.access, "sk-ant-keychain-async");
+  assert.equal(fromKeychainAsync.credential.source, `macOS Keychain (${KEYCHAIN_SERVICE})`);
+
+  const directAsync = await readClaudeCodeKeychainAsync({
+    keychainReader: async () => keychainBlob({ accessToken: "sk-ant-direct-async" }),
+  });
+  assert.equal(directAsync.ok, true);
+});
+
+test("stale .oauth_refresh.lock is inspected/recovered on macOS Keychain with empty paths and reported if recovery fails", () => {
+  // 1. macOS Keychain-only setup (no .credentials.json file, paths === []) still detects and recovers lock.
+  const macHome = mkdtempSync(join(tmpdir(), "pi-quota-claude-mac-lock-"));
+  const claudeDir = join(macHome, ".claude");
+  mkdirSync(claudeDir, { recursive: true });
+  const lockDir = join(claudeDir, OAUTH_REFRESH_LOCK_NAME);
+  mkdirSync(lockDir);
+  const tenMinutesAgo = (FIXED_NOW - 600_000) / 1000;
+  utimesSync(lockDir, tenMinutesAgo, tenMinutesAgo);
+
+  const inspected = loadClaudeCodeCredential({
+    home: macHome,
+    env: {},
+    platform: "darwin",
+    now: FIXED_NOW,
+    keychainReader: () => keychainBlob({ expiresAt: FIXED_NOW + 3_600_000 }),
+  });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.paths.length, 0);
+  assert.equal(inspected.staleLock?.lockPath, lockDir);
+  assert.equal(existsSync(lockDir), true);
+
+  // 2. When recovery fails (non-empty lock directory -> ENOTEMPTY), staleLock is still reported.
+  writeFileSync(join(lockDir, "held"), "1");
+  utimesSync(lockDir, tenMinutesAgo, tenMinutesAgo);
+  const failedRecovery = loadClaudeCodeCredential({
+    home: macHome,
+    env: {},
+    platform: "darwin",
+    now: FIXED_NOW,
+    recoverStaleLock: true,
+    keychainReader: () => keychainBlob({ expiresAt: FIXED_NOW + 3_600_000 }),
+  });
+  assert.equal(failedRecovery.ok, true);
+  assert.equal(failedRecovery.recoveredLock, null);
+  assert.equal(failedRecovery.staleLock?.lockPath, lockDir);
+  assert.equal(existsSync(lockDir), true);
+});
+
+test("large ~/.claude.json fast-path ignores nested prompt history and handles top-level null oauthAccount", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-claude-large-profile-"));
+  const padding = "x".repeat(70_000);
+
+  // 1. Nested "oauthAccount" inside prompt history string must be ignored in favor of real top-level key.
+  const nestedPath = join(dir, "nested.claude.json");
+  writeFileSync(
+    nestedPath,
+    JSON.stringify({
+      projects: {
+        "/work": {
+          history: [padding, '{"oauthAccount": {"emailAddress": "fake-in-history@example.com"}}'],
+        },
+      },
+      oauthAccount: {
+        emailAddress: "real-top-level@example.com",
+        displayName: "Real User",
+        organizationType: "claude_max",
+      },
+    }),
+  );
+  const realProfile = readClaudeCodeProfile({ profilePath: nestedPath });
+  assert.equal(realProfile.email, "real-top-level@example.com");
+  assert.equal(realProfile.displayName, "Real User");
+
+  // 2. Top-level "oauthAccount": null must NOT skip forward into "projects".
+  const nullPath = join(dir, "null.claude.json");
+  writeFileSync(
+    nullPath,
+    JSON.stringify({
+      oauthAccount: null,
+      projects: {
+        emailAddress: "projects-not-account@example.com",
+        padding,
+      },
+    }),
+  );
+  assert.deepEqual(readClaudeCodeProfile({ profilePath: nullPath }), {});
+
+  // 3. Sibling .claude.json next to a relocated credential path is checked before default home.
+  const wslHome = join(dir, "wsl-user");
+  const wslClaudeDir = join(wslHome, ".claude");
+  mkdirSync(wslClaudeDir, { recursive: true });
+  const wslCredPath = join(wslClaudeDir, ".credentials.json");
+  writeFileSync(
+    wslCredPath,
+    JSON.stringify({ claudeAiOauth: { accessToken: FAKE_ACCESS, expiresAt: EXPIRES_AT_MS, subscriptionType: "pro" } }),
+  );
+  writeFileSync(
+    join(wslHome, ".claude.json"),
+    JSON.stringify({ oauthAccount: { emailAddress: "wsl-sibling@example.com" } }),
+  );
+  const candidates = claudeCodeProfilePaths({ home: join(dir, "other-home"), env: {}, credentialPath: wslCredPath });
+  assert.equal(candidates.includes(join(wslHome, ".claude.json")), true);
+  const loaded = loadClaudeCodeCredential({
+    home: join(dir, "other-home"),
+    paths: [wslCredPath],
+    env: {},
+    platform: "linux",
+    now: FIXED_NOW,
+  });
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.credential.email, "wsl-sibling@example.com");
 });

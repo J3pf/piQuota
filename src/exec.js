@@ -7,10 +7,12 @@
  * must never make quota collection throw.
  */
 
-import { execFile, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 export const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+const DEFAULT_KILL_GRACE_MS = 500;
+const POST_SIGKILL_SETTLE_MS = 200;
 
 /**
  * @typedef {Object} CommandResult
@@ -53,65 +55,225 @@ export function runCommand(command, args = [], options = {}) {
 }
 
 /**
- * Non-blocking command runner using `execFile` (`shell: false`). Never rejects;
- * spawn failures, non-zero exits and timeouts resolve into a `CommandResult`.
+ * Non-blocking command runner using `spawn` (`shell: false`, `stdin: "ignore"`).
+ * Never rejects; spawn failures, non-zero exits, maxBuffer overflows, and timeouts
+ * resolve into a `CommandResult`. On POSIX, spawns detached in its own process
+ * group so timeouts and buffer overflows terminate the entire process tree
+ * (`SIGTERM` followed by `SIGKILL` after a short grace window).
  *
  * @param {string} command
  * @param {string[]} [args]
- * @param {{ timeoutMs?: number, env?: Record<string, string | undefined> }} [options]
+ * @param {{
+ *   timeoutMs?: number,
+ *   env?: Record<string, string | undefined>,
+ *   maxBuffer?: number,
+ *   killGraceMs?: number,
+ * }} [options]
  * @returns {Promise<CommandResult>}
  */
 export function runCommandAsync(command, args = [], options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBuffer = options.maxBuffer ?? MAX_BUFFER_BYTES;
+  const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const isPosix = process.platform !== "win32";
+
   return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    /** @type {"stdout" | "stderr" | null} */
+    let maxBufferStream = null;
+    let terminating = false;
+
+    /** @type {Buffer[]} */
+    const stdoutChunks = [];
+    let stdoutBytes = 0;
+    /** @type {Buffer[]} */
+    const stderrChunks = [];
+    let stderrBytes = 0;
+
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timeoutTimer = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let killTimer = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let safetyTimer = null;
+
+    const clearTimers = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+    };
+
+    /** @param {CommandResult} result */
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      resolve(result);
+    };
+
+    const decodedStdout = () => (stdoutChunks.length > 0 ? Buffer.concat(stdoutChunks).toString("utf-8") : "");
+    const decodedStderr = () => (stderrChunks.length > 0 ? Buffer.concat(stderrChunks).toString("utf-8") : "");
+
+    let child;
     try {
-      execFile(
-        command,
-        args,
-        {
-          encoding: "utf-8",
-          shell: false,
-          maxBuffer: MAX_BUFFER_BYTES,
-          timeout: timeoutMs,
-          env: options.env ?? process.env,
-          windowsHide: true,
-        },
-        (err, stdout, stderr) => {
-          const out = typeof stdout === "string" ? stdout : "";
-          const errOut = typeof stderr === "string" ? stderr : "";
-          if (!err) {
-            resolve({ status: 0, stdout: out, stderr: errOut, error: null, timedOut: false });
-            return;
-          }
-          const code = /** @type {{ code?: unknown }} */ (err).code;
-          const killed = Boolean(/** @type {{ killed?: unknown }} */ (err).killed);
-          const signal = /** @type {{ signal?: unknown }} */ (err).signal;
-          const timedOut =
-            (killed && code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && timeoutMs > 0) ||
-            /ETIMEDOUT/i.test(String(code ?? err.message ?? ""));
-          if (typeof code === "number" && !killed && !signal && !timedOut) {
-            resolve({ status: code, stdout: out, stderr: errOut, error: null, timedOut: false });
-            return;
-          }
-          resolve({
-            status: typeof code === "number" ? code : null,
-            stdout: out,
-            stderr: errOut,
-            error: timedOut
-              ? `Command timed out after ${timeoutMs}ms (ETIMEDOUT)`
-              : (err.message ?? String(err)),
-            timedOut,
-          });
-        },
-      );
+      child = spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+        detached: isPosix,
+        env: options.env ?? process.env,
+        windowsHide: true,
+      });
     } catch (error) {
-      resolve({
+      settle({
         status: null,
         stdout: "",
         stderr: "",
         error: error instanceof Error ? error.message : String(error),
         timedOut: false,
       });
+      return;
     }
+
+    /** @param {"SIGTERM" | "SIGKILL"} signal */
+    const killTree = (signal) => {
+      const pid = child.pid;
+      if (!pid) return;
+      if (isPosix) {
+        try {
+          process.kill(-pid, signal);
+          return;
+        } catch {
+          // Fall back to signaling the direct child if process-group kill fails.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Process already exited.
+      }
+    };
+
+    const terminateChild = () => {
+      if (terminating) return;
+      terminating = true;
+      killTree("SIGTERM");
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        killTree("SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        safetyTimer = setTimeout(() => {
+          safetyTimer = null;
+          settle({
+            status: null,
+            stdout: decodedStdout(),
+            stderr: decodedStderr(),
+            error: timedOut
+              ? `Command timed out after ${timeoutMs}ms (ETIMEDOUT)`
+              : maxBufferStream
+                ? `Command ${maxBufferStream} maxBuffer length exceeded (ERR_CHILD_PROCESS_STDIO_MAXBUFFER)`
+                : "Command terminated with signal SIGKILL",
+            timedOut,
+          });
+        }, POST_SIGKILL_SETTLE_MS);
+        safetyTimer.unref?.();
+      }, killGraceMs);
+      killTimer.unref?.();
+    };
+
+    if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null;
+        timedOut = true;
+        terminateChild();
+      }, timeoutMs);
+    }
+
+    /**
+     * @param {"stdout" | "stderr"} streamName
+     * @param {Buffer[]} chunks
+     * @param {Buffer | string} rawChunk
+     * @param {number} currentBytes
+     * @returns {number}
+     */
+    const appendChunk = (streamName, chunks, rawChunk, currentBytes) => {
+      if (maxBufferStream || settled) return currentBytes;
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (currentBytes + buf.length > maxBuffer) {
+        const remaining = maxBuffer - currentBytes;
+        if (remaining > 0) {
+          chunks.push(buf.subarray(0, remaining));
+          currentBytes += remaining;
+        }
+        maxBufferStream = streamName;
+        terminateChild();
+        return currentBytes;
+      }
+      chunks.push(buf);
+      return currentBytes + buf.length;
+    };
+
+    child.stdout?.on("data", (chunk) => {
+      stdoutBytes = appendChunk("stdout", stdoutChunks, chunk, stdoutBytes);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderrBytes = appendChunk("stderr", stderrChunks, chunk, stderrBytes);
+    });
+
+    child.on("error", (err) => {
+      settle({
+        status: null,
+        stdout: decodedStdout(),
+        stderr: decodedStderr(),
+        error: err.message ?? String(err),
+        timedOut: false,
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      const stdout = decodedStdout();
+      const stderr = decodedStderr();
+      if (timedOut) {
+        settle({
+          status: null,
+          stdout,
+          stderr,
+          error: `Command timed out after ${timeoutMs}ms (ETIMEDOUT)`,
+          timedOut: true,
+        });
+        return;
+      }
+      if (maxBufferStream) {
+        settle({
+          status: null,
+          stdout,
+          stderr,
+          error: `Command ${maxBufferStream} maxBuffer length exceeded (ERR_CHILD_PROCESS_STDIO_MAXBUFFER)`,
+          timedOut: false,
+        });
+        return;
+      }
+      if (typeof code === "number" && !signal) {
+        settle({ status: code, stdout, stderr, error: null, timedOut: false });
+        return;
+      }
+      settle({
+        status: typeof code === "number" ? code : null,
+        stdout,
+        stderr,
+        error: signal ? `Command terminated with signal ${signal}` : "Command terminated unexpectedly",
+        timedOut: false,
+      });
+    });
   });
 }

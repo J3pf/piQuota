@@ -12,7 +12,7 @@
  * `agy --print /usage`, which reports the same account buckets for free.
  */
 
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -41,7 +41,6 @@ function text(value) {
  */
 function isExecutableFile(path, platform) {
   try {
-    if (!existsSync(path)) return false;
     const stats = statSync(path);
     if (!stats.isFile()) return false;
     return platform === "win32" || (stats.mode & 0o111) !== 0;

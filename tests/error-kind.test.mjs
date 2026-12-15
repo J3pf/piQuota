@@ -27,8 +27,11 @@ test("errorKind: token-expired messages classify as 'expired', not 'auth'", () =
   assert.equal(errorKind("Claude Code token expired or rejected; run `claude` once to refresh it"), "expired");
   assert.equal(errorKind("Codex token expired or rejected; use any Codex model in Pi to refresh it"), "expired");
   assert.equal(errorKind("Antigravity token rejected; run /login antigravity in Pi"), "expired");
-  assert.equal(errorKind("token 5m"), "expired");
+  assert.equal(errorKind("token -5m"), "expired");
+  assert.equal(errorKind("token 5m"), "unknown", "positive token lifetime must not classify as expired");
+  assert.equal(errorKind("token 45m"), "unknown", "positive token lifetime must not classify as expired");
   assert.equal(errorKind("token EXPIRED"), "expired");
+  assert.equal(errorKind("OpenRouter API key expired"), "expired");
 });
 
 test("errorKind: auth-shaped 401/403 messages classify as 'auth'", () => {
@@ -118,12 +121,20 @@ test("isAuthFailure recognizes OpenCode Zen rejection and API key expiry pattern
   for (const message of [
     "OpenCode credential rejected by OpenCode Zen",
     "credential rejected by zen; reconnect OpenCode in Pi",
+    "credential rejected by zen",
     "reconnect OpenCode in Pi to continue",
     "OpenRouter API key expired",
+    "access token refresh failed",
+    "access token unusable",
+    "access token is missing",
   ]) {
     assert.equal(isAuthFailure(message), true, `expected auth failure: ${message}`);
     assert.equal(isTransientError(`${message} (socket closed)`), false, `auth failure must supersede transient: ${message}`);
   }
   assert.equal(errorKind("credential rejected by OpenCode Zen"), "expired");
+  assert.equal(errorKind("credential rejected by zen"), "expired");
   assert.equal(errorKind("reconnect OpenCode in Pi"), "expired");
+  assert.equal(errorKind("access token refresh failed"), "auth");
+  assert.equal(errorKind("access token unusable"), "auth");
+  assert.equal(errorKind("access token is missing"), "missing");
 });

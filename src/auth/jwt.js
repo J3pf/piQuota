@@ -14,15 +14,29 @@
 export function decodeJwtPayload(token) {
   if (typeof token !== "string") return null;
   const parts = token.split(".");
-  if (parts.length < 2) return null;
+  if (parts.length !== 3 || !parts[0] || !parts[1]) return null;
   try {
     const padded = parts[1] + "=".repeat((4 - (parts[1].length % 4)) % 4);
     const json = Buffer.from(padded, "base64url").toString("utf8");
     const parsed = JSON.parse(json);
-    return parsed && typeof parsed === "object" ? parsed : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Accept either a raw JWT string or an already-decoded payload object so callers
+ * reading multiple claims only decode each token once.
+ *
+ * @param {string | Record<string, unknown> | null | undefined} tokenOrPayload
+ * @returns {Record<string, unknown> | null}
+ */
+function resolvePayload(tokenOrPayload) {
+  if (tokenOrPayload && typeof tokenOrPayload === "object" && !Array.isArray(tokenOrPayload)) {
+    return /** @type {Record<string, unknown>} */ (tokenOrPayload);
+  }
+  return typeof tokenOrPayload === "string" ? decodeJwtPayload(tokenOrPayload) : null;
 }
 
 /**
@@ -48,37 +62,37 @@ const OPENAI_AUTH_CLAIM = "https://api.openai.com/auth";
 const OPENAI_PROFILE_CLAIM = "https://api.openai.com/profile";
 
 /**
- * @param {string} token
+ * @param {string | Record<string, unknown> | null | undefined} tokenOrPayload
  * @returns {string | null}
  */
-export function extractChatGptAccountId(token) {
-  const value = readPath(decodeJwtPayload(token), [OPENAI_AUTH_CLAIM, "chatgpt_account_id"]);
+export function extractChatGptAccountId(tokenOrPayload) {
+  const value = readPath(resolvePayload(tokenOrPayload), [OPENAI_AUTH_CLAIM, "chatgpt_account_id"]);
   return typeof value === "string" && value ? value : null;
 }
 
 /**
- * @param {string} token
+ * @param {string | Record<string, unknown> | null | undefined} tokenOrPayload
  * @returns {string | null}
  */
-export function extractChatGptPlanType(token) {
-  const value = readPath(decodeJwtPayload(token), [OPENAI_AUTH_CLAIM, "chatgpt_plan_type"]);
+export function extractChatGptPlanType(tokenOrPayload) {
+  const value = readPath(resolvePayload(tokenOrPayload), [OPENAI_AUTH_CLAIM, "chatgpt_plan_type"]);
   return typeof value === "string" && value ? value : null;
 }
 
 /**
- * @param {string} token
+ * @param {string | Record<string, unknown> | null | undefined} tokenOrPayload
  * @returns {string | null}
  */
-export function extractEmail(token) {
-  const value = readPath(decodeJwtPayload(token), [OPENAI_PROFILE_CLAIM, "email"]);
+export function extractEmail(tokenOrPayload) {
+  const value = readPath(resolvePayload(tokenOrPayload), [OPENAI_PROFILE_CLAIM, "email"]);
   return typeof value === "string" && value ? value : null;
 }
 
 /**
- * @param {string} token
+ * @param {string | Record<string, unknown> | null | undefined} tokenOrPayload
  * @returns {number | null} Expiry as epoch milliseconds.
  */
-export function extractExpiresAtMs(token) {
-  const value = readPath(decodeJwtPayload(token), ["exp"]);
+export function extractExpiresAtMs(tokenOrPayload) {
+  const value = readPath(resolvePayload(tokenOrPayload), ["exp"]);
   return typeof value === "number" && Number.isFinite(value) ? value * 1000 : null;
 }

@@ -6,6 +6,8 @@
  */
 
 const DEFAULT_TIMEOUT_MS = 15000;
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const MAX_OK_BODY_BYTES = 2 * 1024 * 1024;
 
 /**
  * Redact credential-looking substrings from arbitrary text before it can reach
@@ -16,7 +18,9 @@ const DEFAULT_TIMEOUT_MS = 15000;
  */
 export function redact(value) {
   let text = typeof value === "string" ? value : String(value ?? "");
-  text = text.replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "<email>");
+  if (text.includes("@")) {
+    text = text.replace(/(?<![\w.+-])[\w.+-]+@(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}/g, "<email>");
+  }
   text = text.replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,}\b/g, "<jwt>");
   text = text.replace(/\b(sk-[A-Za-z0-9_-]{6})[A-Za-z0-9_-]+/g, "$1<redacted>");
   text = text.replace(/\b(gh[pousr]_)[A-Za-z0-9_]+/g, "$1<redacted>");
@@ -30,6 +34,78 @@ export function redact(value) {
   text = text.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1<redacted>");
   text = text.replace(/\b((?:__Host-console_session|auth)=)[^;\s]+/gi, "$1<redacted>");
   return text;
+}
+
+/**
+ * Cancel an unread response body so underlying HTTP keep-alive connections can
+ * be returned to the pool instead of leaking sockets.
+ *
+ * @param {Response | { body?: { cancel?: () => Promise<unknown> } | null }} response
+ */
+function cancelResponseBody(response) {
+  try {
+    const promise = response?.body?.cancel?.();
+    if (promise && typeof promise.catch === "function") {
+      promise.catch(() => {});
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+/**
+ * Read a response body up to `maxBytes` UTF-8 bytes without buffering an
+ * unbounded payload into memory.
+ *
+ * @param {Response | { body?: ReadableStream<Uint8Array> | null, text: () => Promise<string> }} response
+ * @param {number} maxBytes
+ * @returns {Promise<{ text: string, truncated: boolean }>}
+ */
+async function readBoundedText(response, maxBytes) {
+  const body = response?.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    let totalBytes = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            totalBytes += remaining;
+          }
+          truncated = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be released or closed.
+      }
+    }
+    const text = totalBytes > 0 ? Buffer.concat(chunks, totalBytes).toString("utf-8") : "";
+    return { text, truncated };
+  }
+
+  const raw = await response.text();
+  if (Buffer.byteLength(raw, "utf-8") > maxBytes) {
+    return {
+      text: Buffer.from(raw, "utf-8").subarray(0, maxBytes).toString("utf-8"),
+      truncated: true,
+    };
+  }
+  return { text: raw, truncated: false };
 }
 
 /**
@@ -71,6 +147,7 @@ export async function requestJson(url, options = {}) {
     });
 
     if (response.status === 401 || response.status === 403) {
+      cancelResponseBody(response);
       return {
         ok: false,
         status: response.status,
@@ -80,6 +157,7 @@ export async function requestJson(url, options = {}) {
     }
 
     if (response.status === 429) {
+      cancelResponseBody(response);
       const rawHeader = response.headers?.get?.("retry-after")?.trim();
       let retrySec = null;
       if (rawHeader) {
@@ -104,7 +182,7 @@ export async function requestJson(url, options = {}) {
     if (!response.ok) {
       let detail = "";
       try {
-        const rawBody = await response.text();
+        const { text: rawBody } = await readBoundedText(response, MAX_ERROR_BODY_BYTES);
         detail = redact(rawBody).replace(/\s+/g, " ").trim().slice(0, 200);
       } catch {
         // Body is optional: the status alone is enough to report the failure.
@@ -118,7 +196,14 @@ export async function requestJson(url, options = {}) {
       };
     }
 
-    const raw = await response.text();
+    const { text: raw, truncated } = await readBoundedText(response, MAX_OK_BODY_BYTES);
+    if (truncated) {
+      return {
+        ok: false,
+        status: response.status,
+        error: "response body exceeded size limit",
+      };
+    }
     if (raw.trim() === "") {
       return { ok: true, status: response.status, body: null };
     }
@@ -128,7 +213,7 @@ export async function requestJson(url, options = {}) {
       return {
         ok: false,
         status: response.status,
-        text: redact(raw),
+        text: redact(raw.slice(0, MAX_ERROR_BODY_BYTES)),
         error: "response was not valid JSON",
       };
     }
@@ -140,10 +225,11 @@ export async function requestJson(url, options = {}) {
     const detail = causeCode && typeof causeCode === "string" && !message.includes(causeCode)
       ? `${message}: ${causeCode}`
       : message;
+    const isTimeout = controller.signal.aborted || name === "AbortError" || name === "TimeoutError";
     return {
       ok: false,
       status: 0,
-      error: name === "AbortError" ? `timed out after ${timeoutMs}ms` : redact(detail),
+      error: isTimeout ? `timed out after ${timeoutMs}ms` : redact(detail),
     };
   } finally {
     clearTimeout(timeout);

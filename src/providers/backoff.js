@@ -11,37 +11,116 @@
  * layer then republishes the previous good snapshot, so the card survives.
  */
 
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+
+import { writeFileAtomically } from "../fs-utils.js";
 
 const DEFAULT_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
 
 /** @type {Map<string, { mtimeMs: number, ctimeMs: number, ino: number, size: number, state: Record<string, number> }>} */
-const backoffMemCache = new Map();
+const backoffFileMemCache = new Map();
+
+/** @type {Map<string, { mtimeMs: number, ctimeMs: number, ino: number, size: number, entry: { key: string, untilMs: number } | null }>} */
+const backoffKeyMemCache = new Map();
 
 /**
- * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
- * @returns {string}
+ * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
+ * @returns {string | null}
  */
-export function resolveBackoffPath(options = {}) {
-  if (options.path) return options.path;
-  const env = options.env ?? process.env;
-  const cacheHome = options.home ? join(options.home, ".cache") : (env.XDG_CACHE_HOME || join(homedir(), ".cache"));
-  return join(cacheHome, "pi-quota", "backoff.json");
+function explicitBackoffPath(options = {}) {
+  return options.path ?? options.backoffPath ?? null;
 }
 
 /**
- * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @returns {string}
+ */
+function resolveCacheDir(options = {}) {
+  const env = options.env ?? process.env;
+  const cacheHome = options.home ? join(options.home, ".cache") : (env.XDG_CACHE_HOME || join(homedir(), ".cache"));
+  return join(cacheHome, "pi-quota");
+}
+
+/**
+ * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
+ * @returns {string}
+ */
+export function resolveBackoffPath(options = {}) {
+  const explicit = explicitBackoffPath(options);
+  if (explicit) return explicit;
+  return join(resolveCacheDir(options), "backoff.json");
+}
+
+/**
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @returns {string}
+ */
+export function resolveBackoffDir(options = {}) {
+  return join(resolveCacheDir(options), "backoff");
+}
+
+/**
+ * Build a source-scoped backoff key (`${family}:${sourceKind}`) when `sourceKind`
+ * is present, or bare `family` otherwise.
+ *
+ * @param {string} family
+ * @param {string | null | undefined} [sourceKind]
+ * @returns {string}
+ */
+export function backoffKey(family, sourceKind) {
+  return typeof sourceKind === "string" && sourceKind.trim() !== "" ? `${family}:${sourceKind.trim()}` : family;
+}
+
+/**
+ * @param {string} key
+ * @returns {string}
+ */
+function safeKeyFilename(key) {
+  let encoded = String(key).replace(/[^a-zA-Z0-9._-]/g, (ch) =>
+    `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
+  );
+  if (encoded === "" || encoded.startsWith(".")) {
+    encoded = encoded.replace(/^\.+/, (dots) => "%2E".repeat(dots.length)) || "_";
+  }
+  return `${encoded}.json`;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function finiteUntilMs(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * @param {unknown} parsed
  * @returns {Record<string, number>}
  */
-export function readBackoff(options = {}) {
-  const path = resolveBackoffPath(options);
+function sanitizeBackoffMap(parsed) {
+  /** @type {Record<string, number>} */
+  const clean = {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return clean;
+  for (const [key, value] of Object.entries(parsed)) {
+    const untilMs = finiteUntilMs(value);
+    if (untilMs !== null) clean[key] = untilMs;
+  }
+  return clean;
+}
+
+/**
+ * Read a single-file backoff map (either explicit `path` or legacy `backoff.json`).
+ *
+ * @param {string} filePath
+ * @returns {Record<string, number>}
+ */
+function readBackoffFile(filePath) {
   try {
-    const stat = statSync(path);
-    const cached = backoffMemCache.get(path);
+    const stat = statSync(filePath);
+    const cached = backoffFileMemCache.get(filePath);
     if (
       cached &&
       cached.mtimeMs === stat.mtimeMs &&
@@ -51,9 +130,9 @@ export function readBackoff(options = {}) {
     ) {
       return { ...cached.state };
     }
-    const parsed = JSON.parse(readFileSync(path, "utf-8"));
-    const state = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    backoffMemCache.set(path, {
+    const parsed = JSON.parse(readFileSync(filePath, { encoding: "utf-8", flag: "r" }));
+    const state = sanitizeBackoffMap(parsed);
+    backoffFileMemCache.set(filePath, {
       mtimeMs: stat.mtimeMs,
       ctimeMs: stat.ctimeMs,
       ino: stat.ino,
@@ -62,31 +141,22 @@ export function readBackoff(options = {}) {
     });
     return state;
   } catch {
-    backoffMemCache.delete(path);
+    backoffFileMemCache.delete(filePath);
     return {};
   }
 }
 
 /**
+ * @param {string} filePath
  * @param {Record<string, number>} state
- * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
  * @returns {boolean}
  */
-function writeBackoff(state, options = {}) {
-  const path = resolveBackoffPath(options);
-  const temporary = `${path}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
+function writeBackoffFile(filePath, state) {
   try {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    writeFileAtomically(filePath, JSON.stringify(state), { mode: 0o600, dirMode: 0o700 });
     try {
-      chmodSync(temporary, 0o600);
-    } catch {
-      // Best-effort in environments where chmod is not supported.
-    }
-    renameSync(temporary, path);
-    try {
-      const stat = statSync(path);
-      backoffMemCache.set(path, {
+      const stat = statSync(filePath);
+      backoffFileMemCache.set(filePath, {
         mtimeMs: stat.mtimeMs,
         ctimeMs: stat.ctimeMs,
         ino: stat.ino,
@@ -94,26 +164,129 @@ function writeBackoff(state, options = {}) {
         state: { ...state },
       });
     } catch {
-      backoffMemCache.delete(path);
+      backoffFileMemCache.delete(filePath);
     }
     return true;
   } catch {
-    backoffMemCache.delete(path);
-    try {
-      rmSync(temporary, { force: true });
-    } catch {}
+    backoffFileMemCache.delete(filePath);
     return false;
   }
 }
 
 /**
+ * Read one per-key backoff file from `<cacheDir>/backoff/<safeKey>.json`.
+ *
+ * @param {string} filePath
+ * @returns {{ key: string, untilMs: number } | null}
+ */
+function readBackoffKeyFile(filePath) {
+  try {
+    const stat = statSync(filePath);
+    const cached = backoffKeyMemCache.get(filePath);
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size
+    ) {
+      return cached.entry ? { ...cached.entry } : null;
+    }
+    const parsed = JSON.parse(readFileSync(filePath, { encoding: "utf-8", flag: "r" }));
+    const untilMs = finiteUntilMs(parsed?.untilMs);
+    const key = typeof parsed?.key === "string" && parsed.key ? parsed.key : null;
+    const entry = key && untilMs !== null ? { key, untilMs } : null;
+    backoffKeyMemCache.set(filePath, {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      ino: stat.ino,
+      size: stat.size,
+      entry: entry ? { ...entry } : null,
+    });
+    return entry;
+  } catch {
+    backoffKeyMemCache.delete(filePath);
+    return null;
+  }
+}
+
+/**
+ * @param {string} filePath
+ * @param {string} key
+ * @param {number} untilMs
+ * @returns {boolean}
+ */
+function writeBackoffKeyFile(filePath, key, untilMs) {
+  try {
+    writeFileAtomically(filePath, JSON.stringify({ key, untilMs }), { mode: 0o600, dirMode: 0o700 });
+    try {
+      const stat = statSync(filePath);
+      backoffKeyMemCache.set(filePath, {
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        ino: stat.ino,
+        size: stat.size,
+        entry: { key, untilMs },
+      });
+    } catch {
+      backoffKeyMemCache.delete(filePath);
+    }
+    return true;
+  } catch {
+    backoffKeyMemCache.delete(filePath);
+    return false;
+  }
+}
+
+/**
+ * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
+ * @returns {Record<string, number>}
+ */
+export function readBackoff(options = {}) {
+  const explicit = explicitBackoffPath(options);
+  if (explicit) {
+    return readBackoffFile(explicit);
+  }
+
+  // Merge legacy monolithic backoff.json (read-only) with per-key files;
+  // per-key files take precedence over legacy entries for the same key.
+  const state = readBackoffFile(resolveBackoffPath(options));
+  const dir = resolveBackoffDir(options);
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return state;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const entry = readBackoffKeyFile(join(dir, name));
+    if (entry) state[entry.key] = entry.untilMs;
+  }
+  return state;
+}
+
+/**
  * @param {string} family
- * @param {{ now?: number, env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
+ * @param {{ now?: number, env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
  * @returns {{ active: boolean, untilMs: number | null, secondsLeft: number | null }}
  */
 export function backoffState(family, options = {}) {
-  const now = options.now ?? Date.now();
-  const untilMs = readBackoff(options)[family] ?? null;
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
+  const explicit = explicitBackoffPath(options);
+  let rawUntil = null;
+  if (explicit) {
+    rawUntil = readBackoffFile(explicit)[family] ?? null;
+  } else {
+    const keyPath = join(resolveBackoffDir(options), safeKeyFilename(family));
+    const perKey = readBackoffKeyFile(keyPath);
+    if (perKey) {
+      rawUntil = perKey.untilMs;
+    } else {
+      rawUntil = readBackoffFile(resolveBackoffPath(options))[family] ?? null;
+    }
+  }
+  const untilMs = finiteUntilMs(rawUntil);
   if (untilMs === null || untilMs <= now) {
     return { active: false, untilMs, secondsLeft: null };
   }
@@ -121,35 +294,73 @@ export function backoffState(family, options = {}) {
 }
 
 /**
- * Record a throttle for a family.
+ * Record a throttle for a key (source-scoped `${family}:${sourceKind}` or bare `family`).
  *
  * @param {string} family
- * @param {{ retryAfterSec?: number | null, now?: number, env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
+ * @param {{ retryAfterSec?: number | null, now?: number, env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
  * @returns {{ untilMs: number, seconds: number }}
  */
 export function recordBackoff(family, options = {}) {
-  const now = options.now ?? Date.now();
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
   const retryAfterMs =
-    typeof options.retryAfterSec === "number" && options.retryAfterSec > 0
+    typeof options.retryAfterSec === "number" && Number.isFinite(options.retryAfterSec) && options.retryAfterSec > 0
       ? options.retryAfterSec * 1000
       : DEFAULT_BACKOFF_MS;
   const duration = Math.min(Math.max(retryAfterMs, DEFAULT_BACKOFF_MS), MAX_BACKOFF_MS);
-  const state = readBackoff(options);
-  state[family] = now + duration;
-  writeBackoff(state, options);
-  return { untilMs: state[family], seconds: Math.round(duration / 1000) };
+  const untilMs = now + duration;
+
+  const explicit = explicitBackoffPath(options);
+  if (explicit) {
+    const state = readBackoffFile(explicit);
+    state[family] = untilMs;
+    writeBackoffFile(explicit, state);
+  } else {
+    const keyPath = join(resolveBackoffDir(options), safeKeyFilename(family));
+    writeBackoffKeyFile(keyPath, family, untilMs);
+  }
+  return { untilMs, seconds: Math.round(duration / 1000) };
 }
 
 /**
  * @param {string} family
- * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
  * @returns {boolean}
  */
 export function clearBackoff(family, options = {}) {
-  const state = readBackoff(options);
-  if (!(family in state)) return false;
-  delete state[family];
-  return writeBackoff(state, options);
+  const explicit = explicitBackoffPath(options);
+  if (explicit) {
+    const state = readBackoffFile(explicit);
+    if (!(family in state)) return false;
+    delete state[family];
+    return writeBackoffFile(explicit, state);
+  }
+
+  let removed = false;
+  const keyPath = join(resolveBackoffDir(options), safeKeyFilename(family));
+  try {
+    statSync(keyPath);
+    rmSync(keyPath, { force: true });
+    backoffKeyMemCache.delete(keyPath);
+    removed = true;
+  } catch {
+    backoffKeyMemCache.delete(keyPath);
+  }
+
+  const legacyPath = resolveBackoffPath(options);
+  const legacyState = readBackoffFile(legacyPath);
+  if (family in legacyState) {
+    delete legacyState[family];
+    if (Object.keys(legacyState).length === 0) {
+      try {
+        rmSync(legacyPath, { force: true });
+      } catch {}
+      backoffFileMemCache.delete(legacyPath);
+    } else {
+      writeBackoffFile(legacyPath, legacyState);
+    }
+    removed = true;
+  }
+  return removed;
 }
 
 /**
@@ -173,7 +384,7 @@ export function isThrottled(error) {
 export function isAuthFailure(error) {
   if (!error || typeof error !== "string") return false;
   if (isThrottled(error)) return false;
-  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|API key rejected|API key expired|rejected by .* zen|reconnect OpenCode in Pi|not signed in|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
+  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|API key rejected|API key expired|rejected by .*zen|rejected; run \/login|reconnect OpenCode in Pi|not signed in|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
 }
 
 /**
