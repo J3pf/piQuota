@@ -6,11 +6,78 @@
  * and the key has credit-read permissions).
  */
 
+import { createHash } from "node:crypto";
+
 import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, stringValue } from "../model.js";
 import { requestJson } from "../http.js";
 
 const KEY_URL = "https://openrouter.ai/api/v1/key";
 const CREDITS_URL = "https://openrouter.ai/api/v1/credits";
+const MAX_KEY_META_ENTRIES = 64;
+
+/** @type {Map<string, { hasLimit?: boolean, creditsForbidden?: boolean }>} */
+const defaultKeyMetaCache = new Map();
+
+/** @type {WeakMap<Function, Map<string, { hasLimit?: boolean, creditsForbidden?: boolean }>>} */
+const scopedKeyMetaCaches = new WeakMap();
+
+/**
+ * @param {typeof fetch | undefined} fetchFn
+ * @returns {Map<string, { hasLimit?: boolean, creditsForbidden?: boolean }>}
+ */
+function keyMetaCacheFor(fetchFn) {
+  if (!fetchFn || fetchFn === fetch) return defaultKeyMetaCache;
+  let scoped = scopedKeyMetaCaches.get(fetchFn);
+  if (!scoped) {
+    scoped = new Map();
+    scopedKeyMetaCaches.set(fetchFn, scoped);
+  }
+  return scoped;
+}
+
+/**
+ * Clear the in-memory OpenRouter per-key capability cache.
+ *
+ * @param {typeof fetch} [fetchFn]
+ */
+export function clearOpenRouterCache(fetchFn) {
+  if (fetchFn && fetchFn !== fetch) {
+    scopedKeyMetaCaches.delete(fetchFn);
+    return;
+  }
+  defaultKeyMetaCache.clear();
+}
+
+/**
+ * Parse OpenRouter's `limit_reset` field (`"daily"`, `"weekly"`, `"monthly"`,
+ * or an explicit ISO/epoch reset timestamp) into canonical reset and window
+ * semantics.
+ *
+ * @param {string | null} limitReset
+ * @param {number} now
+ * @returns {{ resetsAt: string | null, windowSeconds: number | null, labelSuffix: string | null }}
+ */
+function parseLimitReset(limitReset, now) {
+  if (!limitReset) return { resetsAt: null, windowSeconds: null, labelSuffix: null };
+  const normalized = limitReset.trim().toLowerCase();
+  const d = new Date(now);
+  if (normalized === "daily") {
+    const next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+    return { resetsAt: next.toISOString(), windowSeconds: 86_400, labelSuffix: "daily" };
+  }
+  if (normalized === "weekly") {
+    // Next Monday 00:00:00 UTC.
+    const daysUntilMonday = ((8 - d.getUTCDay()) % 7) || 7;
+    const next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + daysUntilMonday));
+    return { resetsAt: next.toISOString(), windowSeconds: 7 * 86_400, labelSuffix: "weekly" };
+  }
+  if (normalized === "monthly") {
+    const next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+    return { resetsAt: next.toISOString(), windowSeconds: 30 * 86_400, labelSuffix: "monthly" };
+  }
+  const explicit = parseReset(limitReset, now);
+  return { resetsAt: explicit.resetsAt, windowSeconds: null, labelSuffix: null };
+}
 
 /**
  * @param {unknown} value
@@ -58,11 +125,35 @@ export async function fetchQuota(credential, options = {}) {
   }
 
   const headers = { Authorization: `Bearer ${token}` };
-  const keyResp = await requestJson(KEY_URL, {
-    headers,
-    fetchFn: options.fetchFn,
-    timeoutMs: options.timeoutMs,
-  });
+  const metaCache = keyMetaCacheFor(options.fetchFn);
+  const metaKey = createHash("sha256").update(token).digest("hex");
+  const cachedMeta = metaCache.get(metaKey);
+  const skipParallelCredits = cachedMeta?.hasLimit === true || cachedMeta?.creditsForbidden === true;
+
+  let keyResp;
+  /** @type {import("../http.js").HttpResult | null} */
+  let creditsResp = null;
+
+  if (skipParallelCredits) {
+    keyResp = await requestJson(KEY_URL, {
+      headers,
+      fetchFn: options.fetchFn,
+      timeoutMs: options.timeoutMs,
+    });
+  } else {
+    [keyResp, creditsResp] = await Promise.all([
+      requestJson(KEY_URL, {
+        headers,
+        fetchFn: options.fetchFn,
+        timeoutMs: options.timeoutMs,
+      }),
+      requestJson(CREDITS_URL, {
+        headers,
+        fetchFn: options.fetchFn,
+        timeoutMs: options.timeoutMs,
+      }),
+    ]);
+  }
 
   if (!keyResp.ok) {
     const error = keyResp.authError
@@ -83,31 +174,45 @@ export async function fetchQuota(credential, options = {}) {
   const keyLabel = stringValue(data.label);
   const limitReset = stringValue(data.limit_reset);
 
+  const nextMeta = { ...(cachedMeta ?? {}) };
+
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
 
   if (limit !== null && limit > 0) {
+    nextMeta.hasLimit = true;
     const usedAmount = limitRemaining !== null ? Math.max(0, limit - limitRemaining) : (usage ?? 0);
     const usedPct = clampPercent((usedAmount / limit) * 100);
-    const resets = limitReset ? parseReset(limitReset, now) : { resetsAt: null, resetsInSec: null };
+    const resets = parseLimitReset(limitReset, now);
     windows.push(
       buildWindow({
-        id: "5h",
-        label: "Key limit",
+        id: "limit",
+        label: resets.labelSuffix ? `Key limit (${resets.labelSuffix})` : "Key limit",
         usedPercent: usedPct,
         resetsAt: resets.resetsAt,
+        windowSeconds: resets.windowSeconds,
         note: `${usd(usedAmount)} / ${usd(limit)}`,
         now,
       }),
     );
   } else {
-    // When no per-key limit is set, try reading account-level credits.
-    const creditsResp = await requestJson(CREDITS_URL, {
-      headers,
-      fetchFn: options.fetchFn,
-      timeoutMs: options.timeoutMs,
-    });
-    const creditsData = creditsResp.ok ? record(record(creditsResp.body)?.data) : null;
+    nextMeta.hasLimit = false;
+    // If we previously skipped `/credits` because a limit was cached, fetch it now
+    // unless `/credits` is already memoized as 403 Forbidden for this key.
+    if (!creditsResp && nextMeta.creditsForbidden !== true) {
+      creditsResp = await requestJson(CREDITS_URL, {
+        headers,
+        fetchFn: options.fetchFn,
+        timeoutMs: options.timeoutMs,
+      });
+    }
+    if (creditsResp?.status === 403) {
+      nextMeta.creditsForbidden = true;
+    } else if (creditsResp?.ok) {
+      nextMeta.creditsForbidden = false;
+    }
+
+    const creditsData = creditsResp?.ok ? record(record(creditsResp.body)?.data) : null;
     const totalCredits = creditsData ? finiteNumber(creditsData.total_credits) : null;
     const totalUsage = creditsData ? finiteNumber(creditsData.total_usage) : null;
 
@@ -115,14 +220,25 @@ export async function fetchQuota(credential, options = {}) {
       const usedPct = clampPercent((totalUsage / totalCredits) * 100);
       windows.push(
         buildWindow({
-          id: "5h",
+          id: "credits",
           label: "Credits",
           usedPercent: usedPct,
           note: `${usd(totalUsage)} / ${usd(totalCredits)}`,
           now,
         }),
       );
-    } else if (usageMonthly !== null || usage !== null || usageDaily !== null) {
+    } else if (totalCredits !== null && totalCredits === 0 && totalUsage !== null) {
+      windows.push(
+        buildWindow({
+          id: "credits",
+          label: "Credits",
+          usedPercent: null,
+          remainingPercent: null,
+          note: `${usd(totalUsage)} / ${usd(totalCredits)}`,
+          now,
+        }),
+      );
+    } else if (usageMonthly !== null || usageWeekly !== null || usageDaily !== null || usage !== null) {
       const parts = [];
       if (usageDaily !== null) parts.push(`today ${usd(usageDaily)}`);
       if (usageWeekly !== null) parts.push(`7d ${usd(usageWeekly)}`);
@@ -130,15 +246,22 @@ export async function fetchQuota(credential, options = {}) {
       else if (usage !== null) parts.push(`total ${usd(usage)}`);
       windows.push(
         buildWindow({
-          id: "5h",
+          id: "spend",
           label: "Spend (no cap)",
-          usedPercent: 0,
+          usedPercent: null,
+          remainingPercent: null,
           note: parts.join(" · ") || "unlimited key",
           now,
         }),
       );
     }
   }
+
+  if (!metaCache.has(metaKey) && metaCache.size >= MAX_KEY_META_ENTRIES) {
+    const oldestKey = metaCache.keys().next().value;
+    if (oldestKey !== undefined) metaCache.delete(oldestKey);
+  }
+  metaCache.set(metaKey, nextMeta);
 
   if (windows.length === 0) {
     return degradedResult({

@@ -826,3 +826,210 @@ test("claude, codex, and antigravity stamp deterministic updatedAt from injected
   assert.equal(agyMissing.ok, false);
   assert.equal(agyMissing.updatedAt, expectedIso);
 });
+
+test("antigravity (P-H9 & L-M6): breaks host loop on 401, caches base only after quota succeeds, checks !access before !projectId, and disambiguates colliding shortGroup IDs", async () => {
+  // 1. Breaks host loop immediately on HTTP 401 (does not retry second host)
+  const hostsCalled401 = [];
+  const cred401 = {
+    provider: "antigravity",
+    family: "antigravity",
+    label: "Antigravity (Pi)",
+    source: "/tmp/auth.json",
+    identity: "agy401@example.com",
+    access: "ya29.dead",
+    expiresAtMs: NOW + 3_600_000,
+    projectId: "proj-1",
+    kind: "oauth",
+  };
+  const res401 = await fetchAntigravity(cred401, {
+    now: NOW,
+    fetchFn: async (url) => {
+      hostsCalled401.push(String(url));
+      return jsonResponse({}, { status: 401 });
+    },
+  });
+  assert.equal(res401.ok, false);
+  assert.equal(hostsCalled401.length, 1, "HTTP 401 must break host loop immediately");
+
+  // 2. Persists cached `base` only after retrieveUserQuotaSummary succeeds (not when only loadCodeAssist succeeded)
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-agy-base-cache-"));
+  const credBase = {
+    provider: "antigravity",
+    family: "antigravity",
+    label: "Antigravity (Pi)",
+    source: "/tmp/auth.json",
+    identity: "agybase@example.com",
+    access: "ya29.good",
+    expiresAtMs: NOW + 3_600_000,
+    projectId: null,
+    kind: "oauth",
+  };
+  const resBase = await fetchAntigravity(credBase, {
+    now: NOW,
+    home,
+    env: {},
+    fetchFn: async (url) => {
+      const u = String(url);
+      if (u.startsWith("https://daily-cloudcode-pa.googleapis.com") && u.includes("loadCodeAssist")) {
+        return jsonResponse({ cloudaicompanionProject: "proj-daily-found" });
+      }
+      if (u.startsWith("https://daily-cloudcode-pa.googleapis.com") && u.includes("retrieveUserQuotaSummary")) {
+        return jsonResponse({}, { status: 503 });
+      }
+      return jsonResponse({
+        groups: [
+          {
+            displayName: "Claude Models",
+            buckets: [{ bucketId: "claude-5h", window: "5h", remainingFraction: 0.9 }],
+          },
+          {
+            displayName: "GPT Models",
+            buckets: [{ bucketId: "gpt-5h", window: "5h", remainingFraction: 0.8 }],
+          },
+        ],
+      });
+    },
+  });
+  assert.equal(resBase.ok, true);
+  // Colliding shortGroup ("Claude/GPT" for both "Claude Models" and "GPT Models") produces unique IDs
+  assert.equal(resBase.windows.length, 2);
+  assert.equal(new Set(resBase.windows.map((w) => w.id)).size, 2, "colliding shortGroup IDs must be disambiguated");
+  assert.deepEqual(resBase.windows.map((w) => w.id), ["claude-models-5h", "gpt-models-5h"]);
+
+  // Verify persisted base is prod cloudcode-pa (where quota succeeded), NOT daily-cloudcode-pa
+  const cachePath = join(home, ".local", "state", "pi-quota", "antigravity-projects.json");
+  const cacheObj = JSON.parse(readFileSync(cachePath, "utf-8"));
+  const entry = Object.values(cacheObj)[0];
+  assert.equal(entry.projectId, "proj-daily-found");
+  assert.equal(entry.base, "https://cloudcode-pa.googleapis.com");
+
+  // 3. Checks !account.access before !projectId when refresh is disabled and no access token exists
+  const noAccessCred = {
+    provider: "antigravity",
+    family: "antigravity",
+    label: "Antigravity (Pi)",
+    source: "/tmp/auth.json",
+    identity: "noaccess@example.com",
+    refresh: "1//only-refresh",
+    projectId: null,
+    kind: "oauth",
+  };
+  const noAccessRes = await fetchAntigravity(noAccessCred, { now: NOW, refresh: false });
+  assert.equal(noAccessRes.ok, false);
+  assert.match(noAccessRes.error ?? "", /access token/i);
+  assert.equal((noAccessRes.error ?? "").includes("project id"), false);
+});
+
+test("openrouter (P-M4 & L-M5): parallel /key+/credits with 403 memoization, limit_reset semantics, semantic IDs, null % on uncapped/$0, and usage_weekly", async () => {
+  const credential = {
+    provider: "openrouter",
+    family: "openrouter",
+    label: "OpenRouter (Pi)",
+    source: "/tmp/auth.json",
+    identity: "or-user",
+    key: "sk-or-v1-MEMO_TEST_KEY",
+    kind: "api_key",
+  };
+
+  // 1. limit_reset ("daily", "weekly", "monthly") + semantic id "limit"
+  const fixedNow = Date.parse("2026-10-07T12:00:00.000Z"); // Wednesday
+  for (const [resetMode, expectedReset, expectedSec] of [
+    ["daily", "2026-10-08T00:00:00.000Z", 86_400],
+    ["weekly", "2026-10-12T00:00:00.000Z", 7 * 86_400],
+    ["monthly", "2026-11-01T00:00:00.000Z", 30 * 86_400],
+  ]) {
+    const res = await fetchOpenRouter(credential, {
+      now: fixedNow,
+      fetchFn: async () => jsonResponse({
+        data: { label: "k", limit: 10, limit_remaining: 7, limit_reset: resetMode, is_free_tier: false },
+      }),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.windows[0].id, "limit");
+    assert.equal(res.windows[0].resetsAt, expectedReset);
+    assert.equal(res.windows[0].windowSeconds, expectedSec);
+  }
+
+  // 2. Parallel /key + /credits on first call, and 403 memoization skips /credits on 2nd call
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let creditsCalls = 0;
+  const sharedFetch = async (url) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 15));
+    inFlight -= 1;
+    if (String(url).endsWith("/credits")) {
+      creditsCalls += 1;
+      return jsonResponse({}, { status: 403 });
+    }
+    return jsonResponse({ data: { limit: null, usage_weekly: 3.25, is_free_tier: false } });
+  };
+
+  const first = await fetchOpenRouter(credential, { now: NOW, fetchFn: sharedFetch });
+  assert.equal(first.ok, true);
+  assert.equal(maxInFlight, 2, "/key and /credits must run in parallel on initial uncached call");
+  assert.equal(creditsCalls, 1);
+  assert.equal(first.windows[0].id, "spend");
+  assert.equal(first.windows[0].usedPercent, null, "uncapped spend must have usedPercent: null");
+  assert.equal(first.windows[0].remainingPercent, null, "uncapped spend must have remainingPercent: null");
+  assert.equal(first.windows[0].note, "7d $3.25", "usage_weekly alone must be surfaced");
+
+  const second = await fetchOpenRouter(credential, { now: NOW, fetchFn: sharedFetch });
+  assert.equal(second.ok, true);
+  assert.equal(creditsCalls, 1, "memoized 403 must skip /credits on subsequent polls");
+
+  // 3. $0 funded credits balance emits semantic id "credits" with null percentages (not 100% remaining)
+  const zeroCredits = await fetchOpenRouter(credential, {
+    now: NOW,
+    fetchFn: async (url) => {
+      if (String(url).endsWith("/credits")) {
+        return jsonResponse({ data: { total_credits: 0, total_usage: 0 } });
+      }
+      return jsonResponse({ data: { limit: null, is_free_tier: true } });
+    },
+  });
+  assert.equal(zeroCredits.ok, true);
+  assert.equal(zeroCredits.windows[0].id, "credits");
+  assert.equal(zeroCredits.windows[0].usedPercent, null);
+  assert.equal(zeroCredits.windows[0].remainingPercent, null);
+  assert.equal(zeroCredits.windows[0].note, "$0.00 / $0.00");
+});
+
+test("codex & copilot (L-L1): codex skips reset_at:0; copilot rounds fractional usedCount and prefers quota_reset_date_utc", async () => {
+  // Codex reset_at === 0 falls back to reset_after_seconds
+  const codexRes = await fetchCodex(
+    { provider: "openai-codex", family: "codex", label: "Codex (Pi)", source: "/tmp/auth.json", identity: "u", access: "a.b.c", kind: "oauth" },
+    {
+      now: NOW,
+      fetchFn: async () => jsonResponse({
+        plan_type: "plus",
+        rate_limit: {
+          primary_window: { used_percent: 25, limit_window_seconds: 18000, reset_at: 0, reset_after_seconds: 5400 },
+        },
+      }),
+    },
+  );
+  assert.equal(codexRes.ok, true);
+  assert.equal(codexRes.windows[0].resetsInSec, 5400);
+  assert.equal(codexRes.windows[0].resetsAt, new Date(NOW + 5400 * 1000).toISOString());
+
+  // Copilot fractional usedCount rounding + prefers quota_reset_date_utc over quota_reset_date
+  const copilotRes = await fetchCopilot(
+    { provider: "github-copilot", family: "copilot", label: "GitHub Copilot (Pi)", source: "/tmp/auth.json", identity: "u", refresh: "ghu_FAKE", kind: "oauth" },
+    {
+      now: NOW,
+      fetchFn: async () => jsonResponse({
+        copilot_plan: "individual",
+        quota_reset_date: "2030-02-01",
+        quota_reset_date_utc: "2030-02-01T15:30:00.000Z",
+        quota_snapshots: {
+          premium_interactions: { entitlement: 300, remaining: 299.7, percent_remaining: 99.9, unlimited: false },
+        },
+      }),
+    },
+  );
+  assert.equal(copilotRes.ok, true);
+  assert.equal(copilotRes.windows[0].note, "0.3/300 requests");
+  assert.equal(copilotRes.windows[0].resetsAt, "2030-02-01T15:30:00.000Z");
+});

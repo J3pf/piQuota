@@ -19,13 +19,26 @@
 import { runCommandAsync as defaultRunCommand } from "../exec.js";
 import { redact } from "../http.js";
 import { degradedResult } from "../model.js";
-import { windowFromBucket } from "./antigravity.js";
+import { windowsFromQuotaGroups } from "./antigravity.js";
 
-export const AGY_USAGE_ARGS = ["--print", "/usage", "--output-format", "json", "--print-timeout", "30s"];
 /** Default watchdog timeout (fits inside Pi TUI's 30 s subprocess budget). */
 export const AGY_TIMEOUT_MS = 25_000;
 
-const AUTH_FAILURE = /not logged in|not signed in|unauthori[sz]ed|forbidden|401|403|login|sign in|consent/i;
+/**
+ * Build the `agy --print /usage` argument vector with `--print-timeout`
+ * derived from `timeoutMs` so the CLI's internal timeout matches our watchdog.
+ *
+ * @param {number} [timeoutMs]
+ * @returns {string[]}
+ */
+export function agyUsageArgs(timeoutMs = AGY_TIMEOUT_MS) {
+  const seconds = Math.max(1, Math.floor(timeoutMs / 1000));
+  return ["--print", "/usage", "--output-format", "json", "--print-timeout", `${seconds}s`];
+}
+
+export const AGY_USAGE_ARGS = agyUsageArgs(AGY_TIMEOUT_MS);
+
+const AUTH_FAILURE = /not logged in|not signed in|unauthori[sz]ed|forbidden|\b(?:401|403)\b|login|sign in|consent/i;
 
 /**
  * @param {unknown} value
@@ -68,7 +81,7 @@ function firstNumber(source, keys) {
  * @typedef {Object} AgyBucket
  * @property {string | null} id
  * @property {string} name
- * @property {string} window
+ * @property {string | null} window
  * @property {number} remainingFraction
  * @property {string | null} resetTime
  * @property {string | null} description
@@ -133,7 +146,7 @@ export function parseAgyUsage(text) {
       buckets.push({
         id: firstString(bucket, ["id", "bucketId"]),
         name: label,
-        window: firstString(bucket, ["window"]) ?? "unknown",
+        window: firstString(bucket, ["window"]),
         remainingFraction: Math.min(1, Math.max(0, remaining)),
         resetTime: firstString(bucket, ["reset_time", "resetTime"]),
         description: firstString(bucket, ["description"]),
@@ -155,27 +168,20 @@ export function parseAgyUsage(text) {
  * @returns {import("../model.js").QuotaWindow[]}
  */
 function windowsFromGroups(groups, now) {
-  const multiGroup = groups.length > 1;
-  /** @type {import("../model.js").QuotaWindow[]} */
-  const windows = [];
-  for (const group of groups) {
-    for (const bucket of group.buckets) {
-      const window = windowFromBucket(
-        {
-          bucketId: bucket.id,
-          displayName: bucket.name,
-          description: bucket.description,
-          window: bucket.window,
-          remainingFraction: bucket.remainingFraction,
-          resetTime: bucket.resetTime,
-        },
-        { groupName: group.name, multiGroup },
-        now,
-      );
-      if (window) windows.push(window);
-    }
-  }
-  return windows;
+  return windowsFromQuotaGroups(
+    groups.map((group) => ({
+      groupName: group.name,
+      buckets: group.buckets.map((bucket) => ({
+        bucketId: bucket.id,
+        displayName: bucket.name,
+        description: bucket.description,
+        window: bucket.window,
+        remainingFraction: bucket.remainingFraction,
+        resetTime: bucket.resetTime,
+      })),
+    })),
+    now,
+  );
 }
 
 /**
@@ -214,9 +220,10 @@ export async function fetchQuota(credential, options = {}) {
   };
   const run = options.runCommand ?? defaultRunCommand;
 
+  const args = agyUsageArgs(timeoutMs);
   let outcome;
   try {
-    outcome = await run(binary, AGY_USAGE_ARGS, { timeoutMs, env: options.env });
+    outcome = await run(binary, args, { timeoutMs, env: options.env });
   } catch (error) {
     return degradedResult({
       ...base,

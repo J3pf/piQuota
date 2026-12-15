@@ -4,17 +4,17 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createCipheriv, pbkdf2Sync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createCipheriv, createHash, pbkdf2Sync } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { findWorkspaceIds, htmlToText, parseGoDashboard, parseGoMeters, parsePercent, parseResetSeconds } from "../src/opencode/dashboard.js";
-import { decryptLinuxChromiumCookie, discoverCookieStores, findCookie, findCookiesInStore, firefoxRoots, readFirefoxCookies } from "../src/browser/cookies.js";
-import { extractWorkspaceIds, findRecentWorkspaceIds, pathOnly, readVisitedUrls } from "../src/browser/history.js";
-import { configPaths, fetchGoStatusApi, resolveCookie, toCookieHeader, writeSecretFile } from "../src/opencode/session.js";
+import { decryptLinuxChromiumCookie, discoverCookieStores, findCookie, findCookiesInStore, findCookiesInStoreAsync, firefoxRoots, parseFirefoxProfiles, readFirefoxCookies } from "../src/browser/cookies.js";
+import { extractWorkspaceIds, findRecentWorkspaceIds, findRecentWorkspaceIdsAsync, pathOnly, readVisitedUrls } from "../src/browser/history.js";
+import { configPaths, discoverWorkspaceId, fetchGoStatusApi, readGoPlan, resolveCookie, resolveCookieAsync, toCookieHeader, writeSecretFile } from "../src/opencode/session.js";
 import { authOpenCode } from "../src/cli/commands/auth.js";
 import { fetchQuota as fetchOpenCodeGo } from "../src/providers/opencode-go.js";
 import { isThrottled } from "../src/providers/backoff.js";
@@ -33,10 +33,10 @@ const SQLITE_SKIP = DatabaseSync ? false : "node:sqlite requires Node >= 22.5";
 
 const NOW = 1_800_000_000_000;
 
-function encryptChromiumCookie(value, { version, password }) {
+function encryptChromiumCookie(value, { version, password, host = ".opencode.ai", withDigest = version === "v11" }) {
   const key = pbkdf2Sync(password, "saltysalt", 1, 16, "sha1");
-  const plaintext = version === "v11"
-    ? Buffer.concat([Buffer.alloc(32, 0x53), Buffer.from(value, "ascii")])
+  const plaintext = withDigest
+    ? Buffer.concat([createHash("sha256").update(host).digest(), Buffer.from(value, "ascii")])
     : Buffer.from(value, "ascii");
   const cipher = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
   return Buffer.concat([Buffer.from(version), cipher.update(plaintext), cipher.final()]);
@@ -94,7 +94,7 @@ test("resolveCookie combines __Host-console_session and auth cookies when both a
   assert.equal(res.value, "__Host-console_session=session-val; auth=auth-token-val");
 });
 
-test("Linux Chromium discovery reports unreadable v11 stores and marks resolvable stores plaintext", { skip: SQLITE_SKIP }, () => {
+test("Linux Chromium discovery defers readability inspection and detects locked vs unlocked v11 stores on demand", { skip: SQLITE_SKIP }, () => {
   const home = mkdtempSync(join(tmpdir(), "pi-quota-linux-v11-"));
   const config = join(home, "xdg");
   const db = join(config, "chromium", "Default", "Network", "Cookies");
@@ -106,13 +106,36 @@ test("Linux Chromium discovery reports unreadable v11 stores and marks resolvabl
   );
   writer.close();
 
-  const options = { home, env: { XDG_CONFIG_HOME: config }, platform: "linux", secretTool: () => null };
-  const locked = discoverCookieStores(options).find((store) => store.path === db);
+  // Default discovery defers DB copy & Secret Service lookup (P-H8).
+  let secretToolCalls = 0;
+  const options = {
+    home,
+    env: { XDG_CONFIG_HOME: config },
+    platform: "linux",
+    secretTool: () => {
+      secretToolCalls += 1;
+      return null;
+    },
+  };
+  const deferred = discoverCookieStores(options).find((store) => store.path === db);
+  assert.equal(deferred.readability, "plaintext");
+  assert.equal(deferred.deferredInspection, true);
+  assert.equal(secretToolCalls, 0, "discoverCookieStores must not eagerly invoke secretTool");
+
+  // Deferred inspection marks the store encrypted when decryption fails in findCookiesInStore.
+  const lockedHits = findCookiesInStore(deferred, { host: "opencode.ai", names: ["auth"], secretTool: () => null });
+  assert.deepEqual(lockedHits, {});
+  assert.equal(deferred.readability, "encrypted");
+  assert.match(deferred.note ?? "", /Safe Storage/);
+
+  // Explicit inspectReadability also reports locked vs unlocked stores accurately.
+  const locked = discoverCookieStores({ ...options, inspectReadability: true }).find((store) => store.path === db);
   assert.equal(locked.readability, "encrypted");
-  assert.match(locked.note, /Safe Storage/);
+  assert.match(locked.note ?? "", /Safe Storage/);
 
   const available = discoverCookieStores({
     ...options,
+    inspectReadability: true,
     secretTool: () => "keyring-secret",
   }).find((store) => store.path === db);
   assert.equal(available.readability, "plaintext");
@@ -898,4 +921,346 @@ test("authOpenCode fails fast with actionable Node >= 22.5 guidance when node:sq
   assert.ok(elapsedMs < 2000, `must fail fast without polling (took ${elapsedMs}ms)`);
   assert.match(stderrText, /Node\.js >= 22\.5/);
   assert.match(stderrText, /piquota auth opencode --paste/);
+});
+
+test("L-H6: pre-v130 v11 printable cookie >32 bytes is not truncated; meta version >= 24 strips 32-byte prefix", { skip: SQLITE_SKIP }, () => {
+  const longJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig";
+  const preV130 = encryptChromiumCookie(longJwt, { version: "v11", password: "keyring-secret", withDigest: false });
+  assert.equal(
+    decryptLinuxChromiumCookie(preV130, { app: "chromium", host: ".opencode.ai", password: "keyring-secret" }),
+    longJwt,
+  );
+
+  // Even a printable 32-byte prefix is stripped when Chromium meta version >= 24 is present.
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-meta-v24-"));
+  try {
+    const db = join(dir, "Cookies");
+    const writer = new DatabaseSync(db);
+    writer.exec("create table meta (key text, value text)");
+    writer.prepare("insert into meta values (?, ?)").run("version", "24");
+    writer.exec("create table cookies (host_key text, name text, value text, encrypted_value blob, path text)");
+    const key = pbkdf2Sync("keyring-secret", "saltysalt", 1, 16, "sha1");
+    const cipher = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
+    const plaintext = Buffer.concat([Buffer.alloc(32, 0x41), Buffer.from("actual-session-token", "ascii")]);
+    const enc = Buffer.concat([Buffer.from("v11"), cipher.update(plaintext), cipher.final()]);
+    writer.prepare("insert into cookies values (?, ?, ?, ?, ?)").run(".opencode.ai", "auth", "", enc, "/");
+    writer.close();
+
+    const hit = findCookie({
+      host: "opencode.ai",
+      name: "auth",
+      stores: [{ browser: "chromium", path: db, profile: "linux:Chromium/Default", readability: "plaintext", app: "chromium" }],
+      secretTool: () => "keyring-secret",
+    });
+    assert.equal(hit.found, true);
+    assert.equal(hit.value, "actual-session-token");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P-H10: firefoxRoots deduplicates XDG_CONFIG_HOME, sorts default profiles first, and prioritizes Network/Cookies", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-ph10-"));
+  const usersRoot = join(home, "no-win");
+  try {
+    const ffRoot = join(home, ".config", "mozilla", "firefox");
+    const nonDefault = join(ffRoot, "aaa.secondary");
+    const defaultProf = join(ffRoot, "zzz.default-release");
+    mkdirSync(nonDefault, { recursive: true });
+    mkdirSync(defaultProf, { recursive: true });
+    writeFileSync(
+      join(ffRoot, "profiles.ini"),
+      "[Profile0]\nName=secondary\nIsRelative=1\nPath=aaa.secondary\nDefault=0\n\n" +
+        "[Profile1]\nName=default\nIsRelative=1\nPath=zzz.default-release\nDefault=1\n",
+    );
+    writeFileSync(join(nonDefault, "cookies.sqlite"), "");
+    writeFileSync(join(defaultProf, "cookies.sqlite"), "");
+
+    const roots = firefoxRoots({ home, usersRoot, platform: "linux", env: { XDG_CONFIG_HOME: join(home, ".config") } });
+    assert.equal(roots.filter((r) => r === ffRoot).length, 1, "duplicate ~/.config/mozilla/firefox root must be deduplicated");
+
+    const profiles = parseFirefoxProfiles(ffRoot);
+    assert.equal(profiles[0].isDefault, true, "default Firefox profile must sort first");
+    assert.equal(profiles[1].isDefault, false);
+
+    // Chromium Network/Cookies precedes legacy Cookies.
+    const legacyDb = join(home, ".config", "chromium", "Default", "Cookies");
+    const networkDb = join(home, ".config", "chromium", "Default", "Network", "Cookies");
+    mkdirSync(join(networkDb, ".."), { recursive: true });
+    writeFileSync(legacyDb, "");
+    writeFileSync(networkDb, "");
+    const stores = discoverCookieStores({ home, usersRoot, platform: "linux", env: {} });
+    const chromiumPaths = stores.filter((s) => s.browser === "chromium").map((s) => s.path);
+    assert.equal(chromiumPaths.indexOf(networkDb) < chromiumPaths.indexOf(legacyDb), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("L-M4: cookie queries filter expired rows, order by recency, fix encryptedOnly for unknown stores, and preserve Base64 padding", { skip: SQLITE_SKIP }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-lm4-"));
+  try {
+    // 1. Firefox expiry + recency ordering
+    const ffDb = join(dir, "cookies.sqlite");
+    const ffWriter = new DatabaseSync(ffDb);
+    ffWriter.exec("create table moz_cookies (host text, name text, value text, path text, expiry integer, lastAccessed integer)");
+    const ffInsert = ffWriter.prepare("insert into moz_cookies values (?, ?, ?, ?, ?, ?)");
+    const nowSec = Math.floor(NOW / 1000);
+    ffInsert.run(".opencode.ai", "auth", "expired-newest", "/", nowSec - 60, 9999);
+    ffInsert.run(".opencode.ai", "auth", "older-valid", "/", nowSec + 3600, 1000);
+    ffInsert.run(".opencode.ai", "auth", "newest-valid", "/", nowSec + 3600, 5000);
+    ffWriter.close();
+
+    const ffRows = readFirefoxCookies(ffDb, { host: "opencode.ai", name: "auth", now: NOW });
+    assert.deepEqual(ffRows.map((r) => r.value), ["newest-valid", "older-valid"]);
+
+    // 2. Chromium expiry (64-bit WebKit microseconds) + recency ordering
+    const chDb = join(dir, "Cookies");
+    const chWriter = new DatabaseSync(chDb);
+    chWriter.exec("create table cookies (host_key text, name text, value text, encrypted_value blob, path text, expires_utc integer, last_access_utc integer)");
+    const chInsert = chWriter.prepare("insert into cookies values (?, ?, ?, ?, ?, ?, ?)");
+    const nowWebkitUs = BigInt(NOW + 11_644_473_600_000) * 1000n;
+    chInsert.run(".opencode.ai", "auth", "expired-ch", null, "/", nowWebkitUs - 60_000_000n, 9999);
+    chInsert.run(".opencode.ai", "auth", "older-ch", null, "/", nowWebkitUs + 3_600_000_000n, 1000);
+    chInsert.run(".opencode.ai", "auth", "newest-ch", null, "/", nowWebkitUs + 3_600_000_000n, 5000);
+    chWriter.close();
+
+    const chStore = { browser: "chromium", path: chDb, profile: "linux:Chromium/Default", readability: "plaintext" };
+    const chHits = await findCookiesInStoreAsync(chStore, { host: "opencode.ai", names: ["auth"], now: NOW });
+    assert.equal(chHits.auth, "newest-ch");
+
+    // 3. findCookie encryptedOnly is false when stores have unknown readability
+    const unknownRes = findCookie({
+      host: "opencode.ai",
+      name: "auth",
+      stores: [{ browser: "firefox", path: ffDb, profile: "linux:default", readability: "unknown" }],
+    });
+    assert.equal(unknownRes.found, false);
+    assert.equal(unknownRes.encryptedOnly, false);
+
+    // 4. toCookieHeader handles raw Base64 padding `=` / `==` without treating it as name=value
+    assert.equal(toCookieHeader("dG9rZW4="), "__Host-console_session=dG9rZW4=; auth=dG9rZW4=");
+    assert.equal(toCookieHeader("dG9r=="), "__Host-console_session=dG9r==; auth=dG9r==");
+    assert.equal(toCookieHeader("dG9r==", "auth"), "auth=dG9r==");
+    assert.equal(toCookieHeader("auth=dG9r=="), "auth=dG9r==");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L-H7 & L-M7: allowBrowser:false skips history lookup; history SQL narrows to workspace/console URLs", { skip: SQLITE_SKIP }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-lh7-lm7-"));
+  try {
+    const ffRoot = join(dir, ".mozilla", "firefox");
+    const prof = join(ffRoot, "default");
+    mkdirSync(prof, { recursive: true });
+    writeFileSync(join(ffRoot, "profiles.ini"), "[Profile0]\nPath=default\nIsRelative=1\nDefault=1\n");
+    writeFileSync(join(prof, "cookies.sqlite"), "");
+    const placesDb = join(prof, "places.sqlite");
+    const writer = new DatabaseSync(placesDb);
+    writer.exec("create table moz_places (url text, title text, last_visit_date integer)");
+    const insert = writer.prepare("insert into moz_places values (?, ?, ?)");
+    insert.run("https://opencode.ai/workspace/wrk_DEEP_BURIED/go", "go", 100);
+    // Insert 150 newer docs URLs that would push wrk_DEEP_BURIED past LIMIT 100 if SQL matched `%opencode.ai/%`.
+    for (let i = 1; i <= 150; i += 1) {
+      insert.run(`https://opencode.ai/docs/page-${i}`, `doc ${i}`, 1000 + i);
+    }
+    writer.close();
+
+    const foundAsync = await findRecentWorkspaceIdsAsync({ stores: [{ profile: "test", path: placesDb }] });
+    assert.deepEqual(foundAsync.ids, ["wrk_DEEP_BURIED"]);
+
+    // With allowBrowser: false, discoverWorkspaceId must NOT touch places.sqlite.
+    const discovered = await discoverWorkspaceId({
+      cookie: "tok",
+      home: dir,
+      env: {},
+      allowBrowser: false,
+      fetchFn: async () => new Response("no workspace here", { status: 404 }),
+    });
+    assert.equal(discovered.workspaceId, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P-H9 & P-M5: readGoPlan short-circuits on 401/403, skips unchanged workspace rewrite, and bounds org probes", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-ph9-pm5-"));
+  try {
+    // 1. Short-circuit readGoPlan on 401 without calling /console/ or /workspace/
+    const calledUrls = [];
+    const rejected = await readGoPlan({
+      home,
+      env: {},
+      allowBrowser: false,
+      cookie: "expired-token",
+      now: NOW,
+      fetchFn: async (url) => {
+        calledUrls.push(String(url));
+        return new Response("unauthorized", { status: 401 });
+      },
+    });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error ?? "", /session rejected/i);
+    assert.equal(calledUrls.length, 1, "must abort immediately after /console/api/orgs 401");
+    assert.equal(calledUrls[0], "https://opencode.ai/console/api/orgs");
+
+    // 2. Skip writeSecretFile when orgId === existingWorkspaceId
+    const wsPath = configPaths({ home, env: {} }).workspacePath;
+    writeSecretFile(wsPath, "wrk_same");
+    const pastTime = new Date(Date.now() - 60_000);
+    utimesSync(wsPath, pastTime, pastTime);
+    const mtimeBefore = statSync(wsPath).mtimeMs;
+
+    const statusResp = await fetchGoStatusApi({
+      home,
+      env: {},
+      cookie: "valid-token",
+      now: NOW,
+      fetchFn: async () => new Response(JSON.stringify({
+        access: { meters: { fiveHour: { limitMicroCents: 100, usedMicroCents: 10 } } },
+      }), { status: 200 }),
+    });
+    assert.equal(statusResp.ok, true);
+    assert.equal(statSync(wsPath).mtimeMs, mtimeBefore, "unchanged workspace file must not be rewritten");
+
+    // 3. Bounded org-probe concurrency (at most 3 concurrent in-flight probes)
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const multiOrg = await fetchGoStatusApi({
+      home: mkdtempSync(join(tmpdir(), "pi-quota-org-conc-")),
+      env: {},
+      cookie: "valid-token",
+      now: NOW,
+      fetchFn: async (url, init) => {
+        if (String(url).endsWith("/orgs")) {
+          return new Response(JSON.stringify([
+            { id: "org_1" }, { id: "org_2" }, { id: "org_3" }, { id: "org_4" }, { id: "org_5" },
+          ]), { status: 200 });
+        }
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        const orgId = init?.headers?.["x-org-id"];
+        if (orgId === "org_4") {
+          return new Response(JSON.stringify({
+            access: { meters: { fiveHour: { limitMicroCents: 100, usedMicroCents: 20 } } },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ access: {} }), { status: 200 });
+      },
+    });
+    assert.equal(multiOrg.ok, true);
+    assert.equal(multiOrg.workspaceId, "org_4");
+    assert.ok(maxInFlight <= 3, `org probe concurrency exceeded bound: ${maxInFlight}`);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("L-H9: parseGoMeters drops null meters, Strategy 3 ignores CSS % and window labels, findWorkspaceIds excludes generic id/routes", () => {
+  const meters = parseGoMeters({
+    fiveHour: { limitMicroCents: 1000, usedMicroCents: null },
+    week: { limitMicroCents: 1000, usedMicroCents: "" },
+    month: { limitMicroCents: 1000, usedMicroCents: 250 },
+  }, { now: NOW });
+  assert.deepEqual(meters.map((w) => w.id), ["monthly"]);
+  assert.equal(meters[0].usedPercent, 25);
+
+  // CSS width: 100% must not be parsed as 100% usage; "5h" / "7 days" labels must not become reset seconds.
+  const cssTrap = `
+    <style>.bar { width: 100%; }</style>
+    <div style="width: 100%"><span>5-hour Usage</span></div>
+    <div><span>Weekly Usage</span> <span>7 days limit</span> <span>35%</span></div>
+    <div><span>Monthly Usage</span> <span>40%</span> <span>Resets in 2 hours 15 minutes</span></div>
+  `;
+  const parsed = parseGoDashboard(cssTrap, { now: NOW });
+  assert.equal(parsed.windows.some((w) => w.id === "5h"), false, "CSS width: 100% must not fabricate 5h usage");
+  const weekly = parsed.windows.find((w) => w.id === "weekly");
+  assert.equal(weekly?.usedPercent, 35);
+  assert.equal(weekly?.resetsInSec, null, "window label '7 days' must not be parsed as reset duration");
+  const monthly = parsed.windows.find((w) => w.id === "monthly");
+  assert.equal(monthly?.usedPercent, 40);
+  assert.equal(monthly?.resetsInSec, 8100);
+
+  // findWorkspaceIds ignores generic "id" and "new"/"login"/"auth"
+  const wsHtml = `
+    <a href="/workspace/new">New</a>
+    <a href="/workspace/login">Login</a>
+    <a href="/workspace/auth">Auth</a>
+    <a href="/workspace/wrk_real123">Real</a>
+    <script>{"id":"user_9999","workspaceId":"wrk_json456","workspace_id":"wrk_snake789"}</script>
+  `;
+  const ids = findWorkspaceIds(wsHtml);
+  assert.deepEqual(ids.sort(), ["wrk_json456", "wrk_real123", "wrk_snake789"]);
+});
+
+test("L-M7: opencode-go parseGoApiWindow avoids cross-unit dollar/microcent division and handles negative resetInSec", async () => {
+  const credential = {
+    provider: "opencode-go",
+    family: "opencode-go",
+    label: "OpenCode Go (Pi)",
+    source: "/tmp/auth.json",
+    identity: "u",
+    key: "sk-FAKE",
+    kind: "api_key",
+  };
+  const result = await fetchOpenCodeGo(credential, {
+    now: NOW,
+    env: {},
+    stores: [],
+    allowBrowser: false,
+    fetchFn: async () => new Response(JSON.stringify({
+      usage: {
+        // Mismatched units: usedDollars without limitDollars, limitMicroCents without usedMicroCents -> ignored.
+        rolling: { usedDollars: 5, limitMicroCents: 1_000_000_000 },
+        // Negative resetInSec must fall back to resetsAt instead of losing reset timestamp.
+        weekly: { usagePercent: 30, resetInSec: -15, resetsAt: "2027-02-01T00:00:00.000Z" },
+      },
+    }), { status: 200 }),
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.windows.map((w) => w.id), ["weekly"]);
+  assert.equal(result.windows[0].resetsAt, "2027-02-01T00:00:00.000Z");
+});
+
+test("P-H8: resolveCookieAsync works end-to-end without blocking and readabilityCache invalidates on -wal change", { skip: SQLITE_SKIP }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-ph8-wal-"));
+  try {
+    const db = join(dir, "Cookies");
+    const writer = new DatabaseSync(db);
+    writer.exec("create table cookies (host_key text, name text, value text, encrypted_value blob, path text)");
+    writer.prepare("insert into cookies values (?, ?, ?, ?, ?)").run(".opencode.ai", "auth", "async-cookie-val", null, "/");
+    writer.close();
+
+    const store = { browser: "chromium", path: db, profile: "linux:Chromium/Default", readability: "plaintext", app: "chromium", deferredInspection: true };
+    const resolved = await resolveCookieAsync({ home: dir, env: {}, stores: [store], allowBrowser: true, now: NOW });
+    assert.equal(resolved.found, true);
+    assert.equal(resolved.value, "auth=async-cookie-val");
+
+    // WAL invalidation check: write a -wal file and ensure inspectReadability re-inspects rather than serving stale cache.
+    const config = join(dir, "xdg");
+    const walDb = join(config, "chromium", "Default", "Network", "Cookies");
+    mkdirSync(join(walDb, ".."), { recursive: true });
+    writeFileSync(walDb, "not a sqlite db");
+    const first = discoverCookieStores({ home: dir, env: { XDG_CONFIG_HOME: config }, platform: "linux", inspectReadability: true })
+      .find((s) => s.path === walDb);
+    assert.equal(first.readability, "encrypted");
+
+    // Replace with valid sqlite DB while restoring original mtime/size on main file isn't needed if -wal changes:
+    // keep main file untouched, add a -wal sidecar with changed size so WAL signature invalidates cache.
+    const validWriter = new DatabaseSync(walDb + ".valid");
+    validWriter.exec("create table cookies (host_key text, name text, value text, encrypted_value blob, path text)");
+    validWriter.close();
+    const origStat = statSync(walDb);
+    writeFileSync(walDb, readFileSync(walDb + ".valid"));
+    utimesSync(walDb, origStat.atime, origStat.mtime);
+    writeFileSync(`${walDb}-wal`, "wal-change");
+    const second = discoverCookieStores({ home: dir, env: { XDG_CONFIG_HOME: config }, platform: "linux", inspectReadability: true })
+      .find((s) => s.path === walDb);
+    assert.equal(second.readability, "plaintext");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

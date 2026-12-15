@@ -216,3 +216,75 @@ test("agy: async runner works, respects timeoutMs and env, and reports timeouts 
   assert.equal(timedOutResult.ok, false);
   assert.match(timedOutResult.error ?? "", /timed out after 7000ms/);
 });
+
+test("agy (L-M6): missing bucket.window falls back to bucketId, empty groups do not trigger multiGroup, --print-timeout derives from timeoutMs, and 401/403 require word boundaries", async () => {
+  const credential = { family: "antigravity", source: "/opt/agy", sourceKind: "agy-cli", expiresAtMs: null };
+  let capturedArgs = null;
+
+  // Missing bucket.window + one empty group alongside one populated group
+  const payload = {
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-five-hour", name: "Five Hour Limit", remaining_fraction: 0.75, reset_time: "2030-01-01T09:00:00Z" },
+            ],
+          },
+          {
+            name: "Empty Group",
+            buckets: [],
+          },
+        ],
+      },
+    },
+  };
+  const parsed = parseAgyUsage(JSON.stringify(payload));
+  assert.equal(parsed.groups[0].buckets[0].window, null, "missing bucket.window must remain null");
+
+  const okResult = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    timeoutMs: 9_500,
+    runCommand: async (_cmd, args) => {
+      capturedArgs = args;
+      return { status: 0, stdout: JSON.stringify(payload), stderr: "", error: null, timedOut: false };
+    },
+  });
+  assert.equal(okResult.ok, true);
+  assert.equal(okResult.windows.length, 1);
+  assert.equal(okResult.windows[0].id, "5h", "missing bucket.window must fall back to bucketId and empty group must not force multiGroup");
+  assert.equal(capturedArgs.at(-2), "--print-timeout");
+  assert.equal(capturedArgs.at(-1), "9s", "--print-timeout must derive from timeoutMs");
+
+  // Port 4010 or PID 14032 must NOT trigger auth failure classification
+  const nonAuthPort = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    runCommand: async () => ({
+      status: 1,
+      stdout: "",
+      stderr: "connect ECONNREFUSED 127.0.0.1:4010 (pid 14032)",
+      error: null,
+      timedOut: false,
+    }),
+  });
+  assert.equal(nonAuthPort.ok, false);
+  assert.match(nonAuthPort.error ?? "", /exited with status 1/);
+  assert.equal((nonAuthPort.error ?? "").includes("not signed in"), false);
+
+  // Standalone HTTP 401 / 403 still triggers auth failure
+  const realAuth401 = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    runCommand: async () => ({
+      status: 1,
+      stdout: "",
+      stderr: "request failed with HTTP 401",
+      error: null,
+      timedOut: false,
+    }),
+  });
+  assert.equal(realAuth401.ok, false);
+  assert.match(realAuth401.error ?? "", /not signed in/);
+});

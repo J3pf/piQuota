@@ -18,10 +18,21 @@ import { join } from "node:path";
 
 import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, stringValue } from "../model.js";
 import { requestJson } from "../http.js";
-import { readGoPlan, resolveCookie } from "../opencode/session.js";
+import { readGoPlan, resolveCookieAsync } from "../opencode/session.js";
 
 const ZEN_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const ZEN_MODELS_URL = "https://opencode.ai/zen/v1/models";
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+/**
+ * @param {number} deadlineMs
+ * @param {number} fallbackMs
+ * @returns {number}
+ */
+function remainingTimeoutMs(deadlineMs, fallbackMs) {
+  if (!Number.isFinite(deadlineMs)) return fallbackMs;
+  return Math.max(0, Math.floor(deadlineMs - Date.now()));
+}
 
 /**
  * @param {unknown} value
@@ -85,21 +96,26 @@ function parseGoApiWindow(rawWindow, id, label, windowSeconds, fallbackResetAt, 
   let usedPct = clampPercent(win.usagePercent ?? win.usedPercent ?? win.percent ?? win.utilization);
   const usedDollars = finiteNumber(win.usageDollars ?? win.usedDollars);
   const limitDollars = finiteNumber(win.limitDollars);
+  const usedMicroCents = finiteNumber(win.usedMicroCents);
+  const limitMicroCents = finiteNumber(win.limitMicroCents);
 
   if (usedPct === null) {
-    const used =
-      usedDollars ??
-      finiteNumber(win.usedMicroCents ?? win.used ?? win.usage ?? win.consumed ?? win.count ?? win.usedTokens);
-    const limit =
-      limitDollars ??
-      finiteNumber(win.limitMicroCents ?? win.limit ?? win.total ?? win.quota ?? win.max ?? win.cap ?? win.tokenLimit);
-    if (used !== null && limit !== null && limit > 0) {
-      usedPct = clampPercent((used / limit) * 100);
+    if (usedDollars !== null && limitDollars !== null && limitDollars > 0) {
+      usedPct = clampPercent((usedDollars / limitDollars) * 100);
+    } else if (usedMicroCents !== null && limitMicroCents !== null && limitMicroCents > 0) {
+      usedPct = clampPercent((usedMicroCents / limitMicroCents) * 100);
+    } else {
+      const used = finiteNumber(win.used ?? win.usage ?? win.consumed ?? win.count ?? win.usedTokens);
+      const limit = finiteNumber(win.limit ?? win.total ?? win.quota ?? win.max ?? win.cap ?? win.tokenLimit);
+      if (used !== null && limit !== null && limit > 0) {
+        usedPct = clampPercent((used / limit) * 100);
+      }
     }
   }
   if (usedPct === null) return null;
 
-  const resetsInSec = finiteNumber(win.resetInSec ?? win.resetsInSec ?? win.resetSeconds);
+  const rawResetsInSec = finiteNumber(win.resetInSec ?? win.resetsInSec ?? win.resetSeconds);
+  const resetsInSec = rawResetsInSec !== null && rawResetsInSec >= 0 ? rawResetsInSec : null;
   const resetsAt = win.resetsAt ?? win.resetAt ?? fallbackResetAt ?? null;
   const note =
     usedDollars !== null && limitDollars !== null && limitDollars > 0
@@ -136,16 +152,13 @@ async function fetchGoUsageByKey(key, options) {
   });
 
   if (!response.ok) {
-    const errObj = record(record(response.body)?.error);
-    const code = stringValue(errObj?.code);
-    const detail = code === "api_key_expired" ? " (API key expired)" : "";
     return {
       ok: false,
       windows: [],
       authError: Boolean(response.authError),
       status: response.status,
       error: response.authError
-        ? `Pi OpenCode key${detail} was rejected by OpenCode Zen; reconnect OpenCode in Pi`
+        ? "Pi OpenCode key was rejected by OpenCode Zen; reconnect OpenCode in Pi"
         : `OpenCode Go usage request failed: ${response.error}`,
     };
   }
@@ -215,6 +228,14 @@ async function describeZenKey(key, fetchFn, timeoutMs) {
  */
 export async function fetchQuota(credential, options = {}) {
   const now = options.now ?? Date.now();
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+  const deadlineMs =
+    typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+      ? options.deadlineMs
+      : Date.now() + timeoutMs;
   const base = {
     family: "opencode-go",
     label: "OpenCode Go (Pi)",
@@ -229,20 +250,25 @@ export async function fetchQuota(credential, options = {}) {
   /** @type {{ ok: boolean, windows: import("../model.js").QuotaWindow[], authError: boolean, status: number, error: string | null } | null} */
   let direct = null;
   if (apiKey) {
-    direct = await fetchGoUsageByKey(apiKey, {
-      fetchFn: options.fetchFn,
-      timeoutMs: options.timeoutMs,
-      now,
-    });
-    if (direct.ok) {
-      return {
-        ...base,
-        plan: "Go subscription",
-        windows: direct.windows,
-        error: null,
-        ok: true,
-        updatedAt: new Date(now).toISOString(),
-      };
+    const budgetMs = remainingTimeoutMs(deadlineMs, timeoutMs);
+    if (budgetMs > 0) {
+      direct = await fetchGoUsageByKey(apiKey, {
+        fetchFn: options.fetchFn,
+        timeoutMs: budgetMs,
+        now,
+      });
+      if (direct.ok) {
+        return {
+          ...base,
+          plan: "Go subscription",
+          windows: direct.windows,
+          error: null,
+          ok: true,
+          updatedAt: new Date(now).toISOString(),
+        };
+      }
+    } else {
+      direct = { ok: false, windows: [], authError: false, status: 0, error: `OpenCode Go usage request failed: timed out after ${timeoutMs}ms` };
     }
   }
 
@@ -251,11 +277,12 @@ export async function fetchQuota(credential, options = {}) {
   // already failed with 401/403 (`direct.authError`), do not scan/copy browser
   // SQLite databases unless the caller explicitly requested `allowBrowser: true`.
   const allowBrowser = options.allowBrowser ?? (direct?.authError ? false : undefined);
-  const session = resolveCookie({
+  const session = await resolveCookieAsync({
     env: options.env,
     home: options.home,
     stores: options.stores,
     allowBrowser,
+    now,
   });
   const plan = await readGoPlan({
     env: options.env,
@@ -267,7 +294,8 @@ export async function fetchQuota(credential, options = {}) {
     cookieOrigin: session.origin ?? undefined,
     cookieDetail: session.detail,
     fetchFn: options.fetchFn,
-    timeoutMs: options.timeoutMs,
+    timeoutMs,
+    deadlineMs,
     now,
   });
 
@@ -294,10 +322,13 @@ export async function fetchQuota(credential, options = {}) {
     });
   }
 
+  const zenBudgetMs = remainingTimeoutMs(deadlineMs, timeoutMs);
   const zen =
     direct?.authError && direct.error
       ? direct.error
-      : await describeZenKey(apiKey, options.fetchFn, options.timeoutMs);
+      : zenBudgetMs > 0
+        ? await describeZenKey(apiKey, options.fetchFn, zenBudgetMs)
+        : "OpenCode Zen probe skipped: timeout budget exhausted";
   const hint =
     session.origin === "browser"
       ? `the browser session was read from ${session.detail} but was not accepted`

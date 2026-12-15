@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { describeOAuthClient, ensureFreshAccessToken, extractClientFromPiAntigravity, refreshAccessToken, resolveOAuthClient } from "../src/providers/antigravity-oauth.js";
+import { clearRefreshCache, describeOAuthClient, ensureFreshAccessToken, extractClientFromPiAntigravity, refreshAccessToken, resolveOAuthClient } from "../src/providers/antigravity-oauth.js";
 import { jsonResponse, routedFetch } from "./helpers.mjs";
 
 /** Writes a file shaped like pi-antigravity's obfuscated literals. */
@@ -145,4 +145,49 @@ test("a credential file placed next to the test is never the one we read or writ
   const source = readFileSync(new URL("../src/providers/antigravity-oauth.js", import.meta.url), "utf-8");
   assert.equal(source.includes(".pi/agent/auth.json"), false);
   assert.equal(/writeFileSync|appendFileSync|renameSync|unlinkSync/.test(source), false);
+});
+
+test("P-M4: ensureFreshAccessToken caches refreshed tokens in memory keyed by refreshToken hash and respects bufferMs", async () => {
+  let tokenNum = 0;
+  const { fetchFn, calls } = routedFetch([
+    [
+      "oauth2.googleapis.com",
+      () => {
+        tokenNum += 1;
+        return jsonResponse({ access_token: `ya29.cached-${tokenNum}`, expires_in: 3600 });
+      },
+    ],
+  ]);
+
+  const now = 1_800_000_000_000;
+  const client = { clientId: "id", clientSecret: "secret" };
+
+  // First call hits OAuth token endpoint.
+  const acc1 = { access: "ya29.old", refresh: "1//cache-test-token", expiresAtMs: 1 };
+  const r1 = await ensureFreshAccessToken(acc1, { fetchFn, now, client });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.refreshed, true);
+  assert.equal(acc1.access, "ya29.cached-1");
+  assert.equal(calls.length, 1);
+
+  // Second call with a fresh account object carrying the same expired on-disk token reuses the in-memory cache.
+  const acc2 = { access: "ya29.old", refresh: "1//cache-test-token", expiresAtMs: 1 };
+  const r2 = await ensureFreshAccessToken(acc2, { fetchFn, now: now + 60_000, client });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.refreshed, true);
+  assert.equal(acc2.access, "ya29.cached-1");
+  assert.equal(calls.length, 1, "must reuse cached refreshed access token without a second OAuth request");
+
+  // Once within bufferMs of expiry (3500s elapsed of 3600s, default buffer 300s), it refreshes again.
+  const acc3 = { access: "ya29.old", refresh: "1//cache-test-token", expiresAtMs: 1 };
+  const r3 = await ensureFreshAccessToken(acc3, { fetchFn, now: now + 3_400_000, client });
+  assert.equal(r3.ok, true);
+  assert.equal(acc3.access, "ya29.cached-2");
+  assert.equal(calls.length, 2);
+
+  // clearRefreshCache clears scoped cache.
+  clearRefreshCache(fetchFn);
+  const acc4 = { access: "ya29.old", refresh: "1//cache-test-token", expiresAtMs: 1 };
+  await ensureFreshAccessToken(acc4, { fetchFn, now: now + 3_400_000, client });
+  assert.equal(calls.length, 3);
 });

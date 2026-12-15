@@ -13,6 +13,7 @@
 
 import { createRequire } from "node:module";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -162,11 +163,35 @@ function sweepStaleHistoryTempDirs() {
   }
 }
 
+const WORKSPACE_URL_LIKES = ["%opencode.ai/workspace/%", "%opencode.ai/console/%"];
+
 /**
- * Query one history database.
+ * Execute a visited-URL query on an open Firefox `places.sqlite` handle.
+ *
+ * @param {any} database
+ * @param {{ urlLike?: string, urlLikes?: string[], limit?: number }} query
+ * @returns {string[]}
+ */
+function queryVisitedUrls(database, query) {
+  const limit = query.limit ?? 50;
+  const likes = Array.isArray(query.urlLikes) && query.urlLikes.length > 0
+    ? query.urlLikes
+    : query.urlLike
+      ? [query.urlLike]
+      : [];
+  if (likes.length === 0) return [];
+  const where = likes.map(() => "url like ?").join(" or ");
+  const rows = database
+    .prepare(`select url from moz_places where (${where}) order by last_visit_date desc limit ?`)
+    .all(...likes, limit);
+  return /** @type {Array<{ url: string }>} */ (rows).map((row) => row.url).filter(Boolean);
+}
+
+/**
+ * Query one history database synchronously.
  *
  * @param {string} dbPath
- * @param {{ urlLike: string, limit?: number }} query
+ * @param {{ urlLike?: string, urlLikes?: string[], limit?: number }} query
  * @returns {string[]}
  */
 export function readVisitedUrls(dbPath, query) {
@@ -207,10 +232,66 @@ export function readVisitedUrls(dbPath, query) {
       database = new DatabaseSync(target);
     }
     try {
-      const rows = database
-        .prepare("select url from moz_places where url like ? order by last_visit_date desc limit ?")
-        .all(query.urlLike, query.limit ?? 50);
-      return /** @type {Array<{ url: string }>} */ (rows).map((row) => row.url).filter(Boolean);
+      return queryVisitedUrls(database, query);
+    } finally {
+      try {
+        database.close();
+      } catch {
+        // Ignore.
+      }
+    }
+  } catch {
+    return [];
+  } finally {
+    cleanupFn();
+  }
+}
+
+/**
+ * Query one history database asynchronously using non-blocking file copies so
+ * large `places.sqlite` files do not stall sibling HTTP providers.
+ *
+ * @param {string} dbPath
+ * @param {{ urlLike?: string, urlLikes?: string[], limit?: number }} query
+ * @returns {Promise<string[]>}
+ */
+export async function readVisitedUrlsAsync(dbPath, query) {
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return [];
+
+  sweepStaleHistoryTempDirs();
+  const dir = await mkdtemp(join(tmpdir(), "pi-quota-history-"));
+  const target = join(dir, "places.sqlite");
+  const cleanupFn = () => {
+    activeHistoryCleanups.delete(cleanupFn);
+    if (activeHistoryCleanups.size === 0) detachSignalHandlers();
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best effort.
+    }
+  };
+  activeHistoryCleanups.add(cleanupFn);
+  attachSignalHandlers();
+
+  try {
+    await copyFile(dbPath, target);
+    for (const suffix of ["-wal", "-shm"]) {
+      const source = `${dbPath}${suffix}`;
+      try {
+        await copyFile(source, `${target}${suffix}`);
+      } catch {
+        // A missing, locked or vanished sidecar is not fatal.
+      }
+    }
+    let database;
+    try {
+      database = new DatabaseSync(target, { readOnly: true });
+    } catch {
+      database = new DatabaseSync(target);
+    }
+    try {
+      return queryVisitedUrls(database, query);
     } finally {
       try {
         database.close();
@@ -241,7 +322,31 @@ export function findRecentWorkspaceIds(options = {}) {
   let scanned = 0;
   for (const store of stores) {
     scanned += 1;
-    const urls = readVisitedUrls(store.path, { urlLike: "%opencode.ai/%", limit: 100 });
+    const urls = readVisitedUrls(store.path, { urlLikes: WORKSPACE_URL_LIKES, limit: 100 });
+    const ids = extractWorkspaceIds(urls);
+    if (ids.length > 0) return { ids, profile: store.profile, scanned };
+  }
+  return { ids: [], profile: null, scanned };
+}
+
+/**
+ * Asynchronous counterpart to `findRecentWorkspaceIds` using non-blocking DB
+ * copies so large `places.sqlite` stores do not block the event loop.
+ *
+ * @param {{
+ *   stores?: Array<{ profile: string, path: string }>,
+ *   home?: string,
+ *   usersRoot?: string,
+ *   platform?: string,
+ * }} [options]
+ * @returns {Promise<{ ids: string[], profile: string | null, scanned: number }>}
+ */
+export async function findRecentWorkspaceIdsAsync(options = {}) {
+  const stores = options.stores ?? discoverHistoryStores(options);
+  let scanned = 0;
+  for (const store of stores) {
+    scanned += 1;
+    const urls = await readVisitedUrlsAsync(store.path, { urlLikes: WORKSPACE_URL_LIKES, limit: 100 });
     const ids = extractWorkspaceIds(urls);
     if (ids.length > 0) return { ids, profile: store.profile, scanned };
   }

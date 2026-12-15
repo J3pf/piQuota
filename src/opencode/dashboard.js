@@ -14,13 +14,13 @@
  *      `resetInSec`/`resetSeconds` next to a recognizable window keyword.
  */
 
-import { buildWindow, clampPercent, stringValue } from "../model.js";
+import { buildWindow, clampPercent, finiteNumber, stringValue } from "../model.js";
 
 /**
  * Convert Console API meter values into canonical quota windows.
  *
  * @param {unknown} meters
- * @param {{ now?: number }} [options]
+ * @param {{ now?: number, endsAt?: unknown }} [options]
  * @returns {import("../model.js").QuotaWindow[]}
  */
 export function parseGoMeters(meters, options = {}) {
@@ -36,11 +36,10 @@ export function parseGoMeters(meters, options = {}) {
   return definitions.flatMap(([field, id, label, windowSeconds]) => {
     const meter = record(source[field]);
     if (!meter) return [];
-    const limit = Number(meter.limitMicroCents);
-    const used = Number(meter.usedMicroCents);
-    const usedPercent = Number.isFinite(limit) && limit > 0 && Number.isFinite(used)
-      ? Math.min(100, Math.max(0, (used / limit) * 100))
-      : null;
+    const limit = finiteNumber(meter.limitMicroCents);
+    const used = finiteNumber(meter.usedMicroCents);
+    if (limit === null || limit <= 0 || used === null) return [];
+    const usedPercent = Math.min(100, Math.max(0, (used / limit) * 100));
     const resetsAt = meter.resetsAt ?? (field === "month" ? options.endsAt : null);
     return [buildWindow({ id, label, usedPercent, resetsAt, windowSeconds, now: options.now })];
   });
@@ -265,13 +264,22 @@ export function parseGoDashboard(html, options = {}) {
     }
   }
 
+  // Hoist decoded hydration string so Strategy 2 and Strategy 3 never unescape
+  // the full SSR HTML document twice.
+  /** @type {string | null} */
+  let decoded = null;
+  const getDecoded = () => {
+    if (decoded === null) decoded = text.replace(/\\u0022/gi, '"').replace(/\\"/g, '"');
+    return decoded;
+  };
+
   // Strategy 2: hydration state. Complementary, so a partial render cannot hide
   // a window that only exists in the serialized state.
   if (collected.size < GO_WINDOWS.length) {
-    const decoded = text.replace(/\\u0022/gi, '"').replace(/\\"/g, '"');
+    const hydrated = getDecoded();
     for (const window of GO_WINDOWS) {
       if (collected.has(window.id)) continue;
-      for (const object of objectsWithKey(decoded, window.field)) {
+      for (const object of objectsWithKey(hydrated, window.field)) {
         const usagePercent = numberField(object, "usagePercent") ?? numberField(object, "usedPercent");
         if (usagePercent === null) continue;
         const resetInSec = numberField(object, "resetInSec") ?? numberField(object, "resetSeconds");
@@ -283,19 +291,59 @@ export function parseGoDashboard(html, options = {}) {
   }
 
   // Strategy 3: generic scan around recognizable labels. Also complementary.
+  // Strip script/style blocks and HTML markup before matching percentages or
+  // reset prose so CSS rules (`width: 100%`) and window labels (`5h`, `7 days`)
+  // are never mistaken for quota values or reset durations.
   if (collected.size < GO_WINDOWS.length) {
-    const decoded = text.replace(/\\u0022/gi, '"').replace(/\\"/g, '"');
+    const hydrated = getDecoded();
+    const plainText = htmlToText(
+      hydrated
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " "),
+    );
     for (const window of GO_WINDOWS) {
       if (collected.has(window.id)) continue;
-      const labelIndex = decoded.search(window.aliases);
-      if (labelIndex < 0) continue;
-      const vicinity = decoded.slice(labelIndex, labelIndex + 600);
-      const usagePercent =
-        numberField(vicinity, "usagePercent") ??
-        numberField(vicinity, "usedPercent") ??
-        parsePercent(stringValue(vicinity.match(/(-?[\d.]+)\s*%/)?.[0]) ?? "");
-      if (usagePercent === null) continue;
-      const resetInSec = numberField(vicinity, "resetInSec") ?? parseResetSeconds(vicinity);
+
+      let usagePercent = null;
+      let resetInSec = null;
+
+      // 3a. Structured JSON-like fields near a recognizable label in hydrated text.
+      const jsonLabelIndex = hydrated.search(window.aliases);
+      if (jsonLabelIndex >= 0) {
+        const jsonVicinity = hydrated.slice(jsonLabelIndex, jsonLabelIndex + 600);
+        const jsonPct = numberField(jsonVicinity, "usagePercent") ?? numberField(jsonVicinity, "usedPercent");
+        if (jsonPct !== null) {
+          usagePercent = clampPercent(jsonPct);
+          resetInSec = numberField(jsonVicinity, "resetInSec") ?? numberField(jsonVicinity, "resetSeconds");
+        }
+      }
+
+      // 3b. Plain visible text after HTML/CSS/JS stripping, bounded before the
+      // next window's label so a missing value never steals another window's %.
+      if (usagePercent === null) {
+        const labelMatch = plainText.match(window.aliases);
+        if (!labelMatch || labelMatch.index === undefined) continue;
+        let afterLabel = plainText.slice(
+          labelMatch.index + labelMatch[0].length,
+          labelMatch.index + labelMatch[0].length + 400,
+        );
+        let boundary = afterLabel.length;
+        for (const other of GO_WINDOWS) {
+          if (other.id === window.id) continue;
+          const nextMatch = afterLabel.match(other.aliases);
+          if (nextMatch && nextMatch.index !== undefined && nextMatch.index < boundary) {
+            boundary = nextMatch.index;
+          }
+        }
+        afterLabel = afterLabel.slice(0, boundary);
+        usagePercent = parsePercent(stringValue(afterLabel.match(/(-?(?:\d+(?:\.\d*)?|\.\d+))\s*%/)?.[0]) ?? "");
+        if (usagePercent === null) continue;
+        const resetPhrase = afterLabel.match(
+          /\b(?:resets?|resetting)\s+(?:(?:right\s+)?now|in\s+(?:\d+(?:\.\d*)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*)+)/i,
+        );
+        resetInSec = resetPhrase ? parseResetSeconds(resetPhrase[0]) : null;
+      }
+
       if (!collected.has(window.id)) {
         collected.set(window.id, { usagePercent, resetInSec });
         if (!strategies.includes("generic")) strategies.push("generic");
@@ -323,6 +371,18 @@ export function parseGoDashboard(html, options = {}) {
   return { windows, strategies, planHint: planMatch ? `$${planMatch[1]}/month` : null };
 }
 
+const IGNORED_WORKSPACE_SEGMENTS = new Set([
+  "settings",
+  "usage",
+  "go",
+  "keys",
+  "members",
+  "billing",
+  "new",
+  "login",
+  "auth",
+]);
+
 /**
  * Find workspace ids referenced by a page.
  *
@@ -334,6 +394,6 @@ export function findWorkspaceIds(html) {
   /** @type {Set<string>} */
   const ids = new Set();
   for (const match of text.matchAll(/\/workspace\/([A-Za-z0-9_-]{4,})/g)) ids.add(match[1]);
-  for (const match of text.matchAll(/"(?:workspaceId|workspace_id|id)"\s*:\s*"([A-Za-z0-9_-]{4,})"/g)) ids.add(match[1]);
-  return [...ids].filter((id) => id !== "settings" && id !== "usage" && id !== "go" && id !== "keys" && id !== "members" && id !== "billing");
+  for (const match of text.matchAll(/"(?:workspaceId|workspace_id)"\s*:\s*"([A-Za-z0-9_-]{4,})"/g)) ids.add(match[1]);
+  return [...ids].filter((id) => !IGNORED_WORKSPACE_SEGMENTS.has(id));
 }

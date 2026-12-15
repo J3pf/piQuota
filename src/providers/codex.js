@@ -45,7 +45,10 @@ function windowFromRateLimit(window, fallbackId, now) {
     ? (fallbackId === "5h" ? "5h window" : "Weekly window")
     : derived.label;
 
-  const explicitReset = parseReset(window.reset_at, now);
+  const rawResetAt = finiteNumber(window.reset_at);
+  const explicitReset = rawResetAt === 0
+    ? { resetsAt: null, resetsInSec: null }
+    : parseReset(window.reset_at, now);
   const resets = explicitReset.resetsAt !== null
     ? explicitReset
     : parseResetSeconds(window.reset_after_seconds, now);

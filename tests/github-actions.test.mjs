@@ -65,14 +65,14 @@ test("GitHub Actions: derives org minutes, monthly reset and repo attribution fr
 
   assert.equal(result.ok, true);
   assert.equal(result.family, "github-actions");
-  assert.equal(result.windows[0].usedPercent, 2.6);
-  assert.equal(result.windows[0].remainingPercent, 97.4);
+  assert.equal(result.windows[0].usedPercent, 82.6);
+  assert.equal(result.windows[0].remainingPercent, 17.4);
   assert.equal(result.windows[0].id, "monthly");
   assert.equal(result.windows[0].resetsAt, "2026-11-01T00:00:00.000Z");
   assert.equal(result.windows[0].resetsInSec, (Date.parse("2026-11-01T00:00:00.000Z") - NOW) / 1000);
   assert.equal(
     result.windows[0].note,
-    "52 of 2000 min used | 1948 left · easypets-registry-api 52",
+    "1652 of 2000 min used | 348 left · easypets-registry-api 52",
   );
   assert.deepEqual(gh.calls.map(({ args }) => args.at(-1)), [
     "/orgs/KoralisSoft",
@@ -90,7 +90,7 @@ test("GitHub Actions: plan mapping covers every supported org plan", async () =>
     const gh = fakeGh({ plan });
     const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
     assert.equal(result.ok, true, `plan ${plan}`);
-    assert.match(result.windows[0].note ?? "", new RegExp(`52 of ${allowance} min used`));
+    assert.match(result.windows[0].note ?? "", new RegExp(`1652 of ${allowance} min used`));
   }
 });
 
@@ -102,8 +102,9 @@ test("GitHub Actions: a valid minutes override wins without resolving the plan",
     runCommand: gh.runCommand,
   });
   assert.equal(result.ok, true);
-  assert.equal(result.windows[0].usedPercent, 1.73);
-  assert.match(result.windows[0].note ?? "", /52 of 3000 min used \| 2948 left/);
+  assert.equal(result.windows[0].usedPercent, 55.07);
+  assert.equal(result.windows[0].remainingPercent, 44.93);
+  assert.match(result.windows[0].note ?? "", /1652 of 3000 min used \| 1348 left/);
   assert.equal(gh.calls.some(({ args }) => args.at(-1).startsWith("/orgs/")), false);
 });
 
@@ -411,8 +412,8 @@ test("GitHub Actions: optional /settings/billing/usage failure still returns hea
   });
   const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
   assert.equal(result.ok, true);
-  assert.equal(result.windows[0].usedPercent, 2.6);
-  assert.equal(result.windows[0].note, "52 of 2000 min used | 1948 left");
+  assert.equal(result.windows[0].usedPercent, 82.6);
+  assert.equal(result.windows[0].note, "1652 of 2000 min used | 348 left");
 });
 
 test("GitHub Actions: personal user account works with PI_QUOTA_GITHUB_ACTIONS_MINUTES via /users/ fallback", async () => {
@@ -484,5 +485,90 @@ test("GitHub Actions: multi-org partial failure surfaces failed orgs in result a
   assert.equal(result.windows[0].id, "monthly");
   assert.match(result.windows[0].note ?? "", /failed: BrokenOrg/);
   assert.match(/** @type {{ note?: string }} */ (result).note ?? "", /partial failure:.*BrokenOrg/);
+});
+
+test("GitHub Actions (P-M3): non-404 /orgs/ errors never fall back to /users/ and healthy orgs run /orgs + billing in parallel", async () => {
+  const errorCalls = [];
+  const authErrorResult = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "Acme" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      errorCalls.push(path);
+      return { status: 1, stdout: "", stderr: "gh: HTTP 401 Unauthorized", error: null, timedOut: false };
+    },
+  });
+  assert.equal(authErrorResult.ok, false);
+  assert.equal(errorCalls.some((p) => p.startsWith("/users/")), false, "401 on /orgs/ must not trigger /users/ fallback");
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const parallelResult = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "Acme" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      if (path === "/orgs/Acme") {
+        return { status: 0, stdout: JSON.stringify({ login: "Acme", plan: { name: "free" } }), stderr: "", error: null };
+      }
+      if (path.includes("/usage/summary")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 20, unitType: "minutes" }])),
+          stderr: "",
+          error: null,
+        };
+      }
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null };
+    },
+  });
+  assert.equal(parallelResult.ok, true);
+  assert.equal(maxInFlight, 3, "/orgs and both billing endpoints must run in parallel");
+});
+
+test("GitHub Actions (L-H8): applies Linux 1x, Windows 2x, macOS 10x multipliers, excludes larger runners, matches case-insensitively, and rounds remainingPercent", async () => {
+  const summary = githubActionsSummaryBody([
+    { product: "ACTIONS", sku: "actions_linux", grossQuantity: 10, unitType: "MINUTES" },        // 10 * 1 = 10
+    { product: "actions", sku: "actions_windows", grossQuantity: 15, unitType: "Minutes" },      // 15 * 2 = 30
+    { product: "Actions", sku: "actions_macos", grossQuantity: 5, unitType: "minutes" },         // 5 * 10 = 50
+    // Billed larger runners must be excluded from included-minute quota:
+    { product: "Actions", sku: "actions_linux_4_core", grossQuantity: 500, unitType: "minutes" },
+    { product: "Actions", sku: "actions_linux_8_core", grossQuantity: 400, unitType: "minutes" },
+    { product: "Actions", sku: "actions_windows_4_core", grossQuantity: 300, unitType: "minutes" },
+    { product: "Actions", sku: "actions_macos_xlarge", grossQuantity: 200, unitType: "minutes" },
+    { product: "Actions", sku: "actions_linux_gpu", grossQuantity: 100, unitType: "minutes" },
+  ]);
+  const usage = githubActionsUsageBody([
+    { product: "ACTIONS", sku: "actions_macos", quantity: 5, unitType: "MINUTES", repositoryName: "ios-app" },
+    { product: "actions", sku: "actions_linux_8_core", quantity: 400, unitType: "minutes", repositoryName: "big-build" },
+  ]);
+  const gh = fakeGh({ summary, usage });
+  const result = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000", PI_QUOTA_GITHUB_ACTIONS_REPOS: "ios-app,big-build" },
+    runCommand: gh.runCommand,
+  });
+  assert.equal(result.ok, true);
+  // 10 + 30 + 50 = 90 of 3000 = 3%
+  assert.equal(result.windows[0].usedPercent, 3);
+  assert.equal(result.windows[0].remainingPercent, 97);
+  assert.equal(result.windows[0].note, "90 of 3000 min used | 2910 left · ios-app 50");
+
+  // IEEE-754 rounding check: 52 / 3000 * 100 = 1.7333... -> usedPercent 1.73, remainingPercent 98.27 (not 98.27000000000001)
+  const driftGh = fakeGh({
+    summary: githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 52, unitType: "minutes" }]),
+    usage: githubActionsUsageBody([]),
+  });
+  const drift = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000" },
+    runCommand: driftGh.runCommand,
+  });
+  assert.equal(drift.windows[0].usedPercent, 1.73);
+  assert.equal(drift.windows[0].remainingPercent, 98.27);
 });
 

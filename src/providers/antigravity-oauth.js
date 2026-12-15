@@ -14,6 +14,7 @@
  *   3. the recorded fallback below.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,56 @@ import { join } from "node:path";
 import { requestJson } from "../http.js";
 
 export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
+const MAX_REFRESH_CACHE_ENTRIES = 64;
+
+/** @type {Map<string, { access: string, refresh: string, expires: number }>} */
+const defaultRefreshCache = new Map();
+
+/** @type {WeakMap<Function, Map<string, { access: string, refresh: string, expires: number }>>} */
+const scopedRefreshCaches = new WeakMap();
+
+/**
+ * Resolve the process-local in-memory refresh cache for a given `fetchFn`.
+ * Production calls share `defaultRefreshCache`; custom injected `fetchFn`
+ * instances stay isolated so hermetic tests cannot leak state across mocks.
+ *
+ * @param {typeof fetch | undefined} fetchFn
+ * @returns {Map<string, { access: string, refresh: string, expires: number }>}
+ */
+function refreshCacheFor(fetchFn) {
+  if (!fetchFn || fetchFn === fetch) return defaultRefreshCache;
+  let scoped = scopedRefreshCaches.get(fetchFn);
+  if (!scoped) {
+    scoped = new Map();
+    scopedRefreshCaches.set(fetchFn, scoped);
+  }
+  return scoped;
+}
+
+/**
+ * Hash a refresh token for process-local cache lookup without storing raw
+ * secret material as a map key.
+ *
+ * @param {string} refreshToken
+ * @returns {string}
+ */
+function refreshCacheKey(refreshToken) {
+  return createHash("sha256").update(refreshToken).digest("hex");
+}
+
+/**
+ * Clear the process-local in-memory Antigravity refresh cache.
+ *
+ * @param {typeof fetch} [fetchFn]
+ */
+export function clearRefreshCache(fetchFn) {
+  if (fetchFn && fetchFn !== fetch) {
+    scopedRefreshCaches.delete(fetchFn);
+    return;
+  }
+  defaultRefreshCache.clear();
+}
 
 // Obfuscated identical to pi-antigravity to avoid triggering public secret scanners
 // on Google's public client desktop credentials.
@@ -176,8 +227,24 @@ export async function ensureFreshAccessToken(account, options = {}) {
   if (options.enabled === false) return { ok: Boolean(account.access), refreshed: false, error: "refresh disabled" };
   if (!account.refresh) return { ok: Boolean(account.access), refreshed: false, error: "no refresh token stored" };
 
+  const cache = refreshCacheFor(options.fetchFn);
+  const cacheKey = refreshCacheKey(account.refresh);
+  const cached = cache.get(cacheKey);
+  if (cached && cached.expires - bufferMs > now) {
+    account.access = cached.access;
+    account.refresh = cached.refresh;
+    account.expiresAtMs = cached.expires;
+    return { ok: true, refreshed: true };
+  }
+
   const result = await refreshAccessToken(account.refresh, { ...options, now });
   if ("error" in result) return { ok: Boolean(account.access), refreshed: false, error: result.error };
+
+  if (cache.size >= MAX_REFRESH_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(cacheKey, { access: result.access, refresh: result.refresh, expires: result.expires });
 
   account.access = result.access;
   account.refresh = result.refresh;

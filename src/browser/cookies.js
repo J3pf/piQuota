@@ -16,8 +16,11 @@ import { execFileSync } from "node:child_process";
 import { createDecipheriv, createHash, pbkdf2Sync } from "node:crypto";
 import { createRequire } from "node:module";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFile, mkdtemp } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+
+import { runCommandAsync } from "../exec.js";
 
 const require = createRequire(import.meta.url);
 let cachedDatabaseSync;
@@ -59,6 +62,7 @@ let sweptStaleCookieDirs = false;
  * @property {"plaintext" | "encrypted" | "unknown"} readability
  * @property {string} [note]
  * @property {string} [app]
+ * @property {boolean} [deferredInspection]
  */
 
 /**
@@ -107,7 +111,18 @@ export function firefoxRoots(options = {}) {
       }
     }
   }
-  return roots.filter((root) => existsSync(join(root, "profiles.ini")));
+  const seen = new Set();
+  /** @type {string[]} */
+  const uniqueRoots = [];
+  for (const root of roots) {
+    const resolved = resolve(root);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    if (existsSync(join(resolved, "profiles.ini"))) {
+      uniqueRoots.push(resolved);
+    }
+  }
+  return uniqueRoots;
 }
 
 /**
@@ -152,7 +167,8 @@ export function parseFirefoxProfiles(root) {
       isDefault: profile.isDefault,
       dir: profile.relative ? join(root, profile.dir) : profile.dir,
     }))
-    .filter((profile) => existsSync(join(profile.dir, "cookies.sqlite")));
+    .filter((profile) => existsSync(join(profile.dir, "cookies.sqlite")))
+    .sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
 }
 
 /**
@@ -223,6 +239,8 @@ const LINUX_CHROMIUM_BROWSERS = [
  * @returns {CookieStore[]}
  */
 function linuxChromiumStores(options = {}) {
+  const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
+  const inspectEagerly = options.inspectReadability === true;
   const env = options.env ?? process.env;
   const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_CONFIG_HOME : undefined;
   const configRoot =
@@ -244,11 +262,24 @@ function linuxChromiumStores(options = {}) {
     }
 
     for (const profile of profiles) {
-      for (const relative of [join(profile, "Cookies"), join(profile, "Network", "Cookies")]) {
+      for (const relative of [join(profile, "Network", "Cookies"), join(profile, "Cookies")]) {
         const dbPath = join(browserDir, relative);
         if (seen.has(dbPath) || !existsSync(dbPath)) continue;
         seen.add(dbPath);
-        const status = chromiumStoreReadability(dbPath, browser.app, options);
+        if (!sqliteAvailable) {
+          stores.push({
+            browser: "chromium",
+            path: dbPath,
+            profile: `linux:${browser.label}/${profile}`,
+            app: browser.app,
+            readability: "unknown",
+            note: "node:sqlite requires Node >= 22.5 to inspect Chromium cookie stores.",
+          });
+          continue;
+        }
+        const status = inspectEagerly
+          ? chromiumStoreReadability(dbPath, browser.app, options)
+          : { readability: /** @type {"plaintext"} */ ("plaintext"), deferredInspection: true };
         stores.push({
           browser: "chromium",
           path: dbPath,
@@ -368,6 +399,67 @@ function linuxChromiumPassword(app, options = {}) {
 }
 
 /**
+ * Asynchronous counterpart to `linuxChromiumPassword` so Secret Service
+ * lookups do not block the event loop during parallel provider polling.
+ *
+ * @param {string} app
+ * @param {{ secretTool?: (args: string[]) => string | null }} [options]
+ * @returns {Promise<string | null>}
+ */
+async function linuxChromiumPasswordAsync(app, options = {}) {
+  if (typeof options.secretTool === "function") {
+    return linuxChromiumPassword(app, options);
+  }
+  if (secretStoragePasswords.has(app)) return secretStoragePasswords.get(app);
+  if (secretStoragePasswords.has("__unavailable__")) return null;
+
+  const candidates = [app];
+  if (app !== "chromium") candidates.push("chromium");
+  if (app !== "chrome") candidates.push("chrome");
+
+  let password = null;
+  for (const candidate of candidates) {
+    if (secretStoragePasswords.has(candidate)) {
+      const cached = secretStoragePasswords.get(candidate);
+      if (cached) {
+        password = cached;
+        break;
+      }
+      continue;
+    }
+    let candidatePassword = null;
+    let serviceUnavailable = false;
+    for (const args of [
+      ["lookup", "application", candidate],
+      ["lookup", "service", `${candidate} Safe Storage`],
+    ]) {
+      const outcome = await runCommandAsync("secret-tool", args, { timeoutMs: 2000 });
+      if (outcome.status === 0) {
+        const value = outcome.stdout.replace(/[\r\n]+$/, "");
+        if (value.length > 0) {
+          candidatePassword = value;
+          break;
+        }
+      } else if (outcome.timedOut || (outcome.error && /ENOENT|ETIMEDOUT|timed out/i.test(outcome.error))) {
+        serviceUnavailable = true;
+        break;
+      }
+    }
+    secretStoragePasswords.set(candidate, candidatePassword);
+    if (candidatePassword) {
+      password = candidatePassword;
+      break;
+    }
+    if (serviceUnavailable) {
+      secretStoragePasswords.set("__unavailable__", null);
+      break;
+    }
+  }
+  secretStoragePasswords.set(app, password);
+  return password;
+}
+
+/**
  * @param {Buffer} bytes
  * @returns {boolean}
  */
@@ -406,7 +498,7 @@ const pbkdf2KeyCache = new Map();
  * callers/tests to supply an already-resolved Safe Storage password.
  *
  * @param {Buffer | Uint8Array} encryptedValue
- * @param {{ app?: string, host?: string, password?: string | null, secretTool?: (args: string[]) => string | null }} [options]
+ * @param {{ app?: string, host?: string, metaVersion?: number | null, password?: string | null, secretTool?: (args: string[]) => string | null }} [options]
  * @returns {string | null}
  */
 export function decryptLinuxChromiumCookie(encryptedValue, options = {}) {
@@ -429,9 +521,8 @@ export function decryptLinuxChromiumCookie(encryptedValue, options = {}) {
     const decipher = createDecipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
     const decrypted = Buffer.concat([decipher.update(encrypted.subarray(3)), decipher.final()]);
     let payload = decrypted;
-    if (hasHostDigestPrefix(decrypted, options.host)) {
-      payload = decrypted.subarray(32);
-    } else if (version === "v11" && decrypted.length > 32 && !hasKnownCookiePrefix(decrypted)) {
+    const hasMetaDigest = typeof options.metaVersion === "number" && options.metaVersion >= 24 && decrypted.length > 32;
+    if (hasMetaDigest || hasHostDigestPrefix(decrypted, options.host)) {
       payload = decrypted.subarray(32);
     }
     if (payload.length === 0) return null;
@@ -447,8 +538,70 @@ function isPrintableAscii(bytes) {
   return bytes.length > 0 && bytes.every((byte) => byte >= 0x20 && byte <= 0x7e);
 }
 
-/** @type {Map<string, { mtimeMs: number, size: number, status: { readability: "plaintext" | "encrypted" | "unknown", note?: string } }>} */
+/** @type {Map<string, { mtimeMs: number, size: number, walMtimeMs: number, walSize: number, status: { readability: "plaintext" | "encrypted" | "unknown", note?: string } }>} */
 const readabilityCache = new Map();
+
+const CHROMIUM_ENCRYPTED_NOTE =
+  "Chromium OSCrypt cookies need a supported v10 value or an unlocked Secret Service Safe Storage entry for this browser.";
+const CHROMIUM_UNREADABLE_NOTE =
+  "Chromium cookie database could not be inspected; its encrypted values may require the browser's Secret Service Safe Storage entry.";
+
+/**
+ * Stat a SQLite database together with its optional `-wal` sidecar so WAL
+ * writes without checkpointing invalidate cached readability entries.
+ *
+ * @param {string} dbPath
+ * @returns {{ mtimeMs: number, size: number, walMtimeMs: number, walSize: number } | null}
+ */
+function statDbWithWal(dbPath) {
+  try {
+    const st = statSync(dbPath);
+    let walMtimeMs = 0;
+    let walSize = 0;
+    try {
+      const walSt = statSync(`${dbPath}-wal`);
+      walMtimeMs = walSt.mtimeMs;
+      walSize = walSt.size;
+    } catch {
+      // No WAL sidecar present.
+    }
+    return { mtimeMs: st.mtimeMs, size: st.size, walMtimeMs, walSize };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {string} app
+ * @param {string} dbPath
+ * @returns {{ readability: "plaintext" | "encrypted" | "unknown", note?: string } | null}
+ */
+function getCachedReadability(app, dbPath) {
+  const sig = statDbWithWal(dbPath);
+  if (!sig) return null;
+  const cached = readabilityCache.get(`${app}:${dbPath}`);
+  if (
+    cached &&
+    cached.mtimeMs === sig.mtimeMs &&
+    cached.size === sig.size &&
+    cached.walMtimeMs === sig.walMtimeMs &&
+    cached.walSize === sig.walSize
+  ) {
+    return cached.status;
+  }
+  return null;
+}
+
+/**
+ * @param {string} app
+ * @param {string} dbPath
+ * @param {{ readability: "plaintext" | "encrypted" | "unknown", note?: string }} status
+ */
+function setCachedReadability(app, dbPath, status) {
+  const sig = statDbWithWal(dbPath);
+  if (!sig) return;
+  readabilityCache.set(`${app}:${dbPath}`, { ...sig, status });
+}
 
 /**
  * Decide whether the encrypted values in a Linux Chromium database are
@@ -469,18 +622,9 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
     };
   }
   const canCache = typeof options.secretTool !== "function";
-  const cacheKey = `${app}:${dbPath}`;
-  let st = null;
   if (canCache) {
-    try {
-      st = statSync(dbPath);
-      const cached = readabilityCache.get(cacheKey);
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        return cached.status;
-      }
-    } catch {
-      st = null;
-    }
+    const cached = getCachedReadability(app, dbPath);
+    if (cached) return cached;
   }
   let copy = null;
   let database;
@@ -502,23 +646,17 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
       const version = encrypted.subarray(0, 3).toString("ascii");
       if (version === "v10") continue;
       if (version === "v11" && linuxChromiumPassword(app, options)) continue;
-      status = {
-        readability: "encrypted",
-        note: "Chromium OSCrypt cookies need a supported v10 value or an unlocked Secret Service Safe Storage entry for this browser.",
-      };
+      status = { readability: "encrypted", note: CHROMIUM_ENCRYPTED_NOTE };
       break;
     }
   } catch {
-    status = {
-      readability: "encrypted",
-      note: "Chromium cookie database could not be inspected; its encrypted values may require the browser's Secret Service Safe Storage entry.",
-    };
+    status = { readability: "encrypted", note: CHROMIUM_UNREADABLE_NOTE };
   } finally {
     try { database?.close(); } catch {}
     copy?.cleanup();
   }
-  if (canCache && st) {
-    readabilityCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, status });
+  if (canCache) {
+    setCachedReadability(app, dbPath, status);
   }
   return status;
 }
@@ -631,6 +769,52 @@ function withCopy(dbPath) {
 }
 
 /**
+ * Asynchronous counterpart to `withCopy` using `fs.promises.copyFile` so
+ * copying large browser databases does not stall the event loop.
+ *
+ * @param {string} dbPath
+ * @returns {Promise<{ dir: string, db: string, cleanup: () => void }>}
+ */
+async function withCopyAsync(dbPath) {
+  sweepStaleCookieTempDirs();
+  const dir = await mkdtemp(join(tmpdir(), "pi-quota-cookies-"));
+  const target = join(dir, "cookies.sqlite");
+  const cleanupFn = () => {
+    activeCookieCleanups.delete(cleanupFn);
+    if (activeCookieCleanups.size === 0) detachSignalHandlers();
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best effort.
+    }
+  };
+  activeCookieCleanups.add(cleanupFn);
+  attachSignalHandlers();
+
+  try {
+    await copyFile(dbPath, target);
+  } catch (error) {
+    cleanupFn();
+    throw error;
+  }
+
+  for (const suffix of ["-wal", "-shm"]) {
+    const source = `${dbPath}${suffix}`;
+    try {
+      await copyFile(source, `${target}${suffix}`);
+    } catch {
+      // Missing, locked or vanished sidecar is not fatal.
+    }
+  }
+
+  return {
+    dir,
+    db: target,
+    cleanup: cleanupFn,
+  };
+}
+
+/**
  * Normalize a cookie host for exact/parent-domain matching.
  *
  * @param {string} host
@@ -641,10 +825,178 @@ function normalizeCookieHost(host) {
 }
 
 /**
+ * Read available column names for a SQLite table so optional expiry/recency
+ * columns are used whenever present without breaking minimal schemas.
+ *
+ * @param {any} database
+ * @param {"moz_cookies" | "cookies"} tableName
+ * @returns {Set<string>}
+ */
+function tableColumns(database, tableName) {
+  try {
+    const info = database.prepare(`pragma table_info(${tableName})`).all();
+    return new Set(info.map((col) => String(col.name).toLowerCase()));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * @param {unknown} expiry
+ * @param {number} nowMs
+ * @returns {boolean}
+ */
+function isFirefoxCookieExpired(expiry, nowMs) {
+  if (expiry === null || expiry === undefined) return false;
+  const value = Number(expiry);
+  if (!Number.isFinite(value) || value <= 0) return false;
+  const expiresMs = value > 1e11 ? value : value * 1000;
+  return expiresMs <= nowMs;
+}
+
+/**
+ * @param {unknown} expiresWebkitMs
+ * @param {number} nowMs
+ * @returns {boolean}
+ */
+function isChromiumCookieExpired(expiresWebkitMs, nowMs) {
+  if (expiresWebkitMs === null || expiresWebkitMs === undefined) return false;
+  const value = Number(expiresWebkitMs);
+  if (!Number.isFinite(value) || value <= 0) return false;
+  // `expires_utc / 1000.0` converts WebKit microseconds (since 1601-01-01 UTC)
+  // to milliseconds inside SQLite so 64-bit values (~1.34e16) never overflow
+  // JS MAX_SAFE_INTEGER in node:sqlite.
+  const expiresMs = value - 11_644_473_600_000;
+  return expiresMs <= nowMs;
+}
+
+/**
+ * Execute a Firefox `moz_cookies` query on an open database, filtering expired
+ * cookies and ordering most-recently accessed/created rows first.
+ *
+ * @param {any} database
+ * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @returns {Array<{ host: string, name: string, value: string, path: string }>}
+ */
+function queryFirefoxDatabase(database, query) {
+  const nowMs = query.now ?? Date.now();
+  const cols = tableColumns(database, "moz_cookies");
+  const hasExpiry = cols.has("expiry");
+  const selectCols = hasExpiry ? "host, name, value, path, expiry" : "host, name, value, path";
+  const orderParts = [];
+  if (cols.has("lastaccessed")) orderParts.push("lastAccessed desc");
+  if (cols.has("creationtime")) orderParts.push("creationTime desc");
+  orderParts.push("rowid desc");
+  const orderClause = ` order by ${orderParts.join(", ")}`;
+
+  /** @type {Array<{ host: string, name: string, value: string, path: string, expiry?: unknown }>} */
+  let rows;
+  if (typeof query.host === "string" && query.host.length > 0) {
+    const bareHost = normalizeCookieHost(query.host);
+    if (query.name) {
+      if (query.name.startsWith("__Host-")) {
+        rows = database
+          .prepare(`select ${selectCols} from moz_cookies where lower(host) = ? and name = ?${orderClause}`)
+          .all(bareHost, query.name);
+      } else {
+        rows = database
+          .prepare(`select ${selectCols} from moz_cookies where lower(host) in (?, ?) and name = ?${orderClause}`)
+          .all(bareHost, `.${bareHost}`, query.name);
+      }
+    } else {
+      rows = database
+        .prepare(`select ${selectCols} from moz_cookies where lower(host) in (?, ?)${orderClause}`)
+        .all(bareHost, `.${bareHost}`)
+        .filter((row) => !row.name?.startsWith("__Host-") || String(row.host ?? "").toLowerCase() === bareHost);
+    }
+  } else {
+    const sql = query.name
+      ? `select ${selectCols} from moz_cookies where host like ? and name = ?${orderClause}`
+      : `select ${selectCols} from moz_cookies where host like ?${orderClause}`;
+    const statement = database.prepare(sql);
+    rows = query.name
+      ? statement.all(query.hostLike, query.name)
+      : statement.all(query.hostLike);
+  }
+
+  return rows
+    .filter((row) => !hasExpiry || !isFirefoxCookieExpired(row.expiry, nowMs))
+    .map(({ host, name, value, path }) => ({ host, name, value, path }));
+}
+
+/**
+ * Execute a Chromium `cookies` query on an open database, filtering expired
+ * cookies, ordering by recency descending, and reading `meta.version`.
+ *
+ * @param {any} database
+ * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @returns {{ rows: Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>, metaVersion: number | null }}
+ */
+function queryChromiumDatabase(database, query) {
+  const nowMs = query.now ?? Date.now();
+  let metaVersion = null;
+  try {
+    const metaRow = database.prepare("select value from meta where key = 'version'").get();
+    const parsed = Number(metaRow?.value);
+    if (Number.isFinite(parsed)) metaVersion = parsed;
+  } catch {
+    // Minimal or legacy schemas may omit the `meta` table.
+  }
+
+  const cols = tableColumns(database, "cookies");
+  const hasExpiresUtc = cols.has("expires_utc");
+  const selectCols = hasExpiresUtc
+    ? "host_key as host, name, value, encrypted_value, path, (expires_utc / 1000.0) as expires_webkit_ms"
+    : "host_key as host, name, value, encrypted_value, path";
+  const orderParts = [];
+  if (cols.has("last_access_utc")) orderParts.push("last_access_utc desc");
+  if (cols.has("last_update_utc")) orderParts.push("last_update_utc desc");
+  if (cols.has("creation_utc")) orderParts.push("creation_utc desc");
+  orderParts.push("rowid desc");
+  const orderClause = ` order by ${orderParts.join(", ")}`;
+
+  /** @type {Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string, expires_webkit_ms?: unknown }>} */
+  let rows;
+  if (typeof query.host === "string" && query.host.length > 0) {
+    const bareHost = normalizeCookieHost(query.host);
+    if (query.name) {
+      if (query.name.startsWith("__Host-")) {
+        rows = database
+          .prepare(`select ${selectCols} from cookies where lower(host_key) = ? and name = ?${orderClause}`)
+          .all(bareHost, query.name);
+      } else {
+        rows = database
+          .prepare(`select ${selectCols} from cookies where lower(host_key) in (?, ?) and name = ?${orderClause}`)
+          .all(bareHost, `.${bareHost}`, query.name);
+      }
+    } else {
+      rows = database
+        .prepare(`select ${selectCols} from cookies where lower(host_key) in (?, ?)${orderClause}`)
+        .all(bareHost, `.${bareHost}`)
+        .filter((row) => !row.name?.startsWith("__Host-") || String(row.host ?? "").toLowerCase() === bareHost);
+    }
+  } else {
+    const sql = query.name
+      ? `select ${selectCols} from cookies where host_key like ? and name = ?${orderClause}`
+      : `select ${selectCols} from cookies where host_key like ?${orderClause}`;
+    rows = query.name
+      ? database.prepare(sql).all(query.hostLike, query.name)
+      : database.prepare(sql).all(query.hostLike);
+  }
+
+  return {
+    metaVersion,
+    rows: rows
+      .filter((row) => !hasExpiresUtc || !isChromiumCookieExpired(row.expires_webkit_ms, nowMs))
+      .map(({ host, name, value, encrypted_value, path }) => ({ host, name, value, encrypted_value, path })),
+  };
+}
+
+/**
  * Query Firefox's `moz_cookies`.
  *
  * @param {string} dbPath
- * @param {{ host?: string, hostLike?: string, name?: string }} query
+ * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
  * @returns {Array<{ host: string, name: string, value: string, path: string }>}
  */
 export function readFirefoxCookies(dbPath, query) {
@@ -659,39 +1011,39 @@ export function readFirefoxCookies(dbPath, query) {
     } catch {
       database = new DatabaseSync(copy.db);
     }
-    /** @type {unknown[]} */
-    let rows;
-    if (typeof query.host === "string" && query.host.length > 0) {
-      const bareHost = normalizeCookieHost(query.host);
-      if (query.name) {
-        if (query.name.startsWith("__Host-")) {
-          rows = database
-            .prepare("select host, name, value, path from moz_cookies where lower(host) = ? and name = ?")
-            .all(bareHost, query.name);
-        } else {
-          rows = database
-            .prepare("select host, name, value, path from moz_cookies where lower(host) in (?, ?) and name = ?")
-            .all(bareHost, `.${bareHost}`, query.name);
-        }
-      } else {
-        rows = database
-          .prepare("select host, name, value, path from moz_cookies where lower(host) in (?, ?)")
-          .all(bareHost, `.${bareHost}`)
-          .filter((row) => {
-            const r = /** @type {{ host?: string, name?: string }} */ (row);
-            return !r.name?.startsWith("__Host-") || String(r.host ?? "").toLowerCase() === bareHost;
-          });
-      }
-    } else {
-      const sql = query.name
-        ? "select host, name, value, path from moz_cookies where host like ? and name = ?"
-        : "select host, name, value, path from moz_cookies where host like ?";
-      const statement = database.prepare(sql);
-      rows = query.name
-        ? statement.all(query.hostLike, query.name)
-        : statement.all(query.hostLike);
+    return queryFirefoxDatabase(database, query);
+  } catch {
+    return [];
+  } finally {
+    try {
+      database?.close();
+    } catch {
+      // Ignore.
     }
-    return /** @type {Array<{ host: string, name: string, value: string, path: string }>} */ (rows);
+    copy?.cleanup();
+  }
+}
+
+/**
+ * Asynchronous Firefox `moz_cookies` reader using non-blocking file copies.
+ *
+ * @param {string} dbPath
+ * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @returns {Promise<Array<{ host: string, name: string, value: string, path: string }>>}
+ */
+export async function readFirefoxCookiesAsync(dbPath, query) {
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return [];
+  let copy = null;
+  let database;
+  try {
+    copy = await withCopyAsync(dbPath);
+    try {
+      database = new DatabaseSync(copy.db, { readOnly: true });
+    } catch {
+      database = new DatabaseSync(copy.db);
+    }
+    return queryFirefoxDatabase(database, query);
   } catch {
     return [];
   } finally {
@@ -708,12 +1060,12 @@ export function readFirefoxCookies(dbPath, query) {
  * Query Chromium's `cookies` table from a private database copy.
  *
  * @param {string} dbPath
- * @param {{ host?: string, hostLike?: string, name?: string }} query
- * @returns {Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>}
+ * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @returns {{ ok: boolean, rows: Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>, metaVersion: number | null }}
  */
-function readChromiumCookies(dbPath, query) {
+function readChromiumCookiesResult(dbPath, query) {
   const DatabaseSync = loadDatabaseSync();
-  if (!DatabaseSync) return [];
+  if (!DatabaseSync) return { ok: false, rows: [], metaVersion: null };
   let copy = null;
   let database;
   try {
@@ -723,43 +1075,59 @@ function readChromiumCookies(dbPath, query) {
     } catch {
       database = new DatabaseSync(copy.db);
     }
-    /** @type {unknown[]} */
-    let rows;
-    if (typeof query.host === "string" && query.host.length > 0) {
-      const bareHost = normalizeCookieHost(query.host);
-      if (query.name) {
-        if (query.name.startsWith("__Host-")) {
-          rows = database
-            .prepare("select host_key as host, name, value, encrypted_value, path from cookies where lower(host_key) = ? and name = ?")
-            .all(bareHost, query.name);
-        } else {
-          rows = database
-            .prepare("select host_key as host, name, value, encrypted_value, path from cookies where lower(host_key) in (?, ?) and name = ?")
-            .all(bareHost, `.${bareHost}`, query.name);
-        }
-      } else {
-        rows = database
-          .prepare("select host_key as host, name, value, encrypted_value, path from cookies where lower(host_key) in (?, ?)")
-          .all(bareHost, `.${bareHost}`)
-          .filter((row) => {
-            const r = /** @type {{ host?: string, name?: string }} */ (row);
-            return !r.name?.startsWith("__Host-") || String(r.host ?? "").toLowerCase() === bareHost;
-          });
-      }
-    } else {
-      const sql = query.name
-        ? "select host_key as host, name, value, encrypted_value, path from cookies where host_key like ? and name = ?"
-        : "select host_key as host, name, value, encrypted_value, path from cookies where host_key like ?";
-      rows = query.name
-        ? database.prepare(sql).all(query.hostLike, query.name)
-        : database.prepare(sql).all(query.hostLike);
-    }
-    return /** @type {Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>} */ (rows);
+    const { rows, metaVersion } = queryChromiumDatabase(database, query);
+    return { ok: true, rows, metaVersion };
   } catch {
-    return [];
+    return { ok: false, rows: [], metaVersion: null };
   } finally {
     try { database?.close(); } catch {}
     copy?.cleanup();
+  }
+}
+
+/**
+ * Asynchronous Chromium `cookies` table reader using non-blocking file copies.
+ *
+ * @param {string} dbPath
+ * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @returns {Promise<{ ok: boolean, rows: Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>, metaVersion: number | null }>}
+ */
+async function readChromiumCookiesResultAsync(dbPath, query) {
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return { ok: false, rows: [], metaVersion: null };
+  let copy = null;
+  let database;
+  try {
+    copy = await withCopyAsync(dbPath);
+    try {
+      database = new DatabaseSync(copy.db, { readOnly: true });
+    } catch {
+      database = new DatabaseSync(copy.db);
+    }
+    const { rows, metaVersion } = queryChromiumDatabase(database, query);
+    return { ok: true, rows, metaVersion };
+  } catch {
+    return { ok: false, rows: [], metaVersion: null };
+  } finally {
+    try { database?.close(); } catch {}
+    copy?.cleanup();
+  }
+}
+
+/**
+ * Mark a deferred Chromium store as encrypted and record it in the readability
+ * cache when no custom test `secretTool` override is active.
+ *
+ * @param {CookieStore} store
+ * @param {string} note
+ * @param {{ secretTool?: (args: string[]) => string | null }} options
+ */
+function markChromiumStoreEncrypted(store, note, options) {
+  store.readability = "encrypted";
+  store.note = note;
+  store.deferredInspection = false;
+  if (typeof options.secretTool !== "function") {
+    setCachedReadability(store.app ?? "chromium", store.path, { readability: "encrypted", note });
   }
 }
 
@@ -773,6 +1141,7 @@ function readChromiumCookies(dbPath, query) {
  *   home?: string,
  *   usersRoot?: string,
  *   platform?: string,
+ *   now?: number,
  *   secretTool?: (args: string[]) => string | null,
  * }} options
  * @returns {{
@@ -789,30 +1158,72 @@ export function findCookie(options) {
   let scanned = 0;
 
   for (const store of readable) {
-    scanned += 1;
-    const query = { host: options.host, name: options.name };
-    const rows = store.browser === "firefox"
-      ? readFirefoxCookies(store.path, query)
-      : readChromiumCookies(store.path, query);
-    for (const row of rows) {
+    const query = { host: options.host, name: options.name, now: options.now };
+    if (store.browser === "firefox") {
+      scanned += 1;
+      const rows = readFirefoxCookies(store.path, query);
+      for (const row of rows) {
+        if (row.value && row.value.length > 0) {
+          return { found: true, value: row.value, store, candidates: scanned, encryptedOnly: false };
+        }
+      }
+      continue;
+    }
+
+    if (store.deferredInspection && typeof options.secretTool !== "function") {
+      const cached = getCachedReadability(store.app ?? "chromium", store.path);
+      if (cached && cached.readability === "encrypted") {
+        store.readability = "encrypted";
+        store.note = cached.note;
+        store.deferredInspection = false;
+        continue;
+      }
+    }
+
+    const result = readChromiumCookiesResult(store.path, query);
+    if (!result.ok) {
+      if (store.deferredInspection) {
+        markChromiumStoreEncrypted(store, CHROMIUM_UNREADABLE_NOTE, options);
+        continue;
+      }
+      scanned += 1;
+      continue;
+    }
+
+    let sawLockedEncryptedRow = false;
+    for (const row of result.rows) {
       if (row.value && row.value.length > 0) {
+        scanned += 1;
         return { found: true, value: row.value, store, candidates: scanned, encryptedOnly: false };
       }
-      if (store.browser === "chromium" && row.encrypted_value?.length > 0) {
+      if (row.encrypted_value?.length > 0) {
         const value = decryptLinuxChromiumCookie(row.encrypted_value, {
           app: store.app ?? "chromium",
           host: row.host || options.host,
+          metaVersion: result.metaVersion,
           secretTool: options.secretTool,
         });
-        if (value) return { found: true, value, store, candidates: scanned, encryptedOnly: false };
+        if (value) {
+          scanned += 1;
+          return { found: true, value, store, candidates: scanned, encryptedOnly: false };
+        }
+        const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
+        if (version !== "v10") sawLockedEncryptedRow = true;
       }
+    }
+    if (sawLockedEncryptedRow && store.deferredInspection) {
+      markChromiumStoreEncrypted(store, CHROMIUM_ENCRYPTED_NOTE, options);
+    } else {
+      scanned += 1;
     }
   }
 
+  const hasEncrypted = stores.some((store) => store.readability === "encrypted");
+  const hasUnknown = stores.some((store) => store.readability === "unknown");
   return {
     found: false,
     candidates: scanned,
-    encryptedOnly: scanned === 0 && stores.length > 0,
+    encryptedOnly: scanned === 0 && hasEncrypted && !hasUnknown,
   };
 }
 
@@ -821,7 +1232,7 @@ export function findCookie(options) {
  * one database copy and query.
  *
  * @param {CookieStore} store
- * @param {{ host: string, names: string[], secretTool?: (args: string[]) => string | null }} options
+ * @param {{ host: string, names: string[], now?: number, secretTool?: (args: string[]) => string | null }} options
  * @returns {Record<string, string>}
  */
 export function findCookiesInStore(store, options) {
@@ -830,25 +1241,155 @@ export function findCookiesInStore(store, options) {
   if (store.readability !== "plaintext") return hits;
   const targetNames = new Set(options.names);
   const bareHost = normalizeCookieHost(options.host);
-  const query = { host: options.host };
-  const rows = store.browser === "firefox"
-    ? readFirefoxCookies(store.path, query)
-    : readChromiumCookies(store.path, query);
-  for (const row of rows) {
+  const query = { host: options.host, now: options.now };
+
+  if (store.browser === "firefox") {
+    const rows = readFirefoxCookies(store.path, query);
+    for (const row of rows) {
+      if (!targetNames.has(row.name) || hits[row.name]) continue;
+      if (row.name.startsWith("__Host-") && String(row.host).toLowerCase() !== bareHost) continue;
+      if (row.value && row.value.length > 0) {
+        hits[row.name] = row.value;
+        if (Object.keys(hits).length === targetNames.size) break;
+      }
+    }
+    return hits;
+  }
+
+  if (store.deferredInspection && typeof options.secretTool !== "function") {
+    const cached = getCachedReadability(store.app ?? "chromium", store.path);
+    if (cached && cached.readability === "encrypted") {
+      store.readability = "encrypted";
+      store.note = cached.note;
+      store.deferredInspection = false;
+      return hits;
+    }
+  }
+
+  const result = readChromiumCookiesResult(store.path, query);
+  if (!result.ok) {
+    if (store.deferredInspection) {
+      markChromiumStoreEncrypted(store, CHROMIUM_UNREADABLE_NOTE, options);
+    }
+    return hits;
+  }
+
+  let sawLockedEncryptedRow = false;
+  for (const row of result.rows) {
     if (!targetNames.has(row.name) || hits[row.name]) continue;
     if (row.name.startsWith("__Host-") && String(row.host).toLowerCase() !== bareHost) continue;
     if (row.value && row.value.length > 0) {
       hits[row.name] = row.value;
+      if (Object.keys(hits).length === targetNames.size) break;
       continue;
     }
-    if (store.browser === "chromium" && row.encrypted_value?.length > 0) {
+    if (row.encrypted_value?.length > 0) {
       const value = decryptLinuxChromiumCookie(row.encrypted_value, {
         app: store.app ?? "chromium",
         host: row.host || options.host,
+        metaVersion: result.metaVersion,
         secretTool: options.secretTool,
       });
-      if (value) hits[row.name] = value;
+      if (value) {
+        hits[row.name] = value;
+        if (Object.keys(hits).length === targetNames.size) break;
+      } else {
+        const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
+        if (version !== "v10") sawLockedEncryptedRow = true;
+      }
     }
+  }
+
+  if (Object.keys(hits).length === 0 && sawLockedEncryptedRow && store.deferredInspection) {
+    markChromiumStoreEncrypted(store, CHROMIUM_ENCRYPTED_NOTE, options);
+  }
+  return hits;
+}
+
+/**
+ * Asynchronous counterpart to `findCookiesInStore` using non-blocking database
+ * copies and non-blocking Secret Service lookups.
+ *
+ * @param {CookieStore} store
+ * @param {{ host: string, names: string[], now?: number, secretTool?: (args: string[]) => string | null }} options
+ * @returns {Promise<Record<string, string>>}
+ */
+export async function findCookiesInStoreAsync(store, options) {
+  /** @type {Record<string, string>} */
+  const hits = {};
+  if (store.readability !== "plaintext") return hits;
+  const targetNames = new Set(options.names);
+  const bareHost = normalizeCookieHost(options.host);
+  const query = { host: options.host, now: options.now };
+
+  if (store.browser === "firefox") {
+    const rows = await readFirefoxCookiesAsync(store.path, query);
+    for (const row of rows) {
+      if (!targetNames.has(row.name) || hits[row.name]) continue;
+      if (row.name.startsWith("__Host-") && String(row.host).toLowerCase() !== bareHost) continue;
+      if (row.value && row.value.length > 0) {
+        hits[row.name] = row.value;
+        if (Object.keys(hits).length === targetNames.size) break;
+      }
+    }
+    return hits;
+  }
+
+  if (store.deferredInspection && typeof options.secretTool !== "function") {
+    const cached = getCachedReadability(store.app ?? "chromium", store.path);
+    if (cached && cached.readability === "encrypted") {
+      store.readability = "encrypted";
+      store.note = cached.note;
+      store.deferredInspection = false;
+      return hits;
+    }
+  }
+
+  const result = await readChromiumCookiesResultAsync(store.path, query);
+  if (!result.ok) {
+    if (store.deferredInspection) {
+      markChromiumStoreEncrypted(store, CHROMIUM_UNREADABLE_NOTE, options);
+    }
+    return hits;
+  }
+
+  let resolvedV11Password;
+  let sawLockedEncryptedRow = false;
+  for (const row of result.rows) {
+    if (!targetNames.has(row.name) || hits[row.name]) continue;
+    if (row.name.startsWith("__Host-") && String(row.host).toLowerCase() !== bareHost) continue;
+    if (row.value && row.value.length > 0) {
+      hits[row.name] = row.value;
+      if (Object.keys(hits).length === targetNames.size) break;
+      continue;
+    }
+    if (row.encrypted_value?.length > 0) {
+      const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
+      /** @type {{ app: string, host: string, metaVersion: number | null, password?: string | null, secretTool?: (args: string[]) => string | null }} */
+      const decryptOpts = {
+        app: store.app ?? "chromium",
+        host: row.host || options.host,
+        metaVersion: result.metaVersion,
+        secretTool: options.secretTool,
+      };
+      if (version === "v11") {
+        if (resolvedV11Password === undefined) {
+          resolvedV11Password = await linuxChromiumPasswordAsync(store.app ?? "chromium", options);
+        }
+        decryptOpts.password = resolvedV11Password;
+      }
+      const value = decryptLinuxChromiumCookie(row.encrypted_value, decryptOpts);
+      if (value) {
+        hits[row.name] = value;
+        if (Object.keys(hits).length === targetNames.size) break;
+      } else if (version !== "v10") {
+        sawLockedEncryptedRow = true;
+      }
+    }
+  }
+
+  if (Object.keys(hits).length === 0 && sawLockedEncryptedRow && store.deferredInspection) {
+    markChromiumStoreEncrypted(store, CHROMIUM_ENCRYPTED_NOTE, options);
   }
   return hits;
 }

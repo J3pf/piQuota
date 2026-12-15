@@ -97,22 +97,55 @@ async function requestGhJson(path, options) {
 }
 
 /**
- * @param {unknown} items
- * @param {"Actions" | "actions"} product
- * @param {"grossQuantity" | "quantity"} quantityField
- * @returns {{ total: number, count: number } | null}
+ * Return the included-minute multiplier for a standard GitHub-hosted runner SKU,
+ * or `null` for non-compute or billed larger-runner SKUs (which do not draw
+ * from the monthly included-minutes allowance).
+ *
+ * Standard multipliers per GitHub Actions billing rules:
+ *   - Standard Linux:   1x
+ *   - Standard Windows: 2x
+ *   - Standard macOS:   10x
+ *
+ * @param {unknown} sku
+ * @returns {number | null}
  */
-function sumLinuxMinutes(items, product, quantityField) {
-  if (!Array.isArray(items)) return null;
+function standardRunnerMultiplier(sku) {
+  if (typeof sku !== "string") return null;
+  const normalized = sku.trim().toLowerCase();
+  if (!normalized) return null;
+  if (/(?:^|_|-)(?:storage|self[_-]?hosted|gpu|larger|large|xlarge|medium|custom)(?:$|_|-)/.test(normalized)) {
+    return null;
+  }
+  const coreMatch = normalized.match(/(?:^|_|-)(\d+)[_-]?cores?(?:$|_|-)/);
+  if (coreMatch && Number(coreMatch[1]) > 2) return null;
+  if (normalized.includes("macos")) return 10;
+  if (normalized.includes("windows")) return 2;
+  if (normalized.includes("linux")) return 1;
+  return null;
+}
+
+/**
+ * Sum included-minute consumption across standard GitHub-hosted runners
+ * (Linux 1x, Windows 2x, macOS 10x), excluding billed larger runners.
+ *
+ * @param {unknown[]} items
+ * @param {"grossQuantity" | "quantity"} quantityField
+ * @returns {{ total: number, count: number }}
+ */
+function sumIncludedMinutes(items, quantityField) {
   let total = 0;
   let count = 0;
   for (const item of items) {
     const row = record(item);
-    if (!row || row.product !== product || row.unitType !== "minutes") continue;
-    if (typeof row.sku !== "string" || !row.sku.toLowerCase().includes("linux")) continue;
+    if (!row) continue;
+    const product = typeof row.product === "string" ? row.product.trim().toLowerCase() : "";
+    const unitType = typeof row.unitType === "string" ? row.unitType.trim().toLowerCase() : "";
+    if (product !== "actions" || unitType !== "minutes") continue;
+    const multiplier = standardRunnerMultiplier(row.sku);
+    if (multiplier === null) continue;
     const quantity = row[quantityField];
     if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity < 0) continue;
-    total += quantity;
+    total += quantity * multiplier;
     count += 1;
   }
   return { total, count };
@@ -129,13 +162,17 @@ function repoAttributions(items, repoFilter) {
   const totals = new Map();
   for (const item of items) {
     const row = record(item);
-    if (!row || row.product !== "actions" || row.unitType !== "minutes") continue;
-    if (typeof row.sku !== "string" || !row.sku.toLowerCase().includes("linux")) continue;
+    if (!row) continue;
+    const product = typeof row.product === "string" ? row.product.trim().toLowerCase() : "";
+    const unitType = typeof row.unitType === "string" ? row.unitType.trim().toLowerCase() : "";
+    if (product !== "actions" || unitType !== "minutes") continue;
+    const multiplier = standardRunnerMultiplier(row.sku);
+    if (multiplier === null) continue;
     if (typeof row.quantity !== "number" || !Number.isFinite(row.quantity) || row.quantity < 0) continue;
     if (typeof row.repositoryName !== "string" || row.repositoryName.trim() === "") continue;
     const name = redact(row.repositoryName.trim());
     if (repoFilter.length > 0 && !allowed.has(row.repositoryName.trim())) continue;
-    totals.set(name, (totals.get(name) ?? 0) + row.quantity);
+    totals.set(name, (totals.get(name) ?? 0) + row.quantity * multiplier);
   }
   return [...totals].map(([name, minutes]) => ({ name, minutes }))
     .sort((a, b) => b.minutes - a.minutes || a.name.localeCompare(b.name));
@@ -180,34 +217,6 @@ function nextMonthReset(now) {
  * } | { ok: false, error: string }>}
  */
 async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, repoFilter }) {
-  let allowance;
-  let plan = null;
-  let isUser = false;
-
-  if (overrideAllowance !== undefined) {
-    allowance = overrideAllowance;
-  } else {
-    let organization = await requestGhJson(`/orgs/${encodeURIComponent(org)}`, { runCommand, timeoutMs, env });
-    if (!organization.ok) {
-      const user = await requestGhJson(`/users/${encodeURIComponent(org)}`, { runCommand, timeoutMs, env });
-      if (user.ok) {
-        organization = user;
-        isUser = true;
-      } else {
-        return { ok: false, error: organization.error };
-      }
-    }
-    const organizationBody = record(organization.body);
-    const rawPlan = record(organizationBody?.plan)?.name;
-    const normalizedPlan = typeof rawPlan === "string" ? rawPlan.toLowerCase() : "";
-    const planAllowance = ALLOWANCES[normalizedPlan];
-    if (!planAllowance) {
-      return { ok: false, error: `GitHub organization plan is missing or unsupported; set PI_QUOTA_GITHUB_ACTIONS_MINUTES to a positive monthly allowance (supported plans: free, pro, team, enterprise_cloud).` };
-    }
-    allowance = planAllowance;
-    plan = normalizedPlan;
-  }
-
   const encodedOrg = encodeURIComponent(org);
   const current = new Date(now);
   const year = current.getUTCFullYear();
@@ -218,22 +227,69 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
       requestGhJson(`${basePath}/settings/billing/usage?year=${year}&month=${month}`, { runCommand, timeoutMs, env }),
     ]);
 
-  let [summary, detailed] = await fetchBillingPair(isUser ? `/users/${encodedOrg}` : `/organizations/${encodedOrg}`);
-  if (!summary.ok && summary.notFound && !isUser && overrideAllowance !== undefined) {
-    const userBilling = await fetchBillingPair(`/users/${encodedOrg}`);
-    if (userBilling[0].ok) {
-      [summary, detailed] = userBilling;
+  let allowance;
+  let plan = null;
+  let summary;
+  let detailed;
+
+  if (overrideAllowance !== undefined) {
+    allowance = overrideAllowance;
+    [summary, detailed] = await fetchBillingPair(`/organizations/${encodedOrg}`);
+    if (!summary.ok && summary.notFound) {
+      const userBilling = await fetchBillingPair(`/users/${encodedOrg}`);
+      if (userBilling[0].ok) {
+        [summary, detailed] = userBilling;
+      }
+    }
+  } else {
+    // Speculatively parallelize `/orgs/<org>` with organization billing calls
+    // so healthy organization lookups complete in a single round-trip.
+    const [orgResp, orgSummary, orgDetailed] = await Promise.all([
+      requestGhJson(`/orgs/${encodedOrg}`, { runCommand, timeoutMs, env }),
+      requestGhJson(`/organizations/${encodedOrg}/settings/billing/usage/summary?product=Actions`, { runCommand, timeoutMs, env }),
+      requestGhJson(`/organizations/${encodedOrg}/settings/billing/usage?year=${year}&month=${month}`, { runCommand, timeoutMs, env }),
+    ]);
+
+    let accountResp = orgResp;
+    let isUser = false;
+    if (!orgResp.ok) {
+      // Only fall back to `/users/<org>` on a 404 Not Found; never double-spawn
+      // on auth failures (401/403), rate limits, or timeouts.
+      if (!orgResp.notFound) {
+        return { ok: false, error: orgResp.error };
+      }
+      const userResp = await requestGhJson(`/users/${encodedOrg}`, { runCommand, timeoutMs, env });
+      if (!userResp.ok) {
+        return { ok: false, error: orgResp.error };
+      }
+      accountResp = userResp;
+      isUser = true;
+    }
+
+    const organizationBody = record(accountResp.body);
+    const rawPlan = record(organizationBody?.plan)?.name;
+    const normalizedPlan = typeof rawPlan === "string" ? rawPlan.toLowerCase() : "";
+    const planAllowance = ALLOWANCES[normalizedPlan];
+    if (!planAllowance) {
+      return { ok: false, error: `GitHub organization plan is missing or unsupported; set PI_QUOTA_GITHUB_ACTIONS_MINUTES to a positive monthly allowance (supported plans: free, pro, team, enterprise_cloud).` };
+    }
+    allowance = planAllowance;
+    plan = normalizedPlan;
+
+    if (isUser) {
+      [summary, detailed] = await fetchBillingPair(`/users/${encodedOrg}`);
+    } else {
+      summary = orgSummary;
+      detailed = orgDetailed;
     }
   }
+
   if (!summary.ok) return { ok: false, error: summary.error };
   const summaryBody = record(summary.body);
   if (!summaryBody || !Array.isArray(summaryBody.usageItems)) {
     return { ok: false, error: "GitHub Actions usage summary was empty or malformed; verify organization billing access and the GitHub API response shape." };
   }
-  const usage = sumLinuxMinutes(summaryBody.usageItems, "Actions", "grossQuantity");
-  if (!usage) {
-    return { ok: false, error: "GitHub Actions usage summary contained no Linux minute rows; verify organization billing access and the GitHub API response shape." };
-  }
+  const usage = sumIncludedMinutes(summaryBody.usageItems, "grossQuantity");
 
   // Per-repo attribution is optional enrichment for `note`; degrade gracefully
   // when `/settings/billing/usage` fails or has an unexpected shape while summary succeeded.
@@ -243,7 +299,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
     : [];
 
   const usedPercent = Math.min(100, Math.max(0, Math.round((usage.total / allowance) * 100 * 100) / 100));
-  const remainingPercent = Math.min(100, Math.max(0, 100 - usedPercent));
+  const remainingPercent = Math.min(100, Math.max(0, Math.round((100 - usedPercent) * 100) / 100));
   const reset = nextMonthReset(now);
   const window = windowFromSeconds(MONTHLY_WINDOW_SECONDS);
   const left = Math.max(0, allowance - usage.total);

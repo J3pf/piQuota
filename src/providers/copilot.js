@@ -57,8 +57,9 @@ function windowFromSnapshot(snapshot, id, label, resetIso, now) {
   const usedPct = clampPercent(100 - remainingPct);
   let note = null;
   if (entitlement !== null && remaining !== null) {
-    const usedCount = Math.max(0, entitlement - remaining);
-    note = `${usedCount}/${entitlement} requests`;
+    const usedCount = Math.max(0, Math.round((entitlement - remaining) * 100) / 100);
+    const entitlementDisplay = Math.round(entitlement * 100) / 100;
+    note = `${usedCount}/${entitlementDisplay} requests`;
   }
   return buildWindow({
     id,
@@ -119,7 +120,7 @@ export async function fetchQuota(credential, options = {}) {
 
   const body = record(response.body) ?? {};
   const plan = stringValue(body.copilot_plan) ?? stringValue(body.sku) ?? credential.planType ?? null;
-  const resetRaw = body.quota_reset_date ?? body.quota_reset_date_utc ?? null;
+  const resetRaw = body.quota_reset_date_utc ?? body.quota_reset_date ?? null;
   const resets = parseReset(resetRaw, now);
   const snapshots = record(body.quota_snapshots) ?? {};
 
