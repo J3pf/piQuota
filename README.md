@@ -65,13 +65,13 @@ shuvquota, and it never writes to a credential file.
 | OpenRouter (auto) | `openrouter.key` | `GET openrouter.ai/api/v1/key` + `/api/v1/credits` | ✅ key limit + prepaid credit balance |
 | GitHub Actions (opt-in) | Authenticated `gh` CLI | `gh api /organizations/<org>/settings/billing/usage/summary?product=Actions` | ✅ org-wide monthly Linux minutes, plan-derived allowance |
 
-**Antigravity has two sources.** Pi's own `antigravity.access` wins whenever it
-exists: one fast HTTP call, with the token refreshed in memory. Installations
-driven by `@estebanforge/pi-antigravity-bridge`, or by any other client that
-speaks ACP to Google's `agy` CLI, never put a Google token in Pi at all: the CLI
-owns that identity, so piQuota falls back to `agy --print /usage --output-format
-json`. That command prints the same account buckets (both groups, `5h` and
-`weekly`) and burns zero tokens, at the cost of a few seconds per uncached run.
+**Antigravity has two sources.** In `auto` mode, Pi's own `antigravity.access`
+runs first when it is active or refreshable in memory (one fast HTTP call). When
+Pi has no `antigravity` entry, its token is expired and non-refreshable, or the
+refresh/API call fails authentication (401/403/`invalid_grant`), piQuota falls
+back automatically to `agy --print /usage --output-format json`. That command
+prints the same account buckets (both groups, `5h` and `weekly`) and burns zero
+tokens, at the cost of a few seconds per uncached run.
 `PI_QUOTA_ANTIGRAVITY_SOURCE=pi` forbids the fallback, `agy` forces it, and
 `PI_QUOTA_AGY_BIN` overrides binary discovery.
 
@@ -490,7 +490,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 258 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 267 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store

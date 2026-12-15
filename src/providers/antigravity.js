@@ -150,7 +150,7 @@ function writeCachedProjectInfo(identity, info, options = {}) {
  * @param {string} base
  * @param {typeof fetch | undefined} fetchFn
  * @param {number | undefined} timeoutMs
- * @returns {Promise<string | null>}
+ * @returns {Promise<{ projectId: string | null, authError: boolean }>}
  */
 async function resolveProjectId(access, base, fetchFn, timeoutMs) {
   const response = await requestJson(`${base}/v1internal:loadCodeAssist`, {
@@ -165,12 +165,15 @@ async function resolveProjectId(access, base, fetchFn, timeoutMs) {
     fetchFn,
     timeoutMs,
   });
-  if (!response.ok) return null;
+  if (!response.ok) return { projectId: null, authError: Boolean(response.authError) };
   const body = record(response.body);
   const project = body?.cloudaicompanionProject;
-  if (typeof project === "string" && project) return project;
+  if (typeof project === "string" && project) return { projectId: project, authError: false };
   const projectRecord = record(project);
-  return stringValue(projectRecord?.id) ?? stringValue(projectRecord?.name);
+  return {
+    projectId: stringValue(projectRecord?.id) ?? stringValue(projectRecord?.name),
+    authError: false,
+  };
 }
 
 /**
@@ -279,9 +282,14 @@ export async function fetchQuota(credential, options = {}) {
 
   for (const cloudBase of orderedBases) {
     if (!projectId && account.access) {
-      projectId = await resolveProjectId(account.access, cloudBase, fetchFn, options.timeoutMs);
+      const resolved = await resolveProjectId(account.access, cloudBase, fetchFn, options.timeoutMs);
+      projectId = resolved.projectId;
       if (projectId) {
         writeCachedProjectInfo(credential.identity, { projectId, base: cloudBase }, options);
+      } else if (resolved.authError) {
+        authFailed = true;
+        lastError = "Antigravity token rejected; run /login antigravity in Pi";
+        continue;
       }
     }
     if (!projectId) {

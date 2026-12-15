@@ -2,8 +2,16 @@
  * Family aliases, family resolution and diagnostic explain formatting.
  */
 
+import { loadAgyCredential, resolveAgySource } from "../auth/agy-auth.js";
 import { describeClaudeCodeSource } from "../auth/claude-code-auth.js";
-import { describeStore, loadCodexCliCredential, loadPiCredentials, resolveAuthPaths } from "../auth/pi-auth.js";
+import {
+  checkFreshness,
+  describeStore,
+  loadCodexCliCredential,
+  loadPiCredentials,
+  normalizeCodexSourceMode,
+  resolveAuthPaths,
+} from "../auth/pi-auth.js";
 import { describeCache, resolveCachePath } from "../cache.js";
 import { FAMILIES } from "../engine.js";
 import { redact } from "../http.js";
@@ -70,12 +78,26 @@ export function explainLines(families) {
   const loaded = loadPiCredentials({});
   const counts = new Map();
   for (const credential of loaded.credentials) counts.set(credential.family, (counts.get(credential.family) ?? 0) + 1);
-  const codexCli = (counts.get("codex") ?? 0) === 0 ? loadCodexCliCredential({}) : null;
-  if (codexCli) counts.set("codex", 1);
+  const codexSource = normalizeCodexSourceMode(process.env.PI_QUOTA_CODEX_SOURCE);
+  const codexCli = codexSource !== "pi" ? loadCodexCliCredential({}) : null;
+  if (codexCli && (counts.get("codex") ?? 0) === 0) counts.set("codex", 1);
+  const agySource = resolveAgySource({});
+  const agyCli = agySource !== "pi" ? loadAgyCredential({}) : null;
+  if (agyCli && (counts.get("antigravity") ?? 0) === 0) counts.set("antigravity", 1);
   const allFamilies = [...FAMILIES, "copilot", "openrouter"];
   lines.push("  credentials: " + allFamilies.map((family) => `${family}=${counts.get(family) ?? 0}`).join(" "));
   if (codexCli) {
-    lines.push(`  Codex CLI fallback store: ${codexCli.source} (read-only, refresh_token never read)`);
+    const freshness = checkFreshness(codexCli);
+    const expiryLabel =
+      freshness.expiresInMin === null
+        ? "expiry unknown"
+        : freshness.fresh
+          ? `expires in ${freshness.expiresInMin}m`
+          : `expired ${Math.abs(freshness.expiresInMin)}m ago`;
+    lines.push(`  Codex CLI store (${codexSource}): ${codexCli.source} (${expiryLabel}, read-only, refresh_token never read)`);
+  }
+  if (agyCli) {
+    lines.push(`  Antigravity CLI (${agySource}): ${agyCli.source} (zero-token /usage fallback)`);
   }
   lines.push("  fields read from auth.json: type, access, refresh, expires, accountId, projectId, email, key");
   lines.push("  derived from the Codex JWT (payload only): chatgpt_account_id, chatgpt_plan_type, email");
@@ -100,7 +122,8 @@ export function explainLines(families) {
         ` · expires in: ${claudeCode.expiresInMin === null ? "unknown" : `${claudeCode.expiresInMin}m`}` +
         ` · plan: ${claudeCode.plan ?? "unknown"}`,
     );
-  } else if (claudeCode.error) {
+  }
+  if (claudeCode.error) {
     lines.push(`    ${redact(claudeCode.error)}`);
   }
   lines.push("  fields read from that store: claudeAiOauth.accessToken, expiresAt, subscriptionType, rateLimitTier");

@@ -67,7 +67,7 @@ export function resolveAgySource(options = {}) {
  * install directories (Pi runs from GUI shells that do not always inherit a
  * login PATH).
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string, platform?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, home?: string, platform?: string, systemDirs?: string[] }} [options]
  * @returns {string | null}
  */
 export function resolveAgyBinary(options = {}) {
@@ -85,7 +85,13 @@ export function resolveAgyBinary(options = {}) {
   }
   const home = options.home ?? homedir();
   for (const relative of HOME_BIN_DIRS) dirs.add(join(home, relative));
-  for (const dir of SYSTEM_BIN_DIRS) dirs.add(dir);
+  // With a substituted `home` (tests, sandboxes), skip host system directories
+  // unless `systemDirs` is passed explicitly so a developer's `/usr/bin/agy`
+  // never leaks into hermetic tests.
+  const systemDirs =
+    options.systemDirs ??
+    (options.home && options.home !== homedir() ? [] : SYSTEM_BIN_DIRS);
+  for (const dir of systemDirs) dirs.add(dir);
 
   const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
   for (const dir of dirs) {

@@ -519,3 +519,318 @@ test("PI_QUOTA_ANTIGRAVITY_SOURCE=pi keeps the missing-credential message", asyn
   assert.equal(antigravity.notConfigured, true);
   assert.match(antigravity.error ?? "", /no antigravity credential in the Pi store/);
 });
+
+test("codex auto mode prefers a fresh Codex CLI token over an expired Pi token", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-codex-expired-pi-"));
+  const piStore = join(home, "pi-auth.json");
+  const codexStore = join(home, "codex-auth.json");
+
+  writeFileSync(
+    piStore,
+    JSON.stringify({
+      "openai-codex": {
+        type: "oauth",
+        access: "pi-expired-access",
+        refresh: "rt_pi_expired",
+        expires: NOW - 30 * 24 * 3600 * 1000,
+        accountId: "acc-pi-old",
+      },
+    }),
+  );
+
+  const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({
+      exp: Math.floor(NOW / 1000) + 3600,
+      "https://api.openai.com/profile": { email: "cli-fresh@example.com" },
+      "https://api.openai.com/auth": { chatgpt_account_id: "acc-cli-fresh", chatgpt_plan_type: "plus" },
+    }),
+  ).toString("base64url");
+  const cliToken = `${header}.${payload}.sig`;
+  writeFileSync(
+    codexStore,
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: { access_token: cliToken, refresh_token: "rt_cli_never_load", account_id: "acc-cli-fresh" },
+    }),
+  );
+
+  const { fetchFn, calls } = fullRoutes();
+  const report = await collectQuota({
+    paths: [piStore],
+    codexAuthPath: codexStore,
+    claudeCodePaths: [],
+    now: NOW,
+    fetchFn,
+    families: ["codex"],
+    env: {},
+    home,
+    stores: [],
+    allowBrowser: false,
+  });
+
+  assert.equal(calls.length, 1, "expired Pi token is skipped when Codex CLI token is fresh");
+  assert.equal(calls[0].init.headers.Authorization, `Bearer ${cliToken}`);
+  const codex = report.byFamily.codex[0];
+  assert.equal(codex.ok, true);
+  assert.equal(codex.sourceKind, "codex-cli");
+  assert.equal(report.warnings.some((w) => w.includes("Pi token expired")), false);
+});
+
+test("codex auto mode falls back to Codex CLI on 401/403 from Pi, while PI_QUOTA_CODEX_SOURCE=pi stays pinned", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-codex-401-"));
+  const piStore = join(home, "pi-auth.json");
+  const codexStore = join(home, "codex-auth.json");
+
+  writeFileSync(
+    piStore,
+    JSON.stringify({
+      "openai-codex": {
+        type: "oauth",
+        access: "pi-rejected-access",
+        refresh: "rt_pi",
+        expires: NOW + 3600 * 1000,
+        accountId: "acc-pi",
+      },
+    }),
+  );
+
+  const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({
+      exp: Math.floor(NOW / 1000) + 3600,
+      "https://api.openai.com/auth": { chatgpt_account_id: "acc-cli-ok", chatgpt_plan_type: "pro" },
+    }),
+  ).toString("base64url");
+  const cliToken = `${header}.${payload}.sig`;
+  writeFileSync(
+    codexStore,
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: { access_token: cliToken, account_id: "acc-cli-ok" },
+    }),
+  );
+
+  const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+    if (init?.headers?.Authorization === "Bearer pi-rejected-access") {
+      return jsonResponse({ detail: "unauthorized" }, { status: 401 });
+    }
+    return jsonResponse({ ...codexUsageBody(), plan_type: "pro" });
+  });
+
+  const report = await collectQuota({
+    paths: [piStore],
+    codexAuthPath: codexStore,
+    claudeCodePaths: [],
+    now: NOW,
+    fetchFn,
+    families: ["codex"],
+    env: {},
+    home,
+    stores: [],
+    allowBrowser: false,
+  });
+
+  assert.equal(report.byFamily.codex[0].ok, true);
+  assert.equal(report.byFamily.codex[0].sourceKind, "codex-cli");
+  assert.equal(report.byFamily.codex[0].plan, "pro");
+
+  const pinnedPi = await collectQuota({
+    paths: [piStore],
+    codexAuthPath: codexStore,
+    claudeCodePaths: [],
+    now: NOW,
+    fetchFn,
+    families: ["codex"],
+    env: { PI_QUOTA_CODEX_SOURCE: "pi" },
+    home,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(pinnedPi.byFamily.codex[0].ok, false);
+  assert.equal(pinnedPi.byFamily.codex[0].sourceKind, "pi");
+});
+
+test("antigravity auto mode prefers agy CLI when Pi token is expired and non-refreshable", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-agy-expired-"));
+  const authPath = join(dir, "auth.json");
+  writeFileSync(
+    authPath,
+    JSON.stringify({
+      antigravity: {
+        type: "oauth",
+        access: "ya29.FAKE-expired-no-refresh",
+        expires: NOW - 3600 * 1000,
+        projectId: "proj-expired",
+      },
+    }),
+  );
+
+  let httpCalls = 0;
+  const fetchFn = /** @type {typeof fetch} */ (async () => {
+    httpCalls += 1;
+    return jsonResponse({}, { status: 401 });
+  });
+  let agyCalls = 0;
+  const runCommand = () => {
+    agyCalls += 1;
+    return { status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null };
+  };
+
+  const report = await collectQuota({
+    paths: [authPath],
+    claudeCodePaths: [],
+    now: NOW,
+    families: ["antigravity"],
+    fetchFn,
+    runCommand,
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy" },
+    home: dir,
+    stores: [],
+    allowBrowser: false,
+  });
+
+  assert.equal(httpCalls, 0, "expired non-refreshable Pi token is bypassed when agy is available");
+  assert.equal(agyCalls, 1);
+  assert.equal(report.byFamily.antigravity[0].ok, true);
+  assert.equal(report.byFamily.antigravity[0].sourceKind, "agy-cli");
+});
+
+test("antigravity auto mode falls back to agy CLI when Pi refresh fails or Cloud Code rejects the token", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-agy-fallback-"));
+  const authPath = join(dir, "auth.json");
+  writeFileSync(
+    authPath,
+    JSON.stringify({
+      antigravity: {
+        type: "oauth",
+        access: "ya29.FAKE-expired",
+        refresh: "1//FAKE-revoked-refresh",
+        expires: NOW - 3600 * 1000,
+        projectId: "proj-revoked",
+      },
+    }),
+  );
+
+  // Case 1: Google OAuth refresh fails with 400 invalid_grant.
+  const refreshFailFetch = /** @type {typeof fetch} */ (async () =>
+    jsonResponse({ error: "invalid_grant", error_description: "Token has been expired or revoked." }, { status: 400 }));
+  let agyCalls = 0;
+  const runCommand = () => {
+    agyCalls += 1;
+    return { status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null };
+  };
+
+  const afterRefreshFail = await collectQuota({
+    paths: [authPath],
+    claudeCodePaths: [],
+    now: NOW,
+    families: ["antigravity"],
+    fetchFn: refreshFailFetch,
+    runCommand,
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy" },
+    home: dir,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(agyCalls, 1);
+  assert.equal(afterRefreshFail.byFamily.antigravity[0].ok, true);
+  assert.equal(afterRefreshFail.byFamily.antigravity[0].sourceKind, "agy-cli");
+  assert.equal(afterRefreshFail.warnings.some((w) => w.includes("Pi token expired")), false);
+
+  // Case 2: Fresh-looking Pi token without projectId gets 401 on loadCodeAssist.
+  writeFileSync(
+    authPath,
+    JSON.stringify({
+      antigravity: {
+        type: "oauth",
+        access: "ya29.FAKE-rejected",
+        expires: NOW + 3600 * 1000,
+      },
+    }),
+  );
+  const rejectFetch = /** @type {typeof fetch} */ (async () =>
+    jsonResponse({ error: { message: "Request had invalid authentication credentials." } }, { status: 401 }));
+
+  const afterReject = await collectQuota({
+    paths: [authPath],
+    claudeCodePaths: [],
+    now: NOW,
+    families: ["antigravity"],
+    fetchFn: rejectFetch,
+    runCommand,
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy" },
+    home: dir,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(agyCalls, 2);
+  assert.equal(afterReject.byFamily.antigravity[0].ok, true);
+  assert.equal(afterReject.byFamily.antigravity[0].sourceKind, "agy-cli");
+
+  // Explicit PI_QUOTA_ANTIGRAVITY_SOURCE=pi must not fall back to agy.
+  const pinnedPi = await collectQuota({
+    paths: [authPath],
+    claudeCodePaths: [],
+    now: NOW,
+    families: ["antigravity"],
+    fetchFn: rejectFetch,
+    runCommand: () => {
+      throw new Error("agy must not run when source is pinned to pi");
+    },
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy", PI_QUOTA_ANTIGRAVITY_SOURCE: "pi" },
+    home: dir,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(pinnedPi.byFamily.antigravity[0].ok, false);
+  assert.equal(pinnedPi.byFamily.antigravity[0].sourceKind, "pi");
+  assert.match(pinnedPi.byFamily.antigravity[0].error ?? "", /Antigravity token rejected/);
+});
+
+test("claude auto mode falls back from rejected Claude Code token to Pi when Pi succeeds", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-claude-fallback-"));
+  const usersRoot = join(home, "no-windows-profiles");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  writeFileSync(
+    join(home, ".claude", ".credentials.json"),
+    JSON.stringify({
+      claudeAiOauth: { accessToken: "sk-ant-oat01-FAKE-rejected-cc", expiresAt: NOW - 60_000, subscriptionType: "pro" },
+    }),
+  );
+
+  const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+    if (init?.headers?.Authorization === "Bearer sk-ant-oat01-FAKE-rejected-cc") {
+      return jsonResponse({ error: { message: "unauthorized" } }, { status: 401 });
+    }
+    return jsonResponse(claudeUsageBody());
+  });
+
+  const report = await collectQuota({
+    paths: [FIXTURE],
+    now: NOW,
+    fetchFn,
+    families: ["claude"],
+    env: {},
+    home,
+    usersRoot,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(report.byFamily.claude[0].ok, true);
+  assert.equal(report.byFamily.claude[0].sourceKind, "pi");
+
+  const pinned = await collectQuota({
+    paths: [FIXTURE],
+    now: NOW,
+    fetchFn,
+    families: ["claude"],
+    env: { PI_QUOTA_CLAUDE_SOURCE: "claude-code" },
+    home,
+    usersRoot,
+    stores: [],
+    allowBrowser: false,
+  });
+  assert.equal(pinned.byFamily.claude[0].ok, false);
+  assert.equal(pinned.byFamily.claude[0].sourceKind, "claude-code");
+});

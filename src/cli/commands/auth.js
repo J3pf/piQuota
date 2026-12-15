@@ -5,6 +5,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 
+import { loadAgyCredential } from "../../auth/agy-auth.js";
 import { describeClaudeCodeSource } from "../../auth/claude-code-auth.js";
 import { describeStore, loadCodexCliCredential, loadPiCredentials, resolveAuthPaths } from "../../auth/pi-auth.js";
 import { discoverCookieStores, findCookie } from "../../browser/cookies.js";
@@ -212,6 +213,8 @@ export async function authStatus() {
   out(`  claude cli ${claudeCode.ok && claudeCode.path ? `${claudeCode.path} (${claudeCode.plan ?? "oauth"})` : "not found"}`);
   const codexCli = loadCodexCliCredential({});
   out(`  codex cli  ${codexCli ? `${codexCli.source} (${codexCli.planType ?? "oauth"})` : "not found"}`);
+  const agyCli = loadAgyCredential({});
+  out(`  agy cli    ${agyCli ? agyCli.source : "not found"}`);
   const hasOpenCodeKey = loaded.credentials.some((c) => c.family === "opencode-go" && Boolean(c.key || c.access)) || Boolean(process.env.OPENCODE_API_KEY);
   const stores = discoverCookieStores({});
   const cookie = resolveCookie({ stores });

@@ -11,7 +11,9 @@ import test from "node:test";
 
 import {
   checkFreshness,
+  loadCodexCliCredential,
   loadPiCredentials,
+  normalizeCodexSourceMode,
   normalizeCredential,
   readAuthStore,
   resolveAuthPaths,
@@ -133,6 +135,38 @@ test("freshness is derived from the stored expiry and never refreshes", () => {
   const withoutExpiry = normalizeCredential("opencode-go", { type: "api_key", key: "sk-fake" }, "/tmp/auth.json");
   assert.ok(withoutExpiry);
   assert.equal(checkFreshness(withoutExpiry).fresh, true);
+});
+
+test("loadCodexCliCredential honours CODEX_HOME and PI_QUOTA_CODEX_SOURCE without reading refresh_token", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-codex-home-"));
+  const codexHome = join(dir, "custom-codex");
+  mkdirSync(codexHome, { recursive: true });
+  const access = makeFakeJwt({
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_home", chatgpt_plan_type: "plus" },
+    "https://api.openai.com/profile": { email: "codex-home@example.com" },
+    exp: 1_893_456_000,
+  });
+  writeFileSync(
+    join(codexHome, "auth.json"),
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: { access_token: access, refresh_token: "rt_never_exposed", account_id: "acct_codex_home" },
+    }),
+  );
+
+  assert.equal(normalizeCodexSourceMode("cli"), "codex-cli");
+  assert.equal(normalizeCodexSourceMode("pi"), "pi");
+  assert.equal(normalizeCodexSourceMode(undefined), "auto");
+
+  const cred = loadCodexCliCredential({ home: dir, env: { CODEX_HOME: codexHome } });
+  assert.ok(cred);
+  assert.equal(cred.source, join(codexHome, "auth.json"));
+  assert.equal(cred.sourceKind, "codex-cli");
+  assert.equal(cred.accountId, "acct_codex_home");
+  assert.equal(cred.refresh, undefined);
+  assert.equal(JSON.stringify(cred).includes("rt_never_exposed"), false);
+
+  assert.equal(loadCodexCliCredential({ home: dir, env: { CODEX_HOME: codexHome, PI_QUOTA_CODEX_SOURCE: "pi" } }), null);
 });
 
 /**

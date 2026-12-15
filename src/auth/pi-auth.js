@@ -346,10 +346,30 @@ export function loadPiCredentials(options = {}) {
 }
 
 /**
- * Read-only fallback reader for the Codex CLI store (`~/.codex/auth.json`).
+ * Codex source selection mode (`PI_QUOTA_CODEX_SOURCE`).
  *
- * Used only when Pi's own `auth.json` has no `openai-codex` entry (for example
- * when the user signed in via Pi 1.5+ `/login openai` and also uses Codex CLI).
+ * `auto` uses Pi's `openai-codex` entry when active, prefers `~/.codex/auth.json`
+ * when Pi's entry is missing or expired and the CLI store is fresh, and falls
+ * back to the CLI store on auth failure. `pi` and `codex-cli` pin one source.
+ */
+export const CODEX_SOURCE_MODES = ["auto", "codex-cli", "pi"];
+
+/**
+ * @param {unknown} value
+ * @returns {"auto" | "codex-cli" | "pi"}
+ */
+export function normalizeCodexSourceMode(value) {
+  const mode = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (mode === "pi") return "pi";
+  if (mode === "codex-cli" || mode === "codex" || mode === "cli") return "codex-cli";
+  return "auto";
+}
+
+/**
+ * Read-only reader for the Codex CLI store (`$CODEX_HOME/auth.json` or `~/.codex/auth.json`).
+ *
+ * Used in `auto` mode when Pi's own `auth.json` has no `openai-codex` entry, when
+ * Pi's token is expired/rejected, or when `PI_QUOTA_CODEX_SOURCE=codex-cli`.
  * Opens with `flag: "r"` and never reads or carries `refresh_token`.
  *
  * @param {{
@@ -362,7 +382,7 @@ export function loadPiCredentials(options = {}) {
  */
 export function loadCodexCliCredential(options = {}) {
   const env = options.env ?? process.env;
-  if (options.codexAuthPath === null || text(env.PI_QUOTA_CODEX_SOURCE)?.toLowerCase() === "pi") {
+  if (options.codexAuthPath === null || normalizeCodexSourceMode(env.PI_QUOTA_CODEX_SOURCE) === "pi") {
     return null;
   }
   const explicitPath = options.codexAuthPath ?? text(env.PI_QUOTA_CODEX_AUTH_PATH);
@@ -371,7 +391,8 @@ export function loadCodexCliCredential(options = {}) {
   if (!explicitPath && Array.isArray(options.paths)) {
     return null;
   }
-  const candidatePath = explicitPath ?? join(options.home ?? homedir(), ".codex", "auth.json");
+  const codexHome = text(env.CODEX_HOME);
+  const candidatePath = explicitPath ?? (codexHome ? join(codexHome, "auth.json") : join(options.home ?? homedir(), ".codex", "auth.json"));
   if (!existsSync(candidatePath)) return null;
 
   let parsed;

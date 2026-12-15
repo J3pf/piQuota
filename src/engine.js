@@ -6,7 +6,14 @@
  * degraded result with an actionable message.
  */
 
-import { checkFreshness, LABEL_BY_FAMILY, loadCodexCliCredential, loadPiCredentials, resolveAuthPaths } from "./auth/pi-auth.js";
+import {
+  checkFreshness,
+  LABEL_BY_FAMILY,
+  loadCodexCliCredential,
+  loadPiCredentials,
+  normalizeCodexSourceMode,
+  resolveAuthPaths,
+} from "./auth/pi-auth.js";
 import { loadAgyCredential, resolveAgySource } from "./auth/agy-auth.js";
 import { loadClaudeCodeCredential } from "./auth/claude-code-auth.js";
 import { redact } from "./http.js";
@@ -94,7 +101,16 @@ export function resolveClaudeCredentials(input) {
   const fromPi = input.credentials.filter((credential) => credential.family === "claude");
   const claudeCodePaths = input.claudeCodePaths === undefined ? undefined : input.claudeCodePaths;
 
-  if (mode === "pi") return { credentials: fromPi, mode, unavailable: null, claudeCodePaths: claudeCodePaths ?? [], recoveredLock: null };
+  if (mode === "pi") {
+    return {
+      credentials: fromPi,
+      fallbackCredentials: [],
+      mode,
+      unavailable: null,
+      claudeCodePaths: claudeCodePaths ?? [],
+      recoveredLock: null,
+    };
+  }
 
   const claudeCode = loadClaudeCodeCredential({
     env: input.env,
@@ -108,6 +124,7 @@ export function resolveClaudeCredentials(input) {
   if (claudeCode.ok) {
     return {
       credentials: [claudeCode.credential],
+      fallbackCredentials: mode === "auto" ? fromPi : [],
       mode: "claude-code",
       unavailable: null,
       claudeCodePaths: claudeCode.paths,
@@ -117,6 +134,7 @@ export function resolveClaudeCredentials(input) {
   if (mode === "claude-code") {
     return {
       credentials: [],
+      fallbackCredentials: [],
       mode,
       unavailable: claudeCode.error,
       claudeCodePaths: claudeCode.paths,
@@ -125,6 +143,7 @@ export function resolveClaudeCredentials(input) {
   }
   return {
     credentials: fromPi,
+    fallbackCredentials: [],
     mode: "pi",
     unavailable: null,
     claudeCodePaths: claudeCode.paths,
@@ -229,21 +248,19 @@ export async function collectQuota(options = {}) {
       })
     : {
         credentials: [],
+        fallbackCredentials: [],
         mode: normalizeClaudeSourceMode(env.PI_QUOTA_CLAUDE_SOURCE),
         unavailable: null,
         claudeCodePaths: options.claudeCodePaths ?? [],
         recoveredLock: null,
       };
 
-  /**
-   * @param {string} family
-   * @returns {import("./auth/pi-auth.js").PiCredential[]}
-   */
+  const codexSource = normalizeCodexSourceMode(env.PI_QUOTA_CODEX_SOURCE);
   const piCodexCredentials = families.includes("codex")
     ? loaded.credentials.filter((credential) => credential.family === "codex")
     : [];
   const codexCliFallback =
-    families.includes("codex") && piCodexCredentials.length === 0
+    families.includes("codex") && codexSource !== "pi"
       ? loadCodexCliCredential({
           env,
           home: options.home,
@@ -257,7 +274,7 @@ export async function collectQuota(options = {}) {
     ? loaded.credentials.filter((credential) => credential.family === "antigravity")
     : [];
   const antigravityCliFallback =
-    families.includes("antigravity") && (piAntigravityCredentials.length === 0 || antigravitySource === "agy")
+    families.includes("antigravity") && antigravitySource !== "pi"
       ? loadAgyCredential({
           env,
           home: options.home,
@@ -267,19 +284,58 @@ export async function collectQuota(options = {}) {
         })
       : null;
 
-  const credentialsFor = (family) => {
-    if (family === "claude") return claude.credentials;
-    if (family === "codex") return piCodexCredentials.length > 0 ? piCodexCredentials : codexCliFallback ? [codexCliFallback] : [];
-    if (family === "antigravity") {
-      // The bridge-style installs keep the Google identity inside `agy`, so Pi's
-      // store has no `antigravity` entry to read. The CLI source replaces it
-      // unless the user pinned the source to `pi`.
-      if (antigravitySource === "agy" && antigravityCliFallback) return [antigravityCliFallback];
-      if (piAntigravityCredentials.length > 0) return piAntigravityCredentials;
-      return antigravityCliFallback ? [antigravityCliFallback] : [];
+  /**
+   * Resolve primary credentials and optional auto-mode fallback credentials for a family.
+   *
+   * In `auto` mode, active/non-expired native CLI credentials are preferred over
+   * expired Pi credentials, and native CLI stores remain available as a runtime
+   * fallback whenever Pi returns an authentication/refresh failure. Explicit
+   * source pins (`pi`, `claude-code`, `codex-cli`, `agy`) never fall back.
+   *
+   * @param {string} family
+   * @returns {{ credentials: import("./auth/pi-auth.js").PiCredential[], fallbacks: import("./auth/pi-auth.js").PiCredential[] }}
+   */
+  const credentialPlanFor = (family) => {
+    if (family === "claude") {
+      return { credentials: claude.credentials, fallbacks: claude.fallbackCredentials ?? [] };
     }
-    if (family === "github-actions") return [GH_CLI_CREDENTIAL];
-    return loaded.credentials.filter((credential) => credential.family === family);
+    if (family === "codex") {
+      if (codexSource === "pi") return { credentials: piCodexCredentials, fallbacks: [] };
+      if (codexSource === "codex-cli") return { credentials: codexCliFallback ? [codexCliFallback] : [], fallbacks: [] };
+      if (piCodexCredentials.length === 0) {
+        return { credentials: codexCliFallback ? [codexCliFallback] : [], fallbacks: [] };
+      }
+      if (!codexCliFallback) return { credentials: piCodexCredentials, fallbacks: [] };
+      const piHasFresh = piCodexCredentials.some((credential) => checkFreshness(credential, now).fresh);
+      const cliIsFresh = checkFreshness(codexCliFallback, now).fresh;
+      if (!piHasFresh && cliIsFresh) {
+        return { credentials: [codexCliFallback], fallbacks: [] };
+      }
+      return { credentials: piCodexCredentials, fallbacks: [codexCliFallback] };
+    }
+    if (family === "antigravity") {
+      // Explicit source pins never cross over.
+      if (antigravitySource === "pi") return { credentials: piAntigravityCredentials, fallbacks: [] };
+      if (antigravitySource === "agy") {
+        return { credentials: antigravityCliFallback ? [antigravityCliFallback] : [], fallbacks: [] };
+      }
+      if (piAntigravityCredentials.length === 0) {
+        return { credentials: antigravityCliFallback ? [antigravityCliFallback] : [], fallbacks: [] };
+      }
+      if (!antigravityCliFallback) return { credentials: piAntigravityCredentials, fallbacks: [] };
+      const piCanRun = piAntigravityCredentials.some(
+        (credential) => checkFreshness(credential, now).fresh || (Boolean(credential.refresh) && options.refresh !== false),
+      );
+      if (!piCanRun) {
+        return { credentials: [antigravityCliFallback], fallbacks: [] };
+      }
+      return { credentials: piAntigravityCredentials, fallbacks: [antigravityCliFallback] };
+    }
+    if (family === "github-actions") return { credentials: [GH_CLI_CREDENTIAL], fallbacks: [] };
+    return {
+      credentials: loaded.credentials.filter((credential) => credential.family === family),
+      fallbacks: [],
+    };
   };
 
   /** @type {Record<string, import("./model.js").QuotaResult[]>} */
@@ -299,7 +355,7 @@ export async function collectQuota(options = {}) {
 
   await Promise.all(
     families.map(async (family) => {
-      const credentials = credentialsFor(family);
+      const { credentials, fallbacks } = credentialPlanFor(family);
       if (credentials.length === 0) {
         // `notConfigured` is stated rather than inferred: the message now names a
         // second source, and every renderer keys off this flag to avoid painting a
@@ -311,7 +367,7 @@ export async function collectQuota(options = {}) {
             error:
               claude.unavailable && family === "claude"
                 ? claude.unavailable
-                : missingCredentialMessage(family, { hasOpenAi, hasOpenAiChatGptOAuth }),
+                : missingCredentialMessage(family, { hasOpenAi, hasOpenAiChatGptOAuth, codexSource }),
             notConfigured: true,
             source: loaded.paths[0] ?? resolveAuthPaths({ env, home: options.home })[0] ?? "~/.pi/agent/auth.json",
             now,
@@ -328,7 +384,7 @@ export async function collectQuota(options = {}) {
       // family is already known to be expired, waiting out a rate limit is useless
       // and misleading. We clear backoff immediately so the auth failure surfaces.
       const isRefreshable = (credential) =>
-        (family === "antigravity" && Boolean(credential.refresh) && options.refresh !== false) ||
+        (family === "antigravity" && credential.sourceKind !== "agy-cli" && Boolean(credential.refresh) && options.refresh !== false) ||
         (family === "copilot" && Boolean(credential.refresh));
       const hasExpiredToken = credentials.some((credential) => {
         if (isRefreshable(credential)) return false;
@@ -360,13 +416,19 @@ export async function collectQuota(options = {}) {
         return;
       }
 
-      /** @type {import("./model.js").QuotaResult[]} */
-      const results = [];
-      const familyWarnList = [];
-      for (const credential of credentials) {
+      /**
+       * Execute a single credential fetch and return its result plus any
+       * expiry warnings (without mutating family-level state yet so a
+       * successful fallback can supersede an expired primary cleanly).
+       *
+       * @param {import("./auth/pi-auth.js").PiCredential} credential
+       */
+      const executeCredential = async (credential) => {
         const freshness = checkFreshness(credential, now);
+        /** @type {string[]} */
+        const credWarnings = [];
         if (!freshness.fresh && !isRefreshable(credential)) {
-          familyWarnList.push(
+          credWarnings.push(
             `${family}: the ${expiredTokenName(credential)} expired ${Math.abs(freshness.expiresInMin ?? 0)}m ago; ${refreshHint(credential)}`,
           );
         }
@@ -389,26 +451,15 @@ export async function collectQuota(options = {}) {
             typeof result.expiresInMin === "number" &&
             result.expiresInMin < 0
           ) {
-            familyWarnList.push(
+            credWarnings.push(
               `${family}: the ${expiredTokenName(credential)} expired ${Math.abs(result.expiresInMin)}m ago; ${refreshHint(credential)}`,
             );
           }
-          if (isThrottled(result.error)) {
-            const seconds = recordBackoff(family, {
-              retryAfterSec: retryAfterFromError(result.error),
-              now,
-              env,
-              home: options.home,
-            }).seconds;
-            familyWarnList.push(`${family}: throttled upstream; pausing that family for ${seconds}s`);
-          } else if (result.ok || isAuthFailure(result.error)) {
-            clearBackoff(family, { env, home: options.home });
-          }
-          results.push(result);
+          return { result, warnings: credWarnings };
         } catch (error) {
           // A provider must never take the whole report down.
-          results.push(
-            degradedResult({
+          return {
+            result: degradedResult({
               family,
               label: credential.label,
               account: displayIdentity(credential),
@@ -417,8 +468,44 @@ export async function collectQuota(options = {}) {
               now,
               expiresInMin: freshness.expiresInMin,
             }),
-          );
+            warnings: credWarnings,
+          };
         }
+      };
+
+      /** @type {import("./model.js").QuotaResult[]} */
+      const results = [];
+      const familyWarnList = [];
+      let fallbackConsumed = false;
+      for (const credential of credentials) {
+        let outcome = await executeCredential(credential);
+
+        if (!outcome.result.ok && isAuthFailure(outcome.result.error) && fallbacks.length > 0 && !fallbackConsumed) {
+          for (const fallback of fallbacks) {
+            // Skip identical access tokens to avoid a duplicate failing request.
+            if (credential.access && fallback.access && credential.access === fallback.access) continue;
+            const fallbackOutcome = await executeCredential(fallback);
+            if (fallbackOutcome.result.ok) {
+              outcome = fallbackOutcome;
+              fallbackConsumed = true;
+              break;
+            }
+          }
+        }
+
+        familyWarnList.push(...outcome.warnings);
+        if (isThrottled(outcome.result.error)) {
+          const seconds = recordBackoff(family, {
+            retryAfterSec: retryAfterFromError(outcome.result.error),
+            now,
+            env,
+            home: options.home,
+          }).seconds;
+          familyWarnList.push(`${family}: throttled upstream; pausing that family for ${seconds}s`);
+        } else if (outcome.result.ok || isAuthFailure(outcome.result.error)) {
+          clearBackoff(family, { env, home: options.home });
+        }
+        results.push(outcome.result);
       }
       byFamily[family] = results;
       familyWarnings[family] = familyWarnList;
@@ -468,6 +555,9 @@ function missingCredentialMessage(family, context = {}) {
   }
   if (family === "antigravity") {
     return "no antigravity credential in the Pi store and no agy CLI on PATH (run /login antigravity in Pi, or install the Antigravity CLI and sign in once)";
+  }
+  if (family === "codex" && context.codexSource === "codex-cli") {
+    return "no Codex CLI credential found in ~/.codex/auth.json (run `codex` once to sign in)";
   }
   if (family === "codex" && context.hasOpenAi) {
     return context.hasOpenAiChatGptOAuth

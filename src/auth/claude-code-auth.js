@@ -478,7 +478,8 @@ export function loadClaudeCodeCredential(options = {}) {
 
     const credential = toCredential(read.oauth, path);
     if (!credential) {
-      return { ok: false, credential: null, error: `no Claude Code access token in ${path}; run \`claude\` once to sign in`, paths, recoveredLock };
+      lastError = `no Claude Code access token in ${path}; run \`claude\` once to sign in`;
+      continue;
     }
     return { ok: true, paths, recoveredLock, credential };
   }
@@ -535,46 +536,62 @@ export function describeClaudeCodeSource(options = {}) {
     plan: null,
     error: path === null ? missingMessage(claudeCodeCandidatePaths(options)[0]) : null,
   };
-  if (path === null && keychainApplies(options)) {
+  /**
+   * @param {Record<string, unknown>} oauth
+   * @param {string} sourcePath
+   * @param {string} missingTokenError
+   */
+  const inspectOauth = (oauth, sourcePath, missingTokenError) => {
+    const hasAccessToken = text(oauth.accessToken) !== null;
+    const hasRefreshToken = text(oauth.refreshToken) !== null;
+    const plan = text(oauth.subscriptionType);
+    const expiresAtMs = epochMs(oauth.expiresAt);
+    const expiresInMin = expiresAtMs === null ? null : Math.round((expiresAtMs - now) / 60000);
+    return {
+      ok: hasAccessToken,
+      paths,
+      path: sourcePath,
+      hasAccessToken,
+      hasRefreshToken,
+      hasStaleLock,
+      lockAgeSec,
+      expiresInMin,
+      plan,
+      error: hasAccessToken ? null : missingTokenError,
+    };
+  };
+
+  let firstFileResult = null;
+  for (const candidatePath of paths) {
+    const read = readClaudeCodeCredentialFile(candidatePath);
+    if (!read.ok) {
+      if (!firstFileResult) {
+        firstFileResult = { ...described, ok: false, path: candidatePath, error: read.error };
+      }
+      continue;
+    }
+    const candidate = inspectOauth(
+      read.oauth,
+      candidatePath,
+      `no Claude Code access token in ${candidatePath}; run \`claude\` once to sign in`,
+    );
+    if (candidate.ok) return candidate;
+    if (!firstFileResult) firstFileResult = candidate;
+  }
+
+  if (keychainApplies(options)) {
     const keychain = readClaudeCodeKeychain(options);
     if (keychain.ok) {
-      described.ok = true;
-      described.path = `macOS Keychain (${KEYCHAIN_SERVICE})`;
-      described.error = null;
-      described.hasAccessToken = text(keychain.oauth.accessToken) !== null;
-      described.hasRefreshToken = text(keychain.oauth.refreshToken) !== null;
-      described.plan = text(keychain.oauth.subscriptionType);
-      const expiresAtMs = epochMs(keychain.oauth.expiresAt);
-      described.expiresInMin = expiresAtMs === null ? null : Math.round((expiresAtMs - now) / 60000);
-      if (!described.hasAccessToken) {
-        described.ok = false;
-        described.error = `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"`;
-      }
-    } else {
-      described.error = keychain.error;
+      const candidate = inspectOauth(
+        keychain.oauth,
+        `macOS Keychain (${KEYCHAIN_SERVICE})`,
+        `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"`,
+      );
+      if (candidate.ok || !firstFileResult) return candidate;
+    } else if (!firstFileResult) {
+      return { ...described, ok: false, error: keychain.error };
     }
-    return described;
-  }
-  if (path === null) return described;
-
-  const read = readClaudeCodeCredentialFile(path);
-  if (!read.ok) {
-    described.ok = false;
-    described.error = read.error;
-    return described;
   }
 
-  const hasAccessToken = text(read.oauth.accessToken) !== null;
-  described.hasAccessToken = hasAccessToken;
-  // A boolean only: whether Claude Code holds a refresh token is useful to know,
-  // its value never leaves the file.
-  described.hasRefreshToken = text(read.oauth.refreshToken) !== null;
-  described.plan = text(read.oauth.subscriptionType);
-  const expiresAtMs = epochMs(read.oauth.expiresAt);
-  described.expiresInMin = expiresAtMs === null ? null : Math.round((expiresAtMs - now) / 60000);
-  if (!hasAccessToken) {
-    described.ok = false;
-    described.error = `no Claude Code access token in ${path}; run \`claude\` once to sign in`;
-  }
-  return described;
+  return firstFileResult ?? described;
 }

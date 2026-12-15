@@ -328,3 +328,126 @@ test("recoverStaleClaudeLock refuses to remove a regular file at .oauth_refresh.
   assert.equal(loaded.recoveredLock, null);
   assert.equal(existsSync(lockFile), true, "non-directory lock path must never be recursively deleted");
 });
+
+test("Linux credentials file with sibling mcpOAuth reads claudeAiOauth accessToken and expiresAt intact", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-claude-mcp-"));
+  const usersRoot = join(home, "no-windows-profiles");
+  const claudeDir = join(home, ".claude");
+  mkdirSync(claudeDir, { recursive: true });
+  const credPath = join(claudeDir, ".credentials.json");
+  writeFileSync(
+    credPath,
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: FAKE_ACCESS,
+        refreshToken: FAKE_REFRESH,
+        expiresAt: EXPIRES_AT_MS,
+        subscriptionType: "pro",
+        rateLimitTier: "default_claude_ai",
+      },
+      mcpOAuth: {
+        "example|1234": {
+          serverName: "example",
+          accessToken: "mcp-token-must-never-be-used",
+          refreshToken: "mcp-refresh-must-never-be-used",
+          expiresAt: EXPIRES_AT_MS + 999_999,
+        },
+      },
+    }),
+  );
+
+  const loaded = loadClaudeCodeCredential({ home, usersRoot, env: {}, platform: "linux" });
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.credential.access, FAKE_ACCESS);
+  assert.equal(loaded.credential.expiresAtMs, EXPIRES_AT_MS);
+  assert.equal(loaded.credential.planType, "pro");
+  assert.equal(loaded.credential.rateLimitTier, "default_claude_ai");
+  assert.equal(JSON.stringify(loaded).includes("mcp-token-must-never-be-used"), false);
+
+  const described = describeClaudeCodeSource({ home, usersRoot, env: {}, platform: "linux", now: EXPIRES_AT_MS - 3_600_000 });
+  assert.equal(described.ok, true);
+  assert.equal(described.hasAccessToken, true);
+  assert.equal(described.hasRefreshToken, true);
+  assert.equal(described.expiresInMin, 60);
+  assert.equal(described.plan, "pro");
+});
+
+test("Linux credentials file with empty claudeAiOauth tokens and populated mcpOAuth reports missing access token without leaking mcpOAuth", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-claude-empty-mcp-"));
+  const usersRoot = join(home, "no-windows-profiles");
+  const claudeDir = join(home, ".claude");
+  mkdirSync(claudeDir, { recursive: true });
+  const credPath = join(claudeDir, ".credentials.json");
+  writeFileSync(
+    credPath,
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "",
+        refreshToken: "",
+        expiresAt: 0,
+        refreshTokenExpiresAt: EXPIRES_AT_MS,
+        scopes: ["user:inference"],
+        subscriptionType: "pro",
+        rateLimitTier: "default_claude_ai",
+      },
+      mcpOAuth: {
+        "lovable|90f57e40d8583ff0": {
+          serverName: "lovable",
+          accessToken: "mcp-token-not-claude-ai",
+          expiresAt: EXPIRES_AT_MS,
+        },
+      },
+    }),
+  );
+
+  const loaded = loadClaudeCodeCredential({ home, usersRoot, env: {}, platform: "linux" });
+  assert.equal(loaded.ok, false);
+  assert.match(loaded.error, /no Claude Code access token/);
+  assert.equal(JSON.stringify(loaded).includes("mcp-token-not-claude-ai"), false);
+
+  const described = describeClaudeCodeSource({ home, usersRoot, env: {}, platform: "linux" });
+  assert.equal(described.ok, false);
+  assert.equal(described.path, credPath);
+  assert.equal(described.hasAccessToken, false);
+  assert.equal(described.hasRefreshToken, false);
+  assert.equal(described.expiresInMin, null);
+  assert.equal(described.plan, "pro");
+  assert.match(described.error ?? "", /no Claude Code access token/);
+});
+
+test("an empty stub in the first Claude Code path falls through to the next candidate store or Keychain", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-claude-fallthrough-"));
+  const stubPath = join(home, "stub.json");
+  const validPath = join(home, "valid.json");
+  writeFileSync(
+    stubPath,
+    JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "", expiresAt: 0, subscriptionType: "pro" } }),
+  );
+  writeFileSync(
+    validPath,
+    JSON.stringify({ claudeAiOauth: { accessToken: FAKE_ACCESS, refreshToken: FAKE_REFRESH, expiresAt: EXPIRES_AT_MS, subscriptionType: "max" } }),
+  );
+
+  const loaded = loadClaudeCodeCredential({ paths: [stubPath, validPath], env: {}, platform: "linux" });
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.credential.source, validPath);
+  assert.equal(loaded.credential.access, FAKE_ACCESS);
+  assert.equal(loaded.credential.planType, "max");
+
+  const described = describeClaudeCodeSource({ paths: [stubPath, validPath], env: {}, platform: "linux", now: EXPIRES_AT_MS - 1_800_000 });
+  assert.equal(described.ok, true);
+  assert.equal(described.path, validPath);
+  assert.equal(described.hasAccessToken, true);
+  assert.equal(described.expiresInMin, 30);
+
+  // On macOS, an empty stub file falls through to Keychain.
+  const darwinHome = mkdtempSync(join(tmpdir(), "pi-quota-claude-darwin-stub-"));
+  mkdirSync(join(darwinHome, ".claude"), { recursive: true });
+  writeFileSync(
+    join(darwinHome, ".claude", ".credentials.json"),
+    JSON.stringify({ claudeAiOauth: { accessToken: "", expiresAt: 0, subscriptionType: "pro" } }),
+  );
+  const fromKeychain = loadClaudeCodeCredential({ home: darwinHome, env: {}, platform: "darwin", keychainReader: () => keychainBlob() });
+  assert.equal(fromKeychain.ok, true);
+  assert.equal(fromKeychain.credential.source, `macOS Keychain (${KEYCHAIN_SERVICE})`);
+});
