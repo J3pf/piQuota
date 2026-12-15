@@ -11,6 +11,7 @@ import test from "node:test";
 
 import { errorKind, errorCaption, errorGlyph, isRecoverableError, ERROR_KINDS } from "../src/providers/error-kind.js";
 import { isAuthFailure } from "../src/providers/backoff.js";
+import { isTransientError } from "../src/sticky.js";
 
 test("errorKind: missing-credential messages from every provider classify as 'missing'", () => {
   assert.equal(errorKind("no claude credential in the Pi store or from the Claude Code CLI"), "missing");
@@ -111,4 +112,18 @@ test("errorKind and isAuthFailure classify copilot, openrouter, claude-code, and
 
   assert.equal(errorKind("GitHub Actions gh CLI timed out after 15000ms; retry or increase --timeout."), "transient");
   assert.equal(isRecoverableError("GitHub Actions gh CLI timed out after 15000ms; retry or increase --timeout."), true);
+});
+
+test("isAuthFailure recognizes OpenCode Zen rejection and API key expiry patterns matching errorKind", () => {
+  for (const message of [
+    "OpenCode credential rejected by OpenCode Zen",
+    "credential rejected by zen; reconnect OpenCode in Pi",
+    "reconnect OpenCode in Pi to continue",
+    "OpenRouter API key expired",
+  ]) {
+    assert.equal(isAuthFailure(message), true, `expected auth failure: ${message}`);
+    assert.equal(isTransientError(`${message} (socket closed)`), false, `auth failure must supersede transient: ${message}`);
+  }
+  assert.equal(errorKind("credential rejected by OpenCode Zen"), "expired");
+  assert.equal(errorKind("reconnect OpenCode in Pi"), "expired");
 });

@@ -118,18 +118,21 @@ export function resolveCookie(options = {}) {
   }
 
   const stores = options.stores ?? discoverCookieStores(options);
-  const sqliteAvailable = isSqliteAvailable();
+  const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
   let readableScanned = 0;
   let encryptedSeen = false;
   let sqliteUnavailable = false;
   let partialMatch = null;
   for (const store of stores) {
+    if (!sqliteAvailable) {
+      sqliteUnavailable = true;
+      continue;
+    }
     if (store.readability === "encrypted") {
       encryptedSeen = true;
       continue;
     }
-    if (!sqliteAvailable) {
-      sqliteUnavailable = true;
+    if (store.readability !== "plaintext") {
       continue;
     }
     readableScanned += 1;

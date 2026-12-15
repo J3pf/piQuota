@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 
-import { clearCache, mergeReportIntoCache, readCache, withCache } from "../src/cache.js";
+import { clearCache, withCache } from "../src/cache.js";
 import { parseArgs } from "../src/cli/args.js";
 import { runAuthCommand } from "../src/cli/commands/auth.js";
 import { runGentlePiCommand } from "../src/cli/commands/gentle-pi.js";
@@ -120,12 +120,24 @@ async function main() {
   if (command === "omarchy") {
     const preSkip = preSkippedFamilies(process.env);
     const excludeFamilies = preSkip.size > 0 ? preSkip : undefined;
+    const requiredFamilies = enabledFamilies({ env: process.env }).filter((family) => !preSkip.has(family));
     const load = async () => {
       const loadFresh = () =>
         collectQuota({ excludeFamilies, timeoutMs: args.timeoutMs, refresh, force: args.force });
       const fresh = args.noCache
         ? await loadFresh()
-        : (await withCache({ ttlMs: args.ttlMs, force: args.force, merge: Boolean(excludeFamilies) }, loadFresh)).report;
+        : (
+            await withCache(
+              {
+                ttlMs: args.ttlMs,
+                force: args.force,
+                merge: Boolean(excludeFamilies),
+                excludeFamilies,
+                requiredFamilies,
+              },
+              loadFresh,
+            )
+          ).report;
       return mergeLastGood(fresh, {}).report;
     };
     return runOmarchyCommand({ load });
@@ -149,16 +161,21 @@ async function main() {
   const requestedFamilies = families.length > 0 ? selected : undefined;
   const load = () => collectQuota({ families: requestedFamilies, explicit, timeoutMs: args.timeoutMs, refresh, force: args.force });
 
-  const preExistingCache =
-    args.syncOmarchy && requestedFamilies ? readCache({ ignoreTtl: true })?.report ?? null : null;
-
   let report;
   let cached = false;
   let ageMs = 0;
   if (args.noCache) {
     report = await load();
   } else {
-    const result = await withCache({ ttlMs: args.ttlMs, force: args.force, families: requestedFamilies }, load);
+    const result = await withCache(
+      {
+        ttlMs: args.ttlMs,
+        force: args.force,
+        families: requestedFamilies,
+        requiredFamilies: requestedFamilies ? undefined : selected,
+      },
+      load,
+    );
     report = result.report;
     cached = result.cached;
     ageMs = result.ageMs;
@@ -168,19 +185,11 @@ async function main() {
   report = reportWithHistory;
   if (args.syncOmarchy) {
     try {
-      let mergedForOmarchy = report;
-      let prune = true;
-      if (requestedFamilies) {
-        if (preExistingCache) {
-          const defaultFamilies = enabledFamilies({ env: process.env });
-          const hasFullCache = defaultFamilies.every((family) => family in (preExistingCache.byFamily ?? {}));
-          mergedForOmarchy = mergeLastGood(mergeReportIntoCache(preExistingCache, report), {}).report;
-          prune = hasFullCache;
-        } else {
-          prune = false;
-        }
-      }
-      await runOmarchyCommand({ load: async () => mergedForOmarchy, quiet: true, prune });
+      await runOmarchyCommand({
+        load: async () => report,
+        quiet: true,
+        prune: !requestedFamilies,
+      });
     } catch {
       // Best-effort background Omarchy sync; never fail the primary CLI output.
     }

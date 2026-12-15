@@ -41,6 +41,7 @@ if [[ ! -f "${HERE:-}/package.json" ]]; then
 fi
 
 PREFIX="${PI_QUOTA_PREFIX:-$HOME/.local/share/pi-quota}"
+while [[ "$PREFIX" != "/" && "$PREFIX" == */ ]]; do PREFIX="${PREFIX%/}"; done
 BIN_DIR="${PI_QUOTA_BIN_DIR:-$HOME/.local/bin}"
 EXT_DIR="${PI_QUOTA_EXT_DIR:-$HOME/.pi/agent/extensions}"
 MODE="copy"
@@ -207,7 +208,7 @@ else
   rm -rf "$STAGE_DIR" "$OLD_DIR"
   cleanup_stage() {
     rm -rf "$STAGE_DIR"
-    if [[ ! -e "$PREFIX" && ! -L "$PREFIX" && -e "$OLD_DIR" ]]; then
+    if [[ ! -e "$PREFIX" && ! -L "$PREFIX" && ( -e "$OLD_DIR" || -L "$OLD_DIR" ) ]]; then
       mv "$OLD_DIR" "$PREFIX" 2>/dev/null || true
     fi
   }

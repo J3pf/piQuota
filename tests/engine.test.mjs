@@ -960,3 +960,196 @@ test("collectQuota leaves stale Claude .oauth_refresh.lock untouched by default 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("writeCache and withCache never resurrect expired families or re-stamp stale entries as fresh", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-quota-cache-no-resurrect-"));
+  const path = join(directory, "usage.json");
+  try {
+    const { fetchFn } = fullRoutes();
+    const fullReport = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      now: NOW,
+      fetchFn,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(writeCache(fullReport, { path, now: NOW }).ok, true);
+
+    // 1. After the cache expires, a partial refresh must NOT resurrect expired families.
+    const afterExpiry = NOW + 120_000;
+    await withCache(
+      { path, now: afterExpiry, ttlMs: 60_000, families: ["codex"] },
+      async () =>
+        collectQuota({
+          paths: [FIXTURE],
+          claudeCodePaths: [],
+          families: ["codex"],
+          now: afterExpiry,
+          fetchFn,
+          env: {},
+          stores: [],
+          allowBrowser: false,
+        }),
+    );
+    const afterPartial = readCache({ path, now: afterExpiry, ttlMs: 60_000 });
+    assert.ok(afterPartial);
+    assert.deepEqual(Object.keys(afterPartial.report.byFamily), ["codex"], "expired families must not be resurrected");
+    assert.equal(afterPartial.partial, true, "partial refresh after expired cache is marked partial");
+
+    // 2. Merging into a still-fresh full cache preserves each untouched family's original timestamp.
+    assert.equal(writeCache(fullReport, { path, now: NOW }).ok, true);
+    await withCache(
+      { path, now: NOW + 40_000, ttlMs: 60_000, force: true, families: ["codex"] },
+      async () =>
+        collectQuota({
+          paths: [FIXTURE],
+          claudeCodePaths: [],
+          families: ["codex"],
+          now: NOW + 40_000,
+          fetchFn,
+          env: {},
+          stores: [],
+          allowBrowser: false,
+        }),
+    );
+
+    // At NOW + 50s, all 4 families are still within the 60s TTL.
+    const at50s = readCache({ path, now: NOW + 50_000, ttlMs: 60_000 });
+    assert.ok(at50s);
+    assert.equal(at50s.partial, false);
+    assert.equal(Object.keys(at50s.report.byFamily).length, 4);
+
+    // At NOW + 70s, untouched families (saved at NOW) expired (> 60s), while codex (saved at NOW + 40s) is still fresh.
+    const at70s = readCache({ path, now: NOW + 70_000, ttlMs: 60_000 });
+    assert.ok(at70s);
+    assert.deepEqual(Object.keys(at70s.report.byFamily), ["codex"], "stale families expire on their own schedule");
+    assert.equal(at70s.partial, true, "dropping expired families marks the remaining cache partial");
+
+    let claudeLoads = 0;
+    const claudeMiss = await withCache(
+      { path, now: NOW + 70_000, ttlMs: 60_000, families: ["claude"] },
+      async () => {
+        claudeLoads += 1;
+        return collectQuota({
+          paths: [FIXTURE],
+          claudeCodePaths: [],
+          families: ["claude"],
+          now: NOW + 70_000,
+          fetchFn,
+          env: {},
+          stores: [],
+          allowBrowser: false,
+        });
+      },
+    );
+    assert.equal(claudeMiss.cached, false);
+    assert.equal(claudeLoads, 1);
+
+    let codexLoads = 0;
+    const codexHit = await withCache(
+      { path, now: NOW + 70_000, ttlMs: 60_000, families: ["codex"] },
+      async () => {
+        codexLoads += 1;
+        return fullReport;
+      },
+    );
+    assert.equal(codexHit.cached, true);
+    assert.equal(codexLoads, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("withCache rejects partial-family and excluded-family caches for full and omarchy queries", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-quota-cache-partial-reject-"));
+  const path = join(directory, "usage.json");
+  try {
+    const { fetchFn } = fullRoutes();
+    const loadClaude = () =>
+      collectQuota({
+        paths: [FIXTURE],
+        claudeCodePaths: [],
+        families: ["claude"],
+        now: NOW,
+        fetchFn,
+        env: {},
+        stores: [],
+        allowBrowser: false,
+      });
+    const loadFull = () =>
+      collectQuota({
+        paths: [FIXTURE],
+        claudeCodePaths: [],
+        now: NOW + 1000,
+        fetchFn,
+        env: {},
+        stores: [],
+        allowBrowser: false,
+      });
+
+    // Write a partial single-family cache (as `piquota claude` does).
+    await withCache({ path, now: NOW, ttlMs: 60_000, families: ["claude"] }, loadClaude);
+    const envelope = JSON.parse(readFileSync(path, "utf-8"));
+    assert.equal(envelope.partial, true);
+
+    // An omarchy query (with exclusions and requiredFamilies) must NOT treat the partial cache as a hit.
+    let omarchyLoads = 0;
+    const omarchyRes = await withCache(
+      {
+        path,
+        now: NOW + 1000,
+        ttlMs: 60_000,
+        merge: true,
+        excludeFamilies: new Set(["claude"]),
+        requiredFamilies: ["codex", "antigravity", "opencode-go"],
+      },
+      async () => {
+        omarchyLoads += 1;
+        return collectQuota({
+          paths: [FIXTURE],
+          claudeCodePaths: [],
+          excludeFamilies: new Set(["claude"]),
+          now: NOW + 1000,
+          fetchFn,
+          env: {},
+          stores: [],
+          allowBrowser: false,
+        });
+      },
+    );
+    assert.equal(omarchyRes.cached, false);
+    assert.equal(omarchyLoads, 1);
+
+    // A full query must also reject a partial cache (including one written with excludeFamilies).
+    let fullLoads = 0;
+    const fullRes = await withCache({ path, now: NOW + 2000, ttlMs: 60_000 }, async () => {
+      fullLoads += 1;
+      return loadFull();
+    });
+    assert.equal(fullRes.cached, false);
+    assert.equal(fullLoads, 1);
+
+    // Once a full cache is written (partial: false), an omarchy query with all required families hits the cache.
+    let secondOmarchyLoads = 0;
+    const omarchyHit = await withCache(
+      {
+        path,
+        now: NOW + 3000,
+        ttlMs: 60_000,
+        merge: true,
+        excludeFamilies: new Set(["claude"]),
+        requiredFamilies: ["codex", "antigravity", "opencode-go"],
+      },
+      async () => {
+        secondOmarchyLoads += 1;
+        return loadFull();
+      },
+    );
+    assert.equal(omarchyHit.cached, true);
+    assert.equal(secondOmarchyLoads, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

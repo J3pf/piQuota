@@ -373,7 +373,7 @@ Rp suite) without external network daemons or closed-source intermediaries:
     {
       "family": "codex",
       "label": "Codex (Pi)",
-      "account": "user@example.com",
+      "account": "<email>",
       "plan": "plus",
       "source": "/home/user/.pi/agent/auth.json",
       "sourceKind": "pi",
@@ -499,7 +499,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 314 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 322 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store

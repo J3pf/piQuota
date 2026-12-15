@@ -173,6 +173,23 @@ function storedEntriesFor(stored) {
 }
 
 /**
+ * Whether an account string carries a distinct non-email identifier (as opposed
+ * to a redacted `"<email>"` placeholder or `"unknown"`).
+ *
+ * @param {unknown} account
+ * @returns {boolean}
+ */
+function hasDistinctNonEmailAccount(account) {
+  const sanitized = typeof account === "string" ? redact(account) : account;
+  return (
+    typeof sanitized === "string" &&
+    sanitized !== "" &&
+    sanitized !== "unknown" &&
+    !sanitized.includes("<email>")
+  );
+}
+
+/**
  * Match a live account result to its corresponding stored snapshot within the
  * same family without letting one account overwrite a sibling account.
  *
@@ -185,11 +202,14 @@ function storedEntriesFor(stored) {
 function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
   if (storedEntries.length === 0) return -1;
   const sanitizedAccount = typeof fresh?.account === "string" ? redact(fresh.account) : fresh?.account;
-  const hasDistinctAccount =
-    typeof sanitizedAccount === "string" &&
-    sanitizedAccount !== "" &&
-    sanitizedAccount !== "unknown" &&
-    !sanitizedAccount.includes("<email>");
+  const hasDistinctAccount = hasDistinctNonEmailAccount(sanitizedAccount);
+
+  /** @param {StoredAccountEntry | undefined} entry */
+  const hasConflictingDistinctAccount = (entry) => {
+    if (!hasDistinctAccount) return false;
+    const storedAccount = entry?.result?.account;
+    return hasDistinctNonEmailAccount(storedAccount) && storedAccount !== sanitizedAccount;
+  };
 
   if (hasDistinctAccount) {
     const exactMatch = storedEntries.findIndex(
@@ -210,6 +230,7 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
   if (
     index < storedEntries.length &&
     !usedIndices.has(index) &&
+    !hasConflictingDistinctAccount(storedEntries[index]) &&
     (!fresh?.source || !storedEntries[index].result?.source || storedEntries[index].result.source === fresh.source)
   ) {
     return index;
@@ -219,13 +240,14 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
     const sourceMatch = storedEntries.findIndex(
       (entry, i) =>
         !usedIndices.has(i) &&
+        !hasConflictingDistinctAccount(entry) &&
         entry.result?.source === fresh.source &&
         entry.result?.sourceKind === fresh.sourceKind,
     );
     if (sourceMatch >= 0) return sourceMatch;
   }
 
-  if (index < storedEntries.length && !usedIndices.has(index)) {
+  if (index < storedEntries.length && !usedIndices.has(index) && !hasConflictingDistinctAccount(storedEntries[index])) {
     return index;
   }
   return -1;

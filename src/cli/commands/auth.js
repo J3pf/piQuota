@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { loadAgyCredential } from "../../auth/agy-auth.js";
 import { describeClaudeCodeSource } from "../../auth/claude-code-auth.js";
 import { describeStore, loadCodexCliCredential, loadPiCredentials, resolveAuthPaths } from "../../auth/pi-auth.js";
-import { discoverCookieStores, findCookie } from "../../browser/cookies.js";
+import { discoverCookieStores, findCookie, isSqliteAvailable } from "../../browser/cookies.js";
 import { humanReset } from "../../model.js";
 import {
   OPENCODE_COOKIE_NAME,
@@ -132,9 +132,10 @@ export async function verifyGoPlan(options = {}) {
 
 /**
  * @param {string[]} argv
+ * @param {{ sqliteAvailable?: boolean }} [options]
  * @returns {Promise<number>}
  */
-export async function authOpenCode(argv) {
+export async function authOpenCode(argv, options = {}) {
   const paste = argv.includes("--paste");
   const noBrowser = argv.includes("--no-browser");
   const waitIndex = argv.indexOf("--wait");
@@ -161,6 +162,15 @@ export async function authOpenCode(argv) {
     return verifyGoPlan({});
   }
 
+  const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
+  if (!sqliteAvailable) {
+    err("");
+    err("Automatic browser cookie capture requires Node.js >= 22.5 (node:sqlite is unavailable in this runtime).");
+    err("Upgrade Node.js to >= 22.5 or paste the cookie manually instead:");
+    err("  piquota auth opencode --paste   (get `auth` for opencode.ai from your browser devtools)");
+    return 2;
+  }
+
   const stores = discoverCookieStores({});
   out("  browser stores found:");
   if (stores.length === 0) {
@@ -168,7 +178,8 @@ export async function authOpenCode(argv) {
   }
   for (const store of stores) {
     const readable = store.readability === "plaintext";
-    out(`    ${readable ? "readable " : "ENCRYPTED"} ${store.browser} ${store.profile}`);
+    const statusLabel = readable ? "readable " : store.readability === "unknown" ? "UNREADABLE" : "ENCRYPTED";
+    out(`    ${statusLabel} ${store.browser} ${store.profile}`);
     if (!readable && store.note) out(`              ${store.note}`);
   }
 
@@ -260,7 +271,10 @@ export async function authStatus() {
 
   out("  browser stores:");
   for (const store of stores) {
-    out(`    ${store.readability === "plaintext" ? "readable " : "ENCRYPTED"} ${store.browser} ${store.profile}`);
+    const statusLabel =
+      store.readability === "plaintext" ? "readable " : store.readability === "unknown" ? "UNREADABLE" : "ENCRYPTED";
+    out(`    ${statusLabel} ${store.browser} ${store.profile}`);
+    if (store.readability !== "plaintext" && store.note) out(`              ${store.note}`);
   }
   return 0;
 }

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createCipheriv, pbkdf2Sync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import { findWorkspaceIds, htmlToText, parseGoDashboard, parseGoMeters, parsePer
 import { decryptLinuxChromiumCookie, discoverCookieStores, findCookie, findCookiesInStore, firefoxRoots, readFirefoxCookies } from "../src/browser/cookies.js";
 import { extractWorkspaceIds, findRecentWorkspaceIds, pathOnly, readVisitedUrls } from "../src/browser/history.js";
 import { configPaths, fetchGoStatusApi, resolveCookie, toCookieHeader, writeSecretFile } from "../src/opencode/session.js";
+import { authOpenCode } from "../src/cli/commands/auth.js";
 import { fetchQuota as fetchOpenCodeGo } from "../src/providers/opencode-go.js";
 import { isThrottled } from "../src/providers/backoff.js";
 import { errorKind } from "../src/providers/error-kind.js";
@@ -802,4 +803,99 @@ test("importing cookies.js and history.js attaches zero SIGINT/SIGTERM listeners
   );
   const { before, after } = JSON.parse(output.trim());
   assert.deepEqual(after, before);
+});
+
+test("without node:sqlite, Firefox and Linux Chromium stores report unknown readability and resolveCookie avoids false DPAPI errors", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-no-sqlite-"));
+  const usersRoot = join(home, "no-windows-users");
+  try {
+    // Synthetic Firefox profile
+    const ffRoot = join(home, ".mozilla", "firefox");
+    const ffProfile = join(ffRoot, "abcd.default-release");
+    mkdirSync(ffProfile, { recursive: true });
+    writeFileSync(
+      join(ffRoot, "profiles.ini"),
+      "[Profile0]\nName=default-release\nIsRelative=1\nPath=abcd.default-release\nDefault=1\n",
+    );
+    writeFileSync(join(ffProfile, "cookies.sqlite"), "");
+
+    // Synthetic Linux Chromium store
+    const chromiumDb = join(home, ".config", "chromium", "Default", "Network", "Cookies");
+    mkdirSync(join(chromiumDb, ".."), { recursive: true });
+    writeFileSync(chromiumDb, "");
+
+    const stores = discoverCookieStores({
+      home,
+      usersRoot,
+      platform: "linux",
+      env: {},
+      sqliteAvailable: false,
+    });
+    const ffStore = stores.find((s) => s.browser === "firefox");
+    const crStore = stores.find((s) => s.browser === "chromium");
+
+    assert.ok(ffStore, "Firefox store should still be discovered");
+    assert.equal(ffStore.readability, "unknown", "Firefox must not be marked plaintext without node:sqlite");
+    assert.equal(ffStore.note, "node:sqlite requires Node >= 22.5 to read Firefox cookie stores");
+
+    assert.ok(crStore, "Linux Chromium store should still be discovered");
+    assert.equal(crStore.readability, "unknown", "Linux Chromium must not be marked encrypted without node:sqlite");
+    assert.match(crStore.note ?? "", /node:sqlite requires Node >= 22\.5/);
+
+    const resolved = resolveCookie({
+      home,
+      usersRoot,
+      platform: "linux",
+      env: {},
+      allowBrowser: true,
+      sqliteAvailable: false,
+    });
+    assert.equal(resolved.found, false);
+    assert.equal(resolved.encryptedOnly, false);
+    assert.equal(resolved.detail, "node:sqlite requires Node >= 22.5");
+
+    // Even when a store is explicitly labeled encrypted, !sqliteAvailable takes precedence over DPAPI reporting.
+    const encryptedStoreRes = resolveCookie({
+      home,
+      env: {},
+      stores: [{ browser: "chromium", path: chromiumDb, profile: "linux:Chromium/Default", readability: "encrypted" }],
+      allowBrowser: true,
+      sqliteAvailable: false,
+    });
+    assert.equal(encryptedStoreRes.found, false);
+    assert.equal(encryptedStoreRes.encryptedOnly, false);
+    assert.equal(encryptedStoreRes.detail, "node:sqlite requires Node >= 22.5");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("authOpenCode fails fast with actionable Node >= 22.5 guidance when node:sqlite is unavailable", async () => {
+  const outChunks = [];
+  const errChunks = [];
+  const origOut = process.stdout.write;
+  const origErr = process.stderr.write;
+  process.stdout.write = (chunk) => {
+    outChunks.push(String(chunk));
+    return true;
+  };
+  process.stderr.write = (chunk) => {
+    errChunks.push(String(chunk));
+    return true;
+  };
+  const started = Date.now();
+  let code;
+  try {
+    code = await authOpenCode(["--no-browser", "--wait", "180"], { sqliteAvailable: false });
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  const elapsedMs = Date.now() - started;
+  const stderrText = errChunks.join("");
+
+  assert.equal(code, 2, "must exit 2 immediately when node:sqlite is unavailable");
+  assert.ok(elapsedMs < 2000, `must fail fast without polling (took ${elapsedMs}ms)`);
+  assert.match(stderrText, /Node\.js >= 22\.5/);
+  assert.match(stderrText, /piquota auth opencode --paste/);
 });

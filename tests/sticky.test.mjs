@@ -270,3 +270,75 @@ test("persisted last-good.json redacts raw emails while preserving non-email ide
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("mergeLastGood never restores a snapshot from a conflicting distinct non-email account", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-distinct-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const acctA = provider({
+      family: "codex",
+      account: "acct_AAAA…",
+      source: "/store/auth.json",
+      sourceKind: "pi",
+      windows: [{ id: "5h", label: "5h window", usedPercent: 15, remainingPercent: 85, resetsAt: null, resetsInSec: 3600, windowSeconds: 18000, note: null }],
+    });
+    mergeLastGood({ ...report([acctA]), byFamily: { codex: [acctA] } }, { path, now: baseNow });
+
+    // A different distinct account at the same index and source must NOT inherit acct_AAAA…'s snapshot.
+    const acctBFailing = provider({
+      family: "codex",
+      account: "acct_BBBB…",
+      source: "/store/auth.json",
+      sourceKind: "pi",
+      ok: false,
+      windows: [],
+      error: "rate limited (HTTP 429)",
+    });
+    const single = mergeLastGood(
+      { ...report([acctBFailing]), byFamily: { codex: [acctBFailing] } },
+      { path, now: baseNow + 60_000 },
+    );
+    assert.deepEqual(single.restored, []);
+    assert.equal(single.report.providers[0].ok, false);
+    assert.equal(single.report.providers[0].account, "acct_BBBB…");
+
+    // In a multi-account list [acct_BBBB (failing), acct_AAAA (failing)], acct_BBBB must not steal acct_AAAA's slot.
+    const acctAFailing = provider({
+      family: "codex",
+      account: "acct_AAAA…",
+      source: "/store/auth.json",
+      sourceKind: "pi",
+      ok: false,
+      windows: [],
+      error: "rate limited (HTTP 429)",
+    });
+    const multi = mergeLastGood(
+      { ...report([acctBFailing, acctAFailing]), byFamily: { codex: [acctBFailing, acctAFailing] } },
+      { path, now: baseNow + 120_000 },
+    );
+    assert.equal(multi.report.providers[0].account, "acct_BBBB…");
+    assert.equal(multi.report.providers[0].ok, false, "unseen distinct account stays failed");
+    assert.equal(multi.report.providers[1].account, "acct_AAAA…");
+    assert.equal(multi.report.providers[1].ok, true, "matching distinct account still restores its snapshot");
+    assert.equal(multi.report.providers[1].windows[0].remainingPercent, 85);
+
+    // Fallback still works when the stored entry has no distinct non-email account (e.g. "<email>" or "unknown").
+    const emailPath = join(dir, "last-good-email.json");
+    const emailStored = provider({
+      family: "codex",
+      account: "user@example.com",
+      source: "/store/auth.json",
+      sourceKind: "pi",
+    });
+    mergeLastGood({ ...report([emailStored]), byFamily: { codex: [emailStored] } }, { path: emailPath, now: baseNow });
+    const fallback = mergeLastGood(
+      { ...report([acctBFailing]), byFamily: { codex: [acctBFailing] } },
+      { path: emailPath, now: baseNow + 60_000 },
+    );
+    assert.deepEqual(fallback.restored, ["codex"]);
+    assert.equal(fallback.report.providers[0].ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

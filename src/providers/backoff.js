@@ -173,7 +173,7 @@ export function isThrottled(error) {
 export function isAuthFailure(error) {
   if (!error || typeof error !== "string") return false;
   if (isThrottled(error)) return false;
-  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|API key rejected|not signed in|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
+  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|API key rejected|API key expired|rejected by .* zen|reconnect OpenCode in Pi|not signed in|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
 }
 
 /**

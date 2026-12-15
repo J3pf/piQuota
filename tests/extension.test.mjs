@@ -16,6 +16,9 @@ import test from "node:test";
 
 import { mergeLastGood } from "../src/sticky.js";
 
+const TS_STRIP_SUPPORTED = Boolean(process.features?.typescript);
+const TS_SKIP = TS_STRIP_SUPPORTED ? false : "native TypeScript type-stripping requires Node >= 22.6";
+
 const EXTENSION = new URL("../extensions/quota-panel.ts", import.meta.url).href;
 const RAIL_PATCH_MODULE = fileURLToPath(new URL("../src/gentle-pi/rail-patch.js", import.meta.url));
 const ISOLATED_HOME = mkdtempSync(join(tmpdir(), "pi-quota-extension-home-"));
@@ -199,7 +202,15 @@ async function startSession(harness) {
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
-test("the extension loads and registers /quota and /usage", async () => {
+test("extension tests guard native .ts imports behind the Node TypeScript capability probe", () => {
+  assert.equal(TS_STRIP_SUPPORTED, Boolean(process.features?.typescript));
+  assert.equal(TS_SKIP === false, TS_STRIP_SUPPORTED);
+  if (!TS_STRIP_SUPPORTED) {
+    assert.match(String(TS_SKIP), /Node >= 22\.6/);
+  }
+});
+
+test("the extension loads and registers /quota and /usage", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   assert.equal(typeof module.default, "function");
 
@@ -214,7 +225,7 @@ test("the extension loads and registers /quota and /usage", async () => {
   assert.equal(harness.forbidden.length, 0, "extension must not register context-affecting APIs");
 });
 
-test("the boxed widget is the default surface and the footer is left alone", async () => {
+test("the boxed widget is the default surface and the footer is left alone", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -226,7 +237,7 @@ test("the boxed widget is the default surface and the footer is left alone", asy
   assert.equal(harness.statuses.at(-1), undefined, "the footer must stay untouched by default");
 });
 
-test("the widget collapses to a single line when sidebar symbols are present and inactive", async () => {
+test("the widget collapses to a single line when sidebar symbols are present and inactive", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -243,7 +254,7 @@ test("the widget collapses to a single line when sidebar symbols are present and
   assert.match(plain(lines[0]), /Claude:○\s+4%/);
 });
 
-test("a patched active rail registers quota natively and suppresses the above-editor widget", async () => {
+test("a patched active rail registers quota natively and suppresses the above-editor widget", { skip: TS_SKIP }, async () => {
   await withRailFixtures(async ({ layoutPath }) => {
     const originalLayout = readFileSync(layoutPath, "utf-8");
     const module = await import(EXTENSION);
@@ -260,7 +271,7 @@ test("a patched active rail registers quota natively and suppresses the above-ed
   }, { patched: true });
 });
 
-test("todo rail mounting suppresses the above-editor widget without ownsHost", async () => {
+test("todo rail mounting suppresses the above-editor widget without ownsHost", { skip: TS_SKIP }, async () => {
   await withRailFixtures(async () => {
     const module = await import(EXTENSION);
     const harness = makeHarness();
@@ -290,7 +301,7 @@ test("todo rail mounting suppresses the above-editor widget without ownsHost", a
   });
 });
 
-test("an inactive rail collapses to the compact line by default and allows opting into the box", async () => {
+test("an inactive rail collapses to the compact line by default and allows opting into the box", { skip: TS_SKIP }, async () => {
   await withRailFixtures(async () => {
     const module = await import(EXTENSION);
     const harness = makeHarness();
@@ -367,7 +378,7 @@ test("an inactive rail collapses to the compact line by default and allows optin
   }, { patched: true });
 });
 
-test("an unpatched active rail uses the runtime hook without changing gentle-pi files", async () => {
+test("an unpatched active rail uses the runtime hook without changing gentle-pi files", { skip: TS_SKIP }, async () => {
   await withRailFixtures(async ({ layoutPath }) => {
     const originalLayout = readFileSync(layoutPath, "utf-8");
     const module = await import(EXTENSION);
@@ -425,7 +436,7 @@ test("an unpatched active rail uses the runtime hook without changing gentle-pi 
   });
 });
 
-test("a gentle-pi update that removes the rail slot stays untouched and needs no restart warning", async () => {
+test("a gentle-pi update that removes the rail slot stays untouched and needs no restart warning", { skip: TS_SKIP }, async () => {
   await withRailFixtures(async ({ layoutPath }) => {
     const module = await import(EXTENSION);
     const first = makeHarness();
@@ -443,7 +454,7 @@ test("a gentle-pi update that removes the rail slot stays untouched and needs no
   }, { patched: true });
 });
 
-test("the line shows used percent, not remaining", async () => {
+test("the line shows used percent, not remaining", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -458,7 +469,7 @@ test("the line shows used percent, not remaining", async () => {
   assert.equal(/left/.test(visible), false, "must not report remaining");
 });
 
-test("each provider name is painted with its own brand colour", async () => {
+test("each provider name is painted with its own brand colour", { skip: TS_SKIP }, async () => {
   const prevTerm = process.env.TERM;
   const prevNoColor = process.env.NO_COLOR;
   process.env.TERM = "xterm-256color";
@@ -480,7 +491,7 @@ test("each provider name is painted with its own brand colour", async () => {
   }
 });
 
-test("the semaphore changes colour and shape with the used band", async () => {
+test("the semaphore changes colour and shape with the used band", { skip: TS_SKIP }, async () => {
   const prevTerm = process.env.TERM;
   const prevNoColor = process.env.NO_COLOR;
   process.env.TERM = "xterm-256color";
@@ -502,7 +513,7 @@ test("the semaphore changes colour and shape with the used band", async () => {
   }
 });
 
-test("NO_COLOR is honoured so a mono terminal stays readable", async () => {
+test("NO_COLOR is honoured so a mono terminal stays readable", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -519,7 +530,7 @@ test("NO_COLOR is honoured so a mono terminal stays readable", async () => {
   }
 });
 
-test("the bare command reveals the full panel and summarises used percent", async () => {
+test("the bare command reveals the full panel and summarises used percent", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -538,7 +549,7 @@ test("the bare command reveals the full panel and summarises used percent", asyn
   assert.ok(harness.notifications.some((message) => message.includes("OP-Go: unavailable")));
 });
 
-test("subcommands toggle the line, the panel, the footer and hide everything", async () => {
+test("subcommands toggle the line, the panel, the footer and hide everything", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -563,7 +574,7 @@ test("subcommands toggle the line, the panel, the footer and hide everything", a
   assert.equal(harness.widgets.at(-1), undefined);
 });
 
-test("a failing CLI reports an error instead of throwing and repaints out of loading state", async () => {
+test("a failing CLI reports an error instead of throwing and repaints out of loading state", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({ fail: true });
   module.default(harness.pi);
@@ -584,7 +595,7 @@ test("a failing CLI reports an error instead of throwing and repaints out of loa
   assert.ok(harness.notifications.some((message) => message.startsWith("Quota unavailable: piquota exploded")));
 });
 
-test("session_shutdown clears both the footer and the widget", async () => {
+test("session_shutdown clears both the footer and the widget", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -595,7 +606,7 @@ test("session_shutdown clears both the footer and the widget", async () => {
   assert.equal(harness.widgets.at(-1), undefined);
 });
 
-test("the line stays compact enough to fit one row", async () => {
+test("the line stays compact enough to fit one row", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -605,7 +616,7 @@ test("the line stays compact enough to fit one row", async () => {
   assert.ok(visible.split("\n").every((line) => line.length <= 100), `box too wide: ${visible}`);
 });
 
-test("the first paint says loading, not unavailable", async () => {
+test("the first paint says loading, not unavailable", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness();
   module.default(harness.pi);
@@ -620,7 +631,7 @@ test("the first paint says loading, not unavailable", async () => {
   assert.match(plain(renderWidget(harness.widgets.at(-1)).join("\n")), /Claude:\s+○\s+4%/);
 });
 
-test("unconfigured providers are omitted from the editor line and summary", async () => {
+test("unconfigured providers are omitted from the editor line and summary", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({
     report: {
@@ -693,7 +704,7 @@ test("unconfigured providers are omitted from the editor line and summary", asyn
   assert.equal(visible.includes("OP-Go"), false, "unconfigured OpenCode Go must not appear in the line");
 });
 
-test("renderLine distinguishes transient / throttle / expired / auth with category-specific glyphs", async () => {
+test("renderLine distinguishes transient / throttle / expired / auth with category-specific glyphs", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const providers = [
     ["transient", "HTTP 503 upstream"],
@@ -727,7 +738,7 @@ test("renderLine distinguishes transient / throttle / expired / auth with catego
   assert.match(line, /auth:\[error:!\]/);
 });
 
-test("renderLine excludes notConfigured providers using the flag, not the error string", async () => {
+test("renderLine excludes notConfigured providers using the flag, not the error string", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({
     report: {
@@ -755,7 +766,7 @@ test("renderLine excludes notConfigured providers using the flag, not the error 
   assert.equal(line.includes("Claude"), false);
 });
 
-test("when mergeLastGood restores a transient failure, the line paints the carried value and not !", async () => {
+test("when mergeLastGood restores a transient failure, the line paints the carried value and not !", { skip: TS_SKIP }, async () => {
   const path = join(mkdtempSync(join(tmpdir(), "pi-quota-extension-")), "last-good.json");
   const good = structuredClone(REPORT.providers[0]);
   const initial = withFamilies({ generatedAt: "2030-01-01T00:00:00.000Z", sources: [], warnings: [], providers: [good] });
@@ -780,7 +791,7 @@ test("when mergeLastGood restores a transient failure, the line paints the carri
   assert.match(plain(harness.widgets.at(-1).join("\n")), /last known values, 1 min old/);
 });
 
-test("renderPanel footer lists notConfigured providers using the flag", async () => {
+test("renderPanel footer lists notConfigured providers using the flag", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({
     report: {
@@ -803,7 +814,7 @@ test("renderPanel footer lists notConfigured providers using the flag", async ()
   assert.equal(/not configured in Pi: Claude/.test(panel), false);
 });
 
-test("the bare /quota summary uses category captions, not the word unavailable for everything", async () => {
+test("the bare /quota summary uses category captions, not the word unavailable for everything", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({
     report: {
@@ -822,7 +833,7 @@ test("the bare /quota summary uses category captions, not the word unavailable f
   assert.equal(summary.includes("unavailable"), false);
 });
 
-test("the panel names the Claude store, and the line never does", async () => {
+test("the panel names the Claude store, and the line never does", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({
     report: {
@@ -859,7 +870,7 @@ test("the panel names the Claude store, and the line never does", async () => {
   assert.match(panel, /Claude Code CLI/, "the panel says which store was read");
 });
 
-test("agent_end triggers a debounced quota refresh and agent_start cancels pending", async () => {
+test("agent_end triggers a debounced quota refresh and agent_start cancels pending", { skip: TS_SKIP }, async () => {
   const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
   process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "40";
   try {
@@ -896,7 +907,7 @@ test("agent_end triggers a debounced quota refresh and agent_start cancels pendi
   }
 });
 
-test("agent_end refreshes only the active model family with --no-cache while manual /quota refresh uses --force", async () => {
+test("agent_end refreshes only the active model family with --no-cache while manual /quota refresh uses --force", { skip: TS_SKIP }, async () => {
   const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
   process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "25";
   try {
@@ -933,7 +944,7 @@ test("agent_end refreshes only the active model family with --no-cache while man
   }
 });
 
-test("single-family merge preserves unrelated warnings and updates warnings for the refreshed family", async () => {
+test("single-family merge preserves unrelated warnings and updates warnings for the refreshed family", { skip: TS_SKIP }, async () => {
   const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
   process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "20";
   try {
@@ -979,7 +990,7 @@ test("single-family merge preserves unrelated warnings and updates warnings for 
   }
 });
 
-test("resolveCliPath does not permanently cache null when the binary is installed mid-session", async () => {
+test("resolveCliPath does not permanently cache null when the binary is installed mid-session", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   const tempHome = mkdtempSync(join(tmpdir(), "pi-quota-cli-discover-"));
   try {
@@ -997,7 +1008,7 @@ test("resolveCliPath does not permanently cache null when the binary is installe
   }
 });
 
-test("explicit /quota refresh during an in-flight background poll coalesces and never notifies null", async () => {
+test("explicit /quota refresh during an in-flight background poll coalesces and never notifies null", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   /** @type {string[][]} */
   const calls = [];
@@ -1039,7 +1050,7 @@ test("explicit /quota refresh during an in-flight background poll coalesces and 
   assert.equal(lastNotice.includes("null"), false, `notification must never contain null: ${lastNotice}`);
 });
 
-test("errorKind, errorCaption, and agy-cli panel metadata stay synced with provider classifiers", async () => {
+test("errorKind, errorCaption, and agy-cli panel metadata stay synced with provider classifiers", { skip: TS_SKIP }, async () => {
   const module = await import(EXTENSION);
   assert.equal(module.errorKind("agy is not signed in"), "auth");
   assert.equal(module.errorKind("OpenRouter API key rejected"), "auth");

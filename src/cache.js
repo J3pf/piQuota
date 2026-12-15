@@ -66,6 +66,19 @@ export function resolveCachePath(options = {}) {
 }
 
 /**
+ * Extract family names represented in a report.
+ *
+ * @param {import("./engine.js").PiQuotaReport | null | undefined} report
+ * @returns {string[]}
+ */
+function familiesOfReport(report) {
+  if (report?.byFamily && typeof report.byFamily === "object") {
+    return Object.keys(report.byFamily);
+  }
+  return Array.from(new Set((report?.providers ?? []).map((p) => p?.family).filter(Boolean)));
+}
+
+/**
  * @param {{
  *   path?: string,
  *   ttlMs?: number,
@@ -74,7 +87,13 @@ export function resolveCachePath(options = {}) {
  *   env?: Record<string, string | undefined>,
  *   home?: string,
  * }} [options]
- * @returns {{ report: import("./engine.js").PiQuotaReport, ageMs: number, path: string } | null}
+ * @returns {{
+ *   report: import("./engine.js").PiQuotaReport,
+ *   ageMs: number,
+ *   path: string,
+ *   partial: boolean,
+ *   familySavedAt: Record<string, number>,
+ * } | null}
  */
 export function readCache(options = {}) {
   const path = options.path ?? resolveCachePath(options);
@@ -95,17 +114,59 @@ export function readCache(options = {}) {
     return null;
   }
   if (!parsed || typeof parsed !== "object") return null;
-  const report = /** @type {{ report?: import("./engine.js").PiQuotaReport }} */ (parsed).report;
+  const envelope = /** @type {{ report?: import("./engine.js").PiQuotaReport, savedAt?: unknown, partial?: unknown, familySavedAt?: unknown }} */ (parsed);
+  const report = envelope.report;
   if (!report || !Array.isArray(report.providers)) return null;
 
-  const savedAt = typeof /** @type {{ savedAt?: unknown }} */ (parsed).savedAt === "number"
-    ? /** @type {number} */ (/** @type {{ savedAt?: number }} */ (parsed).savedAt)
-    : null;
+  const savedAt = typeof envelope.savedAt === "number" ? envelope.savedAt : null;
   if (savedAt === null) return null;
-  const ageMs = now - savedAt;
-  if (!options.ignoreTtl && ageMs > ttlMs) return null;
 
-  for (const provider of report.providers) {
+  const rawFamilySavedAt =
+    envelope.familySavedAt && typeof envelope.familySavedAt === "object" && !Array.isArray(envelope.familySavedAt)
+      ? /** @type {Record<string, unknown>} */ (envelope.familySavedAt)
+      : null;
+
+  const allFamilies = familiesOfReport(report);
+  /** @type {Record<string, number>} */
+  const allFamilySavedAt = {};
+  for (const family of allFamilies) {
+    allFamilySavedAt[family] = typeof rawFamilySavedAt?.[family] === "number" ? rawFamilySavedAt[family] : savedAt;
+  }
+
+  let effectiveReport = report;
+  /** @type {Record<string, number>} */
+  let survivingFamilySavedAt = { ...allFamilySavedAt };
+  let droppedAny = false;
+
+  if (!options.ignoreTtl) {
+    if (allFamilies.length === 0) {
+      if (now - savedAt > ttlMs) return null;
+    } else {
+      const freshFamilies = allFamilies.filter((family) => now - allFamilySavedAt[family] <= ttlMs);
+      if (freshFamilies.length === 0) return null;
+      if (freshFamilies.length < allFamilies.length) {
+        const freshSet = new Set(freshFamilies);
+        const expiredSet = new Set(allFamilies.filter((family) => !freshSet.has(family)));
+        effectiveReport = {
+          ...report,
+          providers: report.providers.filter((provider) => freshSet.has(provider.family)),
+          byFamily: report.byFamily
+            ? Object.fromEntries(Object.entries(report.byFamily).filter(([family]) => freshSet.has(family)))
+            : report.byFamily,
+          warnings: (report.warnings ?? []).filter((warning) => {
+            const family = String(warning).split(":")[0];
+            return !expiredSet.has(family);
+          }),
+        };
+        survivingFamilySavedAt = Object.fromEntries(
+          freshFamilies.map((family) => [family, allFamilySavedAt[family]]),
+        );
+        droppedAny = true;
+      }
+    }
+  }
+
+  for (const provider of effectiveReport.providers) {
     for (const win of provider.windows ?? []) {
       if (win.resetsAt) {
         const parsedMs = Date.parse(win.resetsAt);
@@ -116,7 +177,19 @@ export function readCache(options = {}) {
     }
   }
 
-  return { report, ageMs, path };
+  const survivingTimestamps = Object.values(survivingFamilySavedAt);
+  const ageMs =
+    !options.ignoreTtl && survivingTimestamps.length > 0
+      ? now - Math.min(...survivingTimestamps)
+      : now - savedAt;
+
+  return {
+    report: effectiveReport,
+    ageMs,
+    path,
+    partial: Boolean(envelope.partial) || droppedAny,
+    familySavedAt: survivingFamilySavedAt,
+  };
 }
 
 /**
@@ -124,8 +197,13 @@ export function readCache(options = {}) {
  * @param {{
  *   path?: string,
  *   now?: number,
+ *   ttlMs?: number,
  *   merge?: boolean,
+ *   partial?: boolean,
+ *   existingHit?: { report: import("./engine.js").PiQuotaReport, partial?: boolean, familySavedAt?: Record<string, number> } | null,
  *   existingReport?: import("./engine.js").PiQuotaReport | null,
+ *   existingPartial?: boolean,
+ *   existingFamilySavedAt?: Record<string, number>,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
  * }} [options]
@@ -134,15 +212,60 @@ export function readCache(options = {}) {
 export function writeCache(report, options = {}) {
   const path = options.path ?? resolveCachePath(options);
   const now = options.now ?? Date.now();
-  let finalReport = report;
+  const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+
+  /** @type {{ report: import("./engine.js").PiQuotaReport, partial?: boolean, familySavedAt?: Record<string, number> } | null} */
+  let existing = null;
   if (options.merge) {
-    const existingReport =
-      options.existingReport ?? readCache({ ...options, path, ignoreTtl: true })?.report;
-    if (existingReport) {
-      finalReport = mergeReportIntoCache(existingReport, report);
+    if (Object.hasOwn(options, "existingHit")) {
+      existing = options.existingHit ?? null;
+    } else if (options.existingReport) {
+      existing = {
+        report: options.existingReport,
+        partial: Boolean(options.existingPartial),
+        familySavedAt: options.existingFamilySavedAt ?? {},
+      };
+    } else {
+      existing = readCache({ ...options, path, now, ttlMs, ignoreTtl: false });
     }
   }
-  const payload = JSON.stringify({ savedAt: now, report: sanitizeReportForExport(finalReport) }, null, 2);
+
+  const newFamilies = familiesOfReport(report);
+  /** @type {Record<string, number>} */
+  const familySavedAt = {};
+  let finalReport = report;
+  if (existing?.report) {
+    finalReport = mergeReportIntoCache(existing.report, report);
+    const existingSavedAt = existing.familySavedAt ?? {};
+    for (const family of familiesOfReport(existing.report)) {
+      if (typeof existingSavedAt[family] === "number") {
+        familySavedAt[family] = existingSavedAt[family];
+      }
+    }
+  }
+  for (const family of newFamilies) {
+    familySavedAt[family] = now;
+  }
+  for (const family of familiesOfReport(finalReport)) {
+    if (typeof familySavedAt[family] !== "number") {
+      familySavedAt[family] = now;
+    }
+  }
+
+  const finalPartial = options.merge
+    ? Boolean(options.partial) && (!existing || Boolean(existing.partial))
+    : Boolean(options.partial);
+
+  const payload = JSON.stringify(
+    {
+      savedAt: now,
+      partial: finalPartial,
+      familySavedAt,
+      report: sanitizeReportForExport(finalReport),
+    },
+    null,
+    2,
+  );
 
   try {
     writeFileAtomically(path, payload, { mode: 0o600, dirMode: 0o700 });
@@ -189,7 +312,10 @@ export function describeCache(options = {}) {
  *   force?: boolean,
  *   path?: string,
  *   families?: string[],
+ *   requiredFamilies?: string[],
+ *   excludeFamilies?: Set<string> | string[],
  *   merge?: boolean,
+ *   partial?: boolean,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
  * }} options
@@ -197,34 +323,63 @@ export function describeCache(options = {}) {
  * @returns {Promise<{ report: import("./engine.js").PiQuotaReport, cached: boolean, ageMs: number }>}
  */
 export async function withCache(options, loader) {
+  const now = options.now ?? Date.now();
   const requested = options.families;
   const isPartial = Array.isArray(requested) && requested.length > 0;
-  let existingHit = null;
+  const hasExclusions =
+    options.excludeFamilies instanceof Set
+      ? options.excludeFamilies.size > 0
+      : Array.isArray(options.excludeFamilies) && options.excludeFamilies.length > 0;
+  const required =
+    Array.isArray(options.requiredFamilies) && options.requiredFamilies.length > 0
+      ? options.requiredFamilies
+      : null;
+
   if (!options.force) {
-    existingHit = readCache(options);
+    const existingHit = readCache({ ...options, now });
     if (existingHit) {
-      const allPresent = !requested || requested.every((fam) => fam in existingHit.report.byFamily);
-      if (allPresent) {
-        const filteredReport = requested
-          ? {
-              ...existingHit.report,
-              providers: existingHit.report.providers.filter((p) => requested.includes(p.family)),
-              byFamily: Object.fromEntries(
-                Object.entries(existingHit.report.byFamily).filter(([fam]) => requested.includes(fam)),
-              ),
-            }
-          : existingHit.report;
-        return { report: filteredReport, cached: true, ageMs: existingHit.ageMs };
+      const cachedByFamily = existingHit.report.byFamily ?? {};
+      if (isPartial) {
+        const allPresent = requested.every((fam) => fam in cachedByFamily);
+        if (allPresent) {
+          const filteredReport = {
+            ...existingHit.report,
+            providers: existingHit.report.providers.filter((p) => requested.includes(p.family)),
+            byFamily: Object.fromEntries(
+              Object.entries(cachedByFamily).filter(([fam]) => requested.includes(fam)),
+            ),
+          };
+          const requestedTimestamps = requested
+            .map((fam) => existingHit.familySavedAt?.[fam])
+            .filter((ts) => typeof ts === "number");
+          const ageMs =
+            requestedTimestamps.length > 0
+              ? now - Math.min(...requestedTimestamps)
+              : existingHit.ageMs;
+          return { report: filteredReport, cached: true, ageMs };
+        }
+      } else {
+        const hasAllRequired = !required || required.every((fam) => fam in cachedByFamily);
+        if (!existingHit.partial && hasAllRequired) {
+          return { report: existingHit.report, cached: true, ageMs: existingHit.ageMs };
+        }
       }
     }
   }
+
   const report = await loader();
-  const shouldMerge = isPartial || Boolean(options.merge);
-  const freshExisting = shouldMerge ? readCache({ ...options, ignoreTtl: true })?.report : undefined;
+  const writeNow = options.now ?? Date.now();
+  const shouldMerge = isPartial || hasExclusions || Boolean(options.merge);
+  const isWritePartial = isPartial || hasExclusions || Boolean(options.partial);
+  const freshExisting = shouldMerge
+    ? readCache({ ...options, now: writeNow, ignoreTtl: false })
+    : null;
   writeCache(report, {
     ...options,
+    now: writeNow,
     merge: shouldMerge,
-    existingReport: freshExisting,
+    partial: isWritePartial,
+    existingHit: freshExisting,
   });
   return { report, cached: false, ageMs: 0 };
 }

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { nativeFamilies, preSkippedFamilies, runOmarchyCommand, skippedFamilies } from "../src/cli/commands/omarchy.js";
@@ -587,6 +589,137 @@ test("resolveOmarchyDir prioritizes options.home over ambient XDG_STATE_HOME and
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("partial-family --sync-omarchy never reads expired cache, never re-runs mergeLastGood, and never prunes unrelated records", () => {
+  const root = tempDir();
+  try {
+    const home = join(root, "home");
+    const cacheHome = join(root, "cache");
+    const stateHome = join(root, "state");
+    const omarchyDir = join(root, "omarchy");
+    const authPath = join(root, "auth.json");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(cacheHome, "pi-quota"), { recursive: true });
+    mkdirSync(stateHome, { recursive: true });
+    mkdirSync(omarchyDir, { recursive: true });
+    writeFileSync(authPath, "{}");
+
+    // Pre-seed live Omarchy records for unrelated providers (codex at 10%, copilot at 20%).
+    const liveCodex = JSON.stringify({
+      schemaVersion: 1,
+      id: "pi-codex",
+      name: "Codex",
+      ready: true,
+      limits: [{ label: "5h window", title: "Session", percent: 0.1, resetsAt: "" }],
+    });
+    const liveCopilot = JSON.stringify({
+      schemaVersion: 1,
+      id: "pi-copilot",
+      name: "Copilot",
+      ready: true,
+      limits: [{ label: "Monthly", title: "Monthly", percent: 0.2, resetsAt: "" }],
+    });
+    writeFileSync(join(omarchyDir, "pi-codex.json"), liveCodex);
+    writeFileSync(join(omarchyDir, "pi-copilot.json"), liveCopilot);
+
+    // Pre-seed an EXPIRED usage.json with stale codex (99% used) and no copilot.
+    const expiredTs = Date.now() - 2 * 60 * 60 * 1000;
+    const staleCodex = provider({
+      family: "codex",
+      label: "Codex (Pi)",
+      windows: [{ id: "5h", label: "5h window", usedPercent: 99, remainingPercent: 1, resetsAt: null }],
+    });
+    writeFileSync(
+      join(cacheHome, "pi-quota", "usage.json"),
+      JSON.stringify({
+        savedAt: expiredTs,
+        partial: false,
+        familySavedAt: { claude: expiredTs, codex: expiredTs, antigravity: expiredTs, "opencode-go": expiredTs },
+        report: {
+          engine: "pi-quota",
+          schemaVersion: 1,
+          readOnly: true,
+          generatedAt: new Date(expiredTs).toISOString(),
+          sources: [],
+          warnings: [],
+          providers: [staleCodex],
+          byFamily: { claude: [], codex: [staleCodex], antigravity: [], "opencode-go": [] },
+        },
+      }),
+    );
+
+    // Pre-seed last-good.json with an older savedAt (3h ago) so a second mergeLastGood would be visible.
+    const oldSavedAt = Date.now() - 3 * 60 * 60 * 1000;
+    writeFileSync(
+      join(cacheHome, "pi-quota", "last-good.json"),
+      JSON.stringify({
+        codex: {
+          result: staleCodex,
+          results: [staleCodex],
+          savedAt: oldSavedAt,
+          entries: [{ result: staleCodex, savedAt: oldSavedAt }],
+        },
+      }),
+    );
+
+    const cli = fileURLToPath(new URL("../bin/piquota.js", import.meta.url));
+    const childEnv = {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CACHE_HOME: cacheHome,
+      XDG_STATE_HOME: stateHome,
+      PI_QUOTA_AUTH_PATH: authPath,
+      PI_QUOTA_OMARCHY_DIR: omarchyDir,
+      PI_QUOTA_CLAUDE_SOURCE: "pi",
+      PI_QUOTA_ANTIGRAVITY_SOURCE: "pi",
+    };
+
+    try {
+      execFileSync(process.execPath, [cli, "claude", "--json", "--sync-omarchy"], {
+        env: childEnv,
+        encoding: "utf-8",
+      });
+    } catch (error) {
+      // Exit code 1 is expected when claude is notConfigured.
+      assert.equal(error.status, 1);
+    }
+
+    assert.equal(
+      readFileSync(join(omarchyDir, "pi-codex.json"), "utf-8"),
+      liveCodex,
+      "partial --sync-omarchy must not overwrite live pi-codex.json with expired cache data",
+    );
+    assert.equal(
+      readFileSync(join(omarchyDir, "pi-copilot.json"), "utf-8"),
+      liveCopilot,
+      "partial --sync-omarchy must never prune unrelated pi-copilot.json",
+    );
+    const lastGoodAfter = JSON.parse(readFileSync(join(cacheHome, "pi-quota", "last-good.json"), "utf-8"));
+    assert.equal(
+      lastGoodAfter.codex.savedAt,
+      oldSavedAt,
+      "partial --sync-omarchy must not reset last-good savedAt via a second mergeLastGood pass",
+    );
+
+    // Now verify `piquota omarchy` rejects the partial usage.json written by `piquota claude` and runs loadFresh().
+    const partialCache = JSON.parse(readFileSync(join(cacheHome, "pi-quota", "usage.json"), "utf-8"));
+    assert.equal(partialCache.partial, true, "single-family run must stamp partial: true on usage.json");
+
+    execFileSync(process.execPath, [cli, "omarchy"], {
+      env: childEnv,
+      encoding: "utf-8",
+    });
+    const afterOmarchyCache = JSON.parse(readFileSync(join(cacheHome, "pi-quota", "usage.json"), "utf-8"));
+    assert.equal(
+      afterOmarchyCache.partial,
+      false,
+      "piquota omarchy must reject partial usage.json and refresh a full cache",
+    );
+    assert.ok("codex" in afterOmarchyCache.report.byFamily, "refreshed full cache includes non-claude families");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

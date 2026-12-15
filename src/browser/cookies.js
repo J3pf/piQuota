@@ -158,10 +158,11 @@ export function parseFirefoxProfiles(root) {
 /**
  * Every readable cookie store, most readable first.
  *
- * @param {{ home?: string, usersRoot?: string, platform?: string, env?: Record<string, string | undefined>, secretTool?: (args: string[]) => string | null }} [options]
+ * @param {{ home?: string, usersRoot?: string, platform?: string, env?: Record<string, string | undefined>, secretTool?: (args: string[]) => string | null, sqliteAvailable?: boolean }} [options]
  * @returns {CookieStore[]}
  */
 export function discoverCookieStores(options = {}) {
+  const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
   /** @type {CookieStore[]} */
   const stores = [];
   for (const root of firefoxRoots(options)) {
@@ -173,7 +174,8 @@ export function discoverCookieStores(options = {}) {
         browser: "firefox",
         path: join(profile.dir, "cookies.sqlite"),
         profile: `${platformPrefix}:${profile.label}${profile.isDefault ? " (default)" : ""}`,
-        readability: "plaintext",
+        readability: sqliteAvailable ? "plaintext" : "unknown",
+        ...(sqliteAvailable ? {} : { note: "node:sqlite requires Node >= 22.5 to read Firefox cookie stores" }),
       });
     }
   }
@@ -445,7 +447,7 @@ function isPrintableAscii(bytes) {
   return bytes.length > 0 && bytes.every((byte) => byte >= 0x20 && byte <= 0x7e);
 }
 
-/** @type {Map<string, { mtimeMs: number, size: number, status: { readability: "plaintext" | "encrypted", note?: string } }>} */
+/** @type {Map<string, { mtimeMs: number, size: number, status: { readability: "plaintext" | "encrypted" | "unknown", note?: string } }>} */
 const readabilityCache = new Map();
 
 /**
@@ -455,14 +457,14 @@ const readabilityCache = new Map();
  *
  * @param {string} dbPath
  * @param {string} app
- * @param {{ secretTool?: (args: string[]) => string | null }} [options]
- * @returns {{ readability: "plaintext" | "encrypted", note?: string }}
+ * @param {{ secretTool?: (args: string[]) => string | null, sqliteAvailable?: boolean }} [options]
+ * @returns {{ readability: "plaintext" | "encrypted" | "unknown", note?: string }}
  */
 function chromiumStoreReadability(dbPath, app, options = {}) {
-  const DatabaseSync = loadDatabaseSync();
+  const DatabaseSync = options.sqliteAvailable === false ? null : loadDatabaseSync();
   if (!DatabaseSync) {
     return {
-      readability: "encrypted",
+      readability: "unknown",
       note: "node:sqlite requires Node >= 22.5 to inspect Chromium cookie stores.",
     };
   }
