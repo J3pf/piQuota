@@ -13,7 +13,7 @@ Instructions, architecture rules, and testing guidelines for AI coding agents wo
 ### Core Philosophy
 1. **Credentials Pi Already Owns**: Do not duplicate authentication or invent new login workflows when credentials already exist in `~/.pi/agent/auth.json`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, or `~/.local/share/opencode/auth.json`. When the account lives inside a vendor CLI instead (Google's `agy`, which is what `@estebanforge/pi-antigravity-bridge` and other ACP clients use), ask that CLI for the numbers (`agy --print /usage`) rather than reading or refreshing its credential store.
 2. **Strict Read-Only Guarantee**: Never mutate credential files on disk.
-3. **Zero Runtime Dependencies**: Written entirely in vanilla ES Modules targeting Node.js `>=20.0.0` using native `node:sqlite`, `node:fs`, and global `fetch`.
+3. **Zero Runtime Dependencies**: Written entirely in vanilla ES Modules targeting Node.js `>=20.0.0` using native `node:fs`, global `fetch`, and lazy-loaded `node:sqlite` (required only on Node.js `>=22.5.0` for the optional OpenCode Go browser cookie/history fallback).
 
 ## Setup & Dev Environment
 
@@ -77,8 +77,9 @@ Any modification to this codebase MUST uphold these non-negotiable guarantees:
    - Redact email addresses and identity markers in exported JSON artifacts via `src/http.js:redact`.
 4. **Filesystem Boundaries**:
    - Caches and state files are restricted to `~/.cache/pi-quota/` and `~/.local/state/pi-quota/`.
-   - File writes must be atomic (write to temporary file, then `renameSync`).
-   - Explicit opt-in exception: `piquota omarchy` (and `--sync-omarchy`) may write (and remove stale) `pi-*.json` records in Omarchy's agents usage directory (`${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/` or `PI_QUOTA_OMARCHY_DIR`), atomically, and additively install missing provider SVG icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) into `omarchy-bar` agent plugins. Records contain plan names, percentages, window labels, reset times, and prepaid USD balances (`balance`), never tokens or account identifiers. Omarchy's own records (`claude.json`, `codex.json`) are never touched.
+   - File writes must be atomic (exclusive temp file with `flag: "wx"` and random nonce, cleaned up on error, then `renameSync`).
+   - Explicit opt-in exception (Omarchy): `piquota omarchy` (and `--sync-omarchy`) may write (and remove stale) `pi-*.json` records in Omarchy's agents usage directory (`${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/` or `PI_QUOTA_OMARCHY_DIR`), atomically, and additively install missing non-prefixed provider SVG icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) into `omarchy-bar` agent plugins (never overwriting existing SVGs, and skipped when `PI_QUOTA_OMARCHY_DIR` redirects output without an explicit `home`). Records contain plan names, percentages, window labels, reset times, and prepaid USD balances (`balance`), never tokens or account identifiers. Omarchy's own records (`claude.json`, `codex.json`) are never touched.
+   - Explicit opt-in exception (stale lock recovery): abandoned Claude Code `.oauth_refresh.lock` directories are never removed during default read-only runs; removal requires explicit opt-in via `PI_QUOTA_RECOVER_STALE_LOCK=1`.
 5. **Graceful Degradation**:
    - Provider failures (network timeouts, 401s, 429 rate limits, malformed payloads) must degrade gracefully into typed error states (`isTransient`, `isAuthFailure`, `isThrottled`, `notConfigured`), never throwing unhandled exceptions that crash the CLI or the Pi TUI.
 

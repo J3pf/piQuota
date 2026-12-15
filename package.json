@@ -45,6 +45,7 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "test:check-only": "node -e 'import(\"node:fs\").then(fs=>{const bad=fs.readdirSync(\"tests\").filter(f=>f.endsWith(\".test.mjs\")&&/\\.only\\s*\\(/.test(fs.readFileSync(\"tests/\"+f,\"utf8\")));if(bad.length){console.error(\"Focused .only found in:\",bad.join(\", \"));process.exit(1);}})'",
     "quota": "node bin/piquota.js",
     "quota:json": "node bin/piquota.js --json"
   },

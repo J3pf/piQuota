@@ -95,7 +95,8 @@ Codex JWT **payload** only (signature never verified, token never disclosed):
 | --- | --- |
 | `PI_QUOTA_AUTH_PATH`, `PI_AUTH_PATH` | replace the Pi store path |
 | `PI_QUOTA_CLAUDE_CODE_CREDENTIALS` | replace the Claude Code credential file |
-| `PI_QUOTA_CLAUDE_SOURCE` | `auto` (default, prefers Claude Code), `claude-code`, or `pi` |
+| `PI_QUOTA_CLAUDE_SOURCE` | `auto` (default, prefers Claude Code CLI and falls back to Pi's `anthropic` entry on auth failure), `claude-code`, or `pi` |
+| `PI_QUOTA_RECOVER_STALE_LOCK` | opt-in (`1`/`true`/`yes`/`on`) to remove abandoned Claude Code `.oauth_refresh.lock` directories; disabled by default to preserve strict read-only behaviour |
 | `PI_QUOTA_CODEX_SOURCE`, `PI_QUOTA_CODEX_AUTH_PATH`, `CODEX_HOME` | `auto` (default, prefers active token and falls back to Codex CLI on expiry/401/403), `codex-cli`, or `pi`; override the Codex CLI store path or home |
 | `PI_QUOTA_AGY_BIN`, `PI_QUOTA_ANTIGRAVITY_SOURCE` | path to the `agy` binary; `auto` (default, falls back to `agy` when Pi has no `antigravity` entry, its token is expired/non-refreshable, or Pi fails auth/refresh), `pi` (never use the CLI) or `agy` (always prefer it) |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own relocation variable, honoured as-is |
@@ -103,7 +104,7 @@ Codex JWT **payload** only (signature never verified, token never disclosed):
 | `OPENCODE_GO_AUTH_COOKIE`, `OPENCODE_GO_WORKSPACE_ID` | supply the opencode.ai session directly (fallback) |
 | `PI_QUOTA_COPILOT`, `PI_QUOTA_OPENROUTER` | force-enable GitHub Copilot or OpenRouter even when absent from `auth.json` |
 | `ANTIGRAVITY_CLIENT_ID`, `ANTIGRAVITY_CLIENT_SECRET` | override the public Google client |
-| `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` | relocate the cache, state and cookie/workspace files; the file still lives inside its own `pi-quota` folder |
+| `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | relocate cache, state, cookie/workspace files (`pi-quota` subdirs), and the OpenCode CLI credential store (`${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json`) |
 | `NO_COLOR`, `TERM=dumb` | drop ANSI colour from every surface |
 
 ## Refresh policy
@@ -125,7 +126,10 @@ instead.
 The Claude Code store gets a stronger rule than "do not refresh": its refresh token
 is **never read into memory at all**, so no later code path can act on it. `--explain`
 reports only whether one is present (`refresh token present: yes (never read, never
-used)`). Rotating it behind the CLI's back would sign the installed `claude` out. Google does not rotate this refresh token, which is what makes the
+used)`). Rotating it behind the CLI's back would sign the installed `claude` out.
+Abandoned `.oauth_refresh.lock` directories in the Claude Code config dir are never
+removed during normal read-only runs; set `PI_QUOTA_RECOVER_STALE_LOCK=1` only when
+you explicitly opt in to stale-lock recovery. Google does not rotate this refresh token, which is what makes the
 Antigravity refresh safe; the client used is Google's public Antigravity desktop
 client, resolved from `ANTIGRAVITY_CLIENT_ID`/`SECRET`, else the installed
 `pi-antigravity` package, else the recorded fallback.
@@ -150,7 +154,10 @@ for `opencode.ai`.
 ## What leaves the machine
 
 Only read-only quota queries to the upstream provider APIs leave this machine
-(using the respective provider's own credential). Local outputs (`piquota --json`
-and `piquota omarchy`) emit percentages, window labels, reset timestamps, and
+(using the respective provider's own credential). Local outputs (`piquota --json`,
+`~/.cache/pi-quota/usage.json`, `~/.cache/pi-quota/last-good.json`, and
+`piquota omarchy`) emit percentages, window labels, reset timestamps, and
 plan names; no token, refresh token, cookie, session key, or raw e-mail address
-is ever written to cache or external records.
+is ever written to exported JSON, cache files, or external records (e-mail
+addresses are redacted in `--json`, `usage.json`, and `last-good.json`, and
+hashed with SHA-256 when keying `antigravity-projects.json`).

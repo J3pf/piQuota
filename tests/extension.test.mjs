@@ -18,7 +18,11 @@ import { mergeLastGood } from "../src/sticky.js";
 
 const EXTENSION = new URL("../extensions/quota-panel.ts", import.meta.url).href;
 const RAIL_PATCH_MODULE = fileURLToPath(new URL("../src/gentle-pi/rail-patch.js", import.meta.url));
+const ISOLATED_HOME = mkdtempSync(join(tmpdir(), "pi-quota-extension-home-"));
+process.env.HOME = ISOLATED_HOME;
 process.env.XDG_CACHE_HOME = mkdtempSync(join(tmpdir(), "pi-quota-extension-cache-"));
+process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "pi-quota-extension-state-"));
+delete process.env.PI_QUOTA_OMARCHY_DIR;
 // These tests must never edit the real gentle-pi package, so the default lookup is
 // pointed at an empty directory. The rail tests opt back in with their own fixture.
 process.env.PI_QUOTA_GENTLE_PI_DIR = mkdtempSync(join(tmpdir(), "pi-quota-extension-no-gentle-pi-"));
@@ -559,17 +563,25 @@ test("subcommands toggle the line, the panel, the footer and hide everything", a
   assert.equal(harness.widgets.at(-1), undefined);
 });
 
-test("a failing CLI reports an error instead of throwing", async () => {
+test("a failing CLI reports an error instead of throwing and repaints out of loading state", async () => {
   const module = await import(EXTENSION);
   const harness = makeHarness({ fail: true });
   module.default(harness.pi);
   await startSession(harness);
 
-  assert.match(plain(renderWidget(harness.widgets.at(-1)).join("\n")), /quota …/);
+  const visible = plain(renderWidget(harness.widgets.at(-1)).join("\n"));
+  assert.match(visible, /quota unavailable: piquota exploded/);
+  assert.equal(/quota …/.test(visible), false, "must not remain stuck on loading state after initial failure");
+
+  const state = { active: true, ownsHost: () => true, parts: new Map() };
+  renderWidget(harness.widgets.at(-1), harness.ctx.ui.theme, 100, { terminal: { [SIDEBAR_STATE]: state } });
+  const railCard = plain(state.parts.get("quota").render(44).join("\n"));
+  assert.match(railCard, /! quota unavailable/);
+  assert.equal(/loading quota/.test(railCard), false, "sidebar card must not remain stuck on loading after failure");
 
   const quota = harness.commands.find((command) => command.name === "quota");
   await quota.definition.handler("", harness.ctx);
-  assert.ok(harness.notifications.some((message) => message.startsWith("Quota unavailable")));
+  assert.ok(harness.notifications.some((message) => message.startsWith("Quota unavailable: piquota exploded")));
 });
 
 test("session_shutdown clears both the footer and the widget", async () => {
@@ -884,7 +896,7 @@ test("agent_end triggers a debounced quota refresh and agent_start cancels pendi
   }
 });
 
-test("agent_end refreshes only the active model family with --force when ctx.model is known", async () => {
+test("agent_end refreshes only the active model family with --no-cache while manual /quota refresh uses --force", async () => {
   const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
   process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "25";
   try {
@@ -903,14 +915,165 @@ test("agent_end refreshes only the active model family with --force when ctx.mod
 
     const onAgentEnd = harness.handlers.get("agent_end");
     await onAgentEnd({}, harness.ctx);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 60));
 
-    const lastCall = recordedArgs.filter((a) => a.includes("--json")).at(-1) ?? [];
-    assert.ok(lastCall.includes("claude"), `expected selective family 'claude' in args: ${JSON.stringify(lastCall)}`);
-    assert.ok(lastCall.includes("--force"), `expected '--force' in args: ${JSON.stringify(lastCall)}`);
+    const autoCall = recordedArgs.filter((a) => a.includes("--json")).at(-1) ?? [];
+    assert.ok(autoCall.includes("claude"), `expected selective family 'claude' in args: ${JSON.stringify(autoCall)}`);
+    assert.ok(autoCall.includes("--no-cache"), `expected '--no-cache' in args: ${JSON.stringify(autoCall)}`);
+    assert.equal(autoCall.includes("--force"), false, `agent_end must never pass '--force' (would clear 429 backoff): ${JSON.stringify(autoCall)}`);
+    assert.equal(autoCall.includes("--sync-omarchy"), false, `hermetic HOME/XDG_STATE_HOME must not leak host Omarchy dir: ${JSON.stringify(autoCall)}`);
+
+    const quota = harness.commands.find((command) => command.name === "quota");
+    await quota.definition.handler("refresh", harness.ctx);
+    const manualCall = recordedArgs.filter((a) => a.includes("--json")).at(-1) ?? [];
+    assert.ok(manualCall.includes("--force"), `explicit /quota refresh must pass '--force': ${JSON.stringify(manualCall)}`);
   } finally {
     if (previousDebounce === undefined) delete process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
     else process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = previousDebounce;
   }
+});
+
+test("single-family merge preserves unrelated warnings and updates warnings for the refreshed family", async () => {
+  const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+  process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "20";
+  try {
+    const module = await import(EXTENSION);
+    let callCount = 0;
+    const initialReport = withFamilies({
+      ...structuredClone(REPORT),
+      warnings: ["claude: stale warning", "codex: keep this warning"],
+    });
+    const refreshedClaude = withFamilies({
+      generatedAt: "2030-01-01T00:05:00.000Z",
+      sources: ["/tmp/auth.json"],
+      warnings: ["claude: throttled upstream; pausing that family for 60s"],
+      providers: [
+        {
+          ...structuredClone(REPORT.providers[0]),
+          windows: [{ id: "5h", label: "5h window", usedPercent: 18, remainingPercent: 82, resetsAt: null, resetsInSec: 3200, note: null }],
+        },
+      ],
+    });
+    const harness = makeHarness();
+    harness.ctx.model = { provider: "anthropic", id: "claude-sonnet-4" };
+    harness.pi.exec = async () => {
+      callCount += 1;
+      const payload = callCount === 1 ? initialReport : refreshedClaude;
+      return { stdout: JSON.stringify(payload), stderr: "", code: 0 };
+    };
+    module.default(harness.pi);
+    await startSession(harness);
+
+    await harness.handlers.get("agent_end")({}, harness.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const quota = harness.commands.find((command) => command.name === "quota");
+    await quota.definition.handler("panel", harness.ctx);
+    const panel = plain(harness.widgets.at(-1).join("\n"));
+    assert.match(panel, /codex: keep this warning/, "unrelated warnings must survive single-family merge");
+    assert.match(panel, /claude: throttled upstream; pausing that family for 60s/, "new family warning must be preserved");
+    assert.equal(panel.includes("claude: stale warning"), false, "old warning for refreshed family must be replaced");
+  } finally {
+    if (previousDebounce === undefined) delete process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+    else process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = previousDebounce;
+  }
+});
+
+test("resolveCliPath does not permanently cache null when the binary is installed mid-session", async () => {
+  const module = await import(EXTENSION);
+  const tempHome = mkdtempSync(join(tmpdir(), "pi-quota-cli-discover-"));
+  try {
+    const before = module.resolveCliPath({ resetCache: true, siblingPath: null, homeDir: tempHome, env: {} });
+    assert.equal(before, null, "missing CLI must return null");
+
+    const installed = join(tempHome, ".local", "bin", "piquota");
+    mkdirSync(join(tempHome, ".local", "bin"), { recursive: true });
+    writeFileSync(installed, "#!/usr/bin/env node\n", "utf-8");
+
+    const after = module.resolveCliPath({ siblingPath: null, homeDir: tempHome, env: {} });
+    assert.equal(after, installed, "subsequent lookup must discover a newly installed CLI instead of returning cached null");
+  } finally {
+    module.resolveCliPath({ resetCache: true });
+  }
+});
+
+test("explicit /quota refresh during an in-flight background poll coalesces and never notifies null", async () => {
+  const module = await import(EXTENSION);
+  /** @type {string[][]} */
+  const calls = [];
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let finishFirst;
+  const firstGate = new Promise((resolve) => {
+    finishFirst = resolve;
+  });
+
+  const harness = makeHarness();
+  harness.pi.exec = async (_cmd, args) => {
+    calls.push(args);
+    if (calls.length === 1) {
+      releaseFirst();
+      await firstGate;
+    }
+    return { stdout: JSON.stringify(withFamilies(REPORT)), stderr: "", code: 0 };
+  };
+  module.default(harness.pi);
+
+  await harness.handlers.get("session_start")({}, harness.ctx);
+  await firstStarted;
+
+  const quota = harness.commands.find((command) => command.name === "quota");
+  const manualRefresh = quota.definition.handler("refresh", harness.ctx);
+
+  // Let the in-flight background poll complete while manual /quota refresh is waiting.
+  finishFirst();
+  await manualRefresh;
+
+  assert.equal(calls.length, 2, "explicit /quota refresh must coalesce a follow-up forced run after the in-flight poll");
+  assert.equal(calls[0].includes("--force"), false, "background startup poll must not force");
+  assert.ok(calls[1].includes("--force"), "coalesced explicit refresh must pass --force");
+  const lastNotice = harness.notifications.at(-1) ?? "";
+  assert.match(lastNotice, /^Quota refreshed \(/);
+  assert.equal(lastNotice.includes("null"), false, `notification must never contain null: ${lastNotice}`);
+});
+
+test("errorKind, errorCaption, and agy-cli panel metadata stay synced with provider classifiers", async () => {
+  const module = await import(EXTENSION);
+  assert.equal(module.errorKind("agy is not signed in"), "auth");
+  assert.equal(module.errorKind("OpenRouter API key rejected"), "auth");
+  assert.equal(module.errorKind("Claude Code store has no access token"), "missing");
+  assert.equal(module.errorKind("no Claude Code access token"), "missing");
+  assert.equal(module.errorKind("store has no github-copilot access token"), "missing");
+  assert.equal(module.errorCaption(null), "no data");
+
+  const harness = makeHarness({
+    report: {
+      generatedAt: "2030-01-01T00:00:00.000Z",
+      sources: [],
+      warnings: [],
+      providers: [
+        {
+          family: "antigravity",
+          label: "Antigravity (agy)",
+          primaryWindowId: "gemini-5h",
+          account: "user@example.com",
+          plan: "pro",
+          sourceKind: "agy-cli",
+          windows: [{ id: "gemini-5h", label: "Gemini · 5h", usedPercent: 12, remainingPercent: 88, resetsAt: null, resetsInSec: 3600, note: null }],
+          error: null,
+          ok: true,
+          updatedAt: "2030-01-01T00:00:00.000Z",
+          expiresInMin: null,
+        },
+      ],
+    },
+  });
+  module.default(harness.pi);
+  const quota = harness.commands.find((command) => command.name === "quota");
+  await quota.definition.handler("panel", harness.ctx);
+  const panel = plain(harness.widgets.at(-1).join("\n"));
+  assert.match(panel, /agy CLI/, "panel metadata must surface agy CLI when sourceKind is agy-cli");
 });
 

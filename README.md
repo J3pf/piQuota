@@ -23,8 +23,9 @@ shuvquota, and it never writes to a credential file.
 * `~/.pi/agent/auth.json` is opened with `flag: "r"`. Never written, synced or
   refreshed. Verified with a checksum before and after every run.
 * No token, refresh token, API key, session cookie or `sessionKey` is printed,
-  logged, cached, or sent anywhere. E-mail identities are redacted in every
-  artifact.
+  logged, cached, or sent anywhere. E-mail identities are redacted in exported
+  JSON (`--json`, `usage.json`, `last-good.json`), and `antigravity-projects.json`
+  keys cached project IDs by a one-way SHA-256 hash.
 * Antigravity's access token **may** be refreshed, but only in memory. Google
   does not rotate that refresh token, so Pi's stored copy stays valid. Claude and
   Codex are never refreshed, because they **do** rotate and persisting a rotated
@@ -102,16 +103,18 @@ There are two ways to be signed in to Claude, and a user may have either or both
 | Claude Code CLI | `~/.claude/.credentials.json` (honours `CLAUDE_CONFIG_DIR`); on macOS, when that file is absent, the `Claude Code-credentials` login Keychain item (read-only, via `security find-generic-password`; macOS may ask once to allow access) | What `npm:pi-claude-code-provider` drives. A subscription with usage credits disabled answers `400` on Pi's own entry for every request, and this is the source that still works. |
 | Pi's own entry | `~/.pi/agent/auth.json` → `anthropic` | `/login anthropic` in Pi, without the plugin installed. |
 
-**The Claude Code CLI wins when both are present.** The choice is a *preference, not
-a fallback*: only the selected source is tried, so a broken preferred source is
-reported rather than silently masked by the other one. Override it with
-`PI_QUOTA_CLAUDE_SOURCE=pi` or `=claude-code`; `--explain` prints which one was used
-and why.
+**The Claude Code CLI wins when both are present.** In `auto` mode (the default),
+Claude Code CLI is tried first; if its credential fails authentication (401/403 or
+expired) and Pi's `anthropic` entry holds a different token, `piQuota` falls back
+automatically to Pi's store. Explicit source pins (`PI_QUOTA_CLAUDE_SOURCE=pi` or
+`=claude-code`) never fall back. `--explain` prints which source was used and why.
 
 The Claude Code store is opened read-only, and its refresh token is deliberately
 **never carried into memory**: Anthropic rotates refresh tokens, and a rotation
 performed behind the CLI's back would sign the installed `claude` out. Refresh, if
-any, stays the CLI's business.
+any, stays the CLI's business. Abandoned `.oauth_refresh.lock` directories are
+surfaced in diagnostics and are never removed by default; set
+`PI_QUOTA_RECOVER_STALE_LOCK=1` to opt in to stale-lock cleanup.
 
 ### GitHub Actions credential source
 
@@ -136,7 +139,7 @@ the `read:org`, `repo`, and `workflow` scopes may be required.
 
 ## Prerequisites & Installation
 
-* **Node.js >= 20.0.0** (native `node:sqlite` and global `fetch` support; zero npm dependencies).
+* **Node.js >= 20.0.0** (zero npm dependencies, global `fetch`; `node:sqlite` is lazy-loaded so Node 20.x runs all non-SQLite commands normally, while Node >= 22.5.0 is required only for the local browser cookie/history fallback for OpenCode Go).
 * **[Pi Coding Agent](https://github.com/earendil-works/pi)** (`pi`).
 * **[Gentle AI](https://github.com/Gentleman-Programming/gentle-pi)** (`gentle-pi`).
 * Platform support: Linux, WSL2, macOS. See [docs/OS-COMPATIBILITY.md](docs/OS-COMPATIBILITY.md) for OS-specific details.
@@ -209,6 +212,7 @@ piquota auth opencode --no-browser
 piquota auth opencode --wait 300
 
 piquota omarchy                 # write pi-*.json records for Omarchy's Agents panel
+piquota --json --sync-omarchy   # print JSON and sync Omarchy pi-*.json records in one pass
 ```
 
 Colours: green above 50% remaining, yellow 20–50%, red below 20%.
@@ -256,7 +260,7 @@ right rail instead, under Status and TODO, and the above-editor box stays quiet 
 the numbers are not shown twice. See [the rail slot](#the-gentle-pi-rail-slot).
 
 * each name is painted with its **own brand colour** — Claude `#D97757`, Codex
-  `#10A37F`, Antigravity `#4285F4`, OpenCode `#007AFF`, Copilot `#6E40C9`,
+  `#10A37F`, Antigravity `#4285F4`, OpenCode `#007AFF`, Copilot `#8957E5`,
   OpenRouter `#6366F1`;
 * the active session's model family is highlighted with a `▸` marker;
 * the numbers are **used**, not remaining, and the semaphore is both colour and
@@ -404,7 +408,9 @@ stale without triggering rate limits:
 
 * `src/cache.js` caches the full report at `~/.cache/pi-quota/usage.json` (default
   60 s TTL, configurable via `--ttl`), while the Pi TUI extension polls every
-  300 s when idle and debounces refreshes after `agent_end`.
+  300 s when idle and debounces post-turn `agent_end` refreshes using `--no-cache`
+  (preserving active `429` backoff cooldowns; `--force` is reserved for manual
+  `/quota refresh`).
 * `src/providers/backoff.js` records per-family `429` throttle windows in
   `~/.cache/pi-quota/backoff.json` and honours `Retry-After` headers.
 * `src/sticky.js` keeps the last healthy snapshot in `~/.cache/pi-quota/last-good.json`
@@ -421,12 +427,15 @@ read, so Claude, Codex, Antigravity and OpenCode Go all get a tab:
 
 ```bash
 piquota omarchy                  # write pi-claude.json, pi-codex.json, ... once
+piquota --json --sync-omarchy    # emit JSON and sync pi-*.json in a single pass
 ./install.sh --omarchy-timer     # also run it every 5 minutes (systemd user timer)
 ```
 
 - Records are named `pi-<family>.json`, so they never overwrite Omarchy's own
   `claude.json` / `codex.json`. They hold plan names, used percentages, window
-  labels and reset times only; no tokens, accounts or e-mail addresses.
+  labels and reset times only; no tokens, accounts or e-mail addresses. Missing
+  provider SVG icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) are
+  installed additively and never overwritten.
 - A provider with a failing sign-in shows a status and a help line instead of
   limits. A provider that is not configured gets no record, and a stale
   `pi-*.json` is removed on the next run.
@@ -477,7 +486,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 | `no claude credential in the Pi store or from the Claude Code CLI` | Neither Claude source is configured. `/login anthropic` in Pi, or install Claude Code and run `claude` once. |
 | `Claude Code CLI has no readable credentials; looked for …` | The store is missing, empty or corrupt. `piquota --explain` prints every path that was tried. |
 | `Claude Code token expired or rejected; run \`claude\` once` | Claude Code's own access token lapsed. Run any `claude` command; piQuota never refreshes it. |
-| Claude reports `plan pro` but the window looks wrong | The store is chosen by preference, not by success. `PI_QUOTA_CLAUDE_SOURCE=pi piquota` forces the other source. |
+| Claude reports `plan pro` but the window looks wrong | Claude Code CLI is preferred in `auto` mode (falling back to Pi only on auth failure). `PI_QUOTA_CLAUDE_SOURCE=pi piquota` pins the Pi store instead. |
 | `rate limited (HTTP 429); retry in Ns` | The vendor throttled the usage endpoint. Wait, or raise `--ttl`. |
 | `Antigravity token rejected` | Refresh failed; `/login antigravity` in Pi. `--no-refresh` disables the attempt. |
 | `agy CLI was not found at …` | A bridge/ACP install has no Antigravity CLI where piQuota looked. Install it, or set `PI_QUOTA_AGY_BIN`, then run `agy` once to sign in. |
@@ -490,7 +499,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 267 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 314 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store
