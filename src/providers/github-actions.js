@@ -7,7 +7,7 @@
  * so normal provider bookkeeping can remain shared without fabricating a token.
  */
 
-import { runCommand as defaultRunCommand } from "../exec.js";
+import { runCommandAsync as defaultRunCommand } from "../exec.js";
 import { buildWindow, degradedResult, windowFromSeconds } from "../model.js";
 import { redact } from "../http.js";
 
@@ -16,7 +16,7 @@ const LABEL = "GitHub Actions";
 const SOURCE = "gh CLI";
 const DEFAULT_ORG = "KoralisSoft";
 const ALLOWANCES = { free: 2000, pro: 3000, team: 3000, enterprise_cloud: 50000 };
-const LINUX_MINUTES = 30 * 24 * 60 * 60;
+const MONTHLY_WINDOW_SECONDS = 30 * 24 * 60 * 60;
 
 /** @param {unknown} value */
 function record(value) {
@@ -26,21 +26,9 @@ function record(value) {
 }
 
 /**
- * Apply the shared redactor plus GitHub-specific token patterns (ghp_/gho_ and
- * fine-grained github_pat_ tokens are not part of the shared HTTP redactor yet).
- * @param {unknown} value
- * @returns {string}
- */
-function safeText(value) {
-  return redact(value)
-    .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, "<redacted>")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, "<redacted>");
-}
-
-/**
  * @param {string} path
- * @param {{ runCommand: typeof defaultRunCommand, timeoutMs: number, env: Record<string, string | undefined> }} options
- * @returns {Promise<{ ok: true, body: unknown } | { ok: false, error: string }>}
+ * @param {{ runCommand: typeof defaultRunCommand | typeof import("../exec.js").runCommand, timeoutMs: number, env: Record<string, string | undefined> }} options
+ * @returns {Promise<{ ok: true, body: unknown } | { ok: false, error: string, notFound?: boolean }>}
  */
 async function requestGhJson(path, options) {
   let result;
@@ -51,21 +39,31 @@ async function requestGhJson(path, options) {
       { timeoutMs: options.timeoutMs, env: options.env },
     );
   } catch (error) {
-    return { ok: false, error: `GitHub Actions could not run the gh CLI: ${safeText(error?.message ?? error)}. Install GitHub CLI from https://cli.github.com/ and try again.` };
+    return {
+      ok: false,
+      error: `GitHub Actions could not run the gh CLI: ${redact(error?.message ?? error)}. Install GitHub CLI from https://cli.github.com/ and try again.`,
+    };
   }
 
   if (result?.status === null) {
+    if (result.timedOut || /ETIMEDOUT|timed out|killed/i.test(result.error ?? "")) {
+      return {
+        ok: false,
+        error: `GitHub Actions gh CLI timed out after ${options.timeoutMs}ms; retry or increase --timeout.`,
+      };
+    }
     return {
       ok: false,
       error: "GitHub Actions requires the gh CLI, but it is not installed or could not start; install it from https://cli.github.com/ and try again.",
     };
   }
   if (result?.status !== 0) {
-    const detail = safeText(result?.stderr || result?.error || `gh exited with status ${result?.status ?? "unknown"}`);
+    const detail = redact(result?.stderr || result?.error || `gh exited with status ${result?.status ?? "unknown"}`);
     const lower = detail.toLowerCase();
     if (/\b404\b|not found/.test(lower)) {
       return {
         ok: false,
+        notFound: true,
         error: `GitHub organization was not found or your account cannot access it (${detail}); verify PI_QUOTA_GITHUB_ORG and your organization membership.`,
       };
     }
@@ -89,12 +87,12 @@ async function requestGhJson(path, options) {
 
   const stdout = typeof result.stdout === "string" ? result.stdout : "";
   if (stdout.trim() === "") {
-    return { ok: false, error: `GitHub Actions received an empty response for ${safeText(path)}; verify gh access and retry.` };
+    return { ok: false, error: `GitHub Actions received an empty response for ${redact(path)}; verify gh access and retry.` };
   }
   try {
     return { ok: true, body: JSON.parse(stdout) };
   } catch {
-    return { ok: false, error: `GitHub Actions received malformed JSON for ${safeText(path)}; verify gh access and update piQuota if the API response changed.` };
+    return { ok: false, error: `GitHub Actions received malformed JSON for ${redact(path)}; verify gh access and update piQuota if the API response changed.` };
   }
 }
 
@@ -135,7 +133,7 @@ function repoAttributions(items, repoFilter) {
     if (typeof row.sku !== "string" || !row.sku.toLowerCase().includes("linux")) continue;
     if (typeof row.quantity !== "number" || !Number.isFinite(row.quantity) || row.quantity < 0) continue;
     if (typeof row.repositoryName !== "string" || row.repositoryName.trim() === "") continue;
-    const name = safeText(row.repositoryName.trim());
+    const name = redact(row.repositoryName.trim());
     if (repoFilter.length > 0 && !allowed.has(row.repositoryName.trim())) continue;
     totals.set(name, (totals.get(name) ?? 0) + row.quantity);
   }
@@ -211,14 +209,22 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
   }
 
   const encodedOrg = encodeURIComponent(org);
-  const basePath = isUser ? `/users/${encodedOrg}` : `/organizations/${encodedOrg}`;
   const current = new Date(now);
   const year = current.getUTCFullYear();
   const month = current.getUTCMonth() + 1;
-  const [summary, detailed] = await Promise.all([
-    requestGhJson(`${basePath}/settings/billing/usage/summary?product=Actions`, { runCommand, timeoutMs, env }),
-    requestGhJson(`${basePath}/settings/billing/usage?year=${year}&month=${month}`, { runCommand, timeoutMs, env }),
-  ]);
+  const fetchBillingPair = (basePath) =>
+    Promise.all([
+      requestGhJson(`${basePath}/settings/billing/usage/summary?product=Actions`, { runCommand, timeoutMs, env }),
+      requestGhJson(`${basePath}/settings/billing/usage?year=${year}&month=${month}`, { runCommand, timeoutMs, env }),
+    ]);
+
+  let [summary, detailed] = await fetchBillingPair(isUser ? `/users/${encodedOrg}` : `/organizations/${encodedOrg}`);
+  if (!summary.ok && summary.notFound && !isUser && overrideAllowance !== undefined) {
+    const userBilling = await fetchBillingPair(`/users/${encodedOrg}`);
+    if (userBilling[0].ok) {
+      [summary, detailed] = userBilling;
+    }
+  }
   if (!summary.ok) return { ok: false, error: summary.error };
   const summaryBody = record(summary.body);
   if (!summaryBody || !Array.isArray(summaryBody.usageItems)) {
@@ -229,21 +235,17 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
     return { ok: false, error: "GitHub Actions usage summary contained no Linux minute rows; verify organization billing access and the GitHub API response shape." };
   }
 
-  if (!detailed.ok) return { ok: false, error: detailed.error };
-  const detailedBody = record(detailed.body);
-  if (!detailedBody || !Array.isArray(detailedBody.usageItems)) {
-    return { ok: false, error: "GitHub Actions detailed usage payload was empty or malformed; verify organization billing access and the GitHub API response shape." };
-  }
-
-  const attributions = repoAttributions(detailedBody.usageItems, repoFilter);
-  if (!attributions) {
-    return { ok: false, error: "GitHub Actions detailed usage payload was malformed; verify organization billing access and the GitHub API response shape." };
-  }
+  // Per-repo attribution is optional enrichment for `note`; degrade gracefully
+  // when `/settings/billing/usage` fails or has an unexpected shape while summary succeeded.
+  const detailedBody = detailed.ok ? record(detailed.body) : null;
+  const attributions = detailedBody && Array.isArray(detailedBody.usageItems)
+    ? (repoAttributions(detailedBody.usageItems, repoFilter) ?? [])
+    : [];
 
   const usedPercent = Math.min(100, Math.max(0, Math.round((usage.total / allowance) * 100 * 100) / 100));
   const remainingPercent = Math.min(100, Math.max(0, 100 - usedPercent));
   const reset = nextMonthReset(now);
-  const window = windowFromSeconds(LINUX_MINUTES);
+  const window = windowFromSeconds(MONTHLY_WINDOW_SECONDS);
   const left = Math.max(0, allowance - usage.total);
   const multipleReposExist = attributions.length > 1;
   const topRepos = repoFilter.length > 0 || multipleReposExist
@@ -281,13 +283,13 @@ export async function fetchQuota(credential, options = {}) {
   const env = options.env ?? process.env;
   const envOrgs = env.PI_QUOTA_GITHUB_ORG?.trim();
   const orgList = envOrgs
-    ? envOrgs.split(",").map((s) => safeText(s.trim())).filter(Boolean)
+    ? envOrgs.split(",").map((s) => redact(s.trim())).filter(Boolean)
     : [DEFAULT_ORG];
   const orgs = orgList.length > 0 ? orgList : [DEFAULT_ORG];
 
   const primaryOrg = orgs.join(", ");
   const base = { family: FAMILY, label: LABEL, account: primaryOrg, plan: null, source: SOURCE };
-  const fail = (error) => degradedResult({ ...base, error: safeText(error), now });
+  const fail = (error) => degradedResult({ ...base, error: redact(error), now });
   const runCommand = options.runCommand ?? defaultRunCommand;
   const timeoutMs = options.timeoutMs ?? 15_000;
 
@@ -334,6 +336,7 @@ export async function fetchQuota(credential, options = {}) {
     const windows = [];
     const plans = [];
     const errors = [];
+    const failedOrgs = [];
     const orgResults = await Promise.all(
       orgs.map((org) => fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, repoFilter })),
     );
@@ -341,11 +344,12 @@ export async function fetchQuota(credential, options = {}) {
       const org = orgs[i];
       const res = orgResults[i];
       if (!res.ok) {
+        failedOrgs.push(org);
         errors.push(`${org}: ${res.error}`);
         continue;
       }
       if (res.plan) plans.push(res.plan);
-      const windowId = i === 0 ? "monthly" : `monthly-${org.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
+      const windowId = windows.length === 0 ? "monthly" : `monthly-${org.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
       windows.push(buildWindow({
         id: windowId,
         label: `${org} monthly`,
@@ -362,8 +366,13 @@ export async function fetchQuota(credential, options = {}) {
       return fail(errors.join("; "));
     }
 
+    if (failedOrgs.length > 0) {
+      const lastWindow = windows[windows.length - 1];
+      lastWindow.note = `${lastWindow.note ?? ""} · failed: ${failedOrgs.join(", ")}`.trim();
+    }
+
     const uniquePlans = Array.from(new Set(plans));
-    return {
+    const result = {
       ...base,
       account: orgs.join(", "),
       plan: uniquePlans.join(", ") || null,
@@ -372,7 +381,11 @@ export async function fetchQuota(credential, options = {}) {
       ok: true,
       updatedAt: new Date(now).toISOString(),
     };
+    if (errors.length > 0) {
+      result.note = redact(`partial failure: ${errors.join("; ")}`);
+    }
+    return result;
   } catch (error) {
-    return fail(`GitHub Actions provider could not complete the gh CLI request; check gh installation, authentication, and organization billing access. ${safeText(error?.message ?? error)}`);
+    return fail(`GitHub Actions provider could not complete the gh CLI request; check gh installation, authentication, and organization billing access. ${redact(error?.message ?? error)}`);
   }
 }

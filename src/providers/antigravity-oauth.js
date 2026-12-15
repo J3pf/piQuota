@@ -98,11 +98,15 @@ export function resolveOAuthClient(options = {}) {
 }
 
 /**
- * @param {{ client?: { clientId: string, clientSecret: string }, fetchFn?: typeof fetch, timeoutMs?: number }} [options]
+ * @param {{
+ *   client?: { clientId: string, clientSecret: string, source?: string },
+ *   env?: Record<string, string | undefined>,
+ *   sourcePath?: string,
+ * }} [options]
  * @returns {string}
  */
 export function describeOAuthClient(options = {}) {
-  const client = options.client ?? resolveOAuthClient();
+  const client = options.client ?? resolveOAuthClient({ env: options.env, sourcePath: options.sourcePath });
   return client.source === "env"
     ? "client from ANTIGRAVITY_CLIENT_ID/SECRET"
     : client.source === "pi-antigravity"

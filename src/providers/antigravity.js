@@ -16,6 +16,7 @@
  * to disk.
  */
 
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -42,6 +43,16 @@ function record(value) {
 }
 
 /**
+ * Non-reversible cache key so raw email identities are never written to disk.
+ *
+ * @param {string} identity
+ * @returns {string}
+ */
+function cacheKeyForIdentity(identity) {
+  return createHash("sha256").update(identity).digest("hex").slice(0, 16);
+}
+
+/**
  * Resolve the state file used to cache discovered Cloud Code project IDs by
  * credential identity so accounts without `projectId` in `auth.json` avoid a
  * redundant `loadCodeAssist` round-trip on every poll.
@@ -54,13 +65,14 @@ function resolveProjectCachePath(options = {}) {
   if (options.fetchFn && !options.home && !env.PI_QUOTA_STATE_DIR) {
     return null;
   }
-  const baseDir =
-    stringValue(env.PI_QUOTA_STATE_DIR) ??
-    join(stringValue(env.XDG_STATE_HOME) ?? join(options.home ?? homedir(), ".local", "state"), "pi-quota");
+  const stateHome = options.home
+    ? join(options.home, ".local", "state")
+    : (stringValue(env.XDG_STATE_HOME) ?? join(homedir(), ".local", "state"));
+  const baseDir = stringValue(env.PI_QUOTA_STATE_DIR) ?? join(stateHome, "pi-quota");
   return join(baseDir, "antigravity-projects.json");
 }
 
-/** @type {Map<string, { mtimeMs: number, size: number, data: Record<string, unknown> }>} */
+/** @type {Map<string, { mtimeMs: number, ctimeMs: number, ino: number, size: number, data: Record<string, unknown> }>} */
 const projectInfoMemCache = new Map();
 
 /**
@@ -75,13 +87,26 @@ function readCachedProjectInfo(identity, options = {}) {
   try {
     const st = statSync(cachePath);
     const cached = projectInfoMemCache.get(cachePath);
-    let parsed = cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size ? cached.data : null;
+    let parsed =
+      cached &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.ctimeMs === st.ctimeMs &&
+      cached.ino === st.ino &&
+      cached.size === st.size
+        ? cached.data
+        : null;
     if (!parsed) {
       parsed = record(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" })));
       if (!parsed) return { projectId: null, base: null };
-      projectInfoMemCache.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed });
+      projectInfoMemCache.set(cachePath, {
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        ino: st.ino,
+        size: st.size,
+        data: parsed,
+      });
     }
-    const raw = parsed[identity];
+    const raw = parsed[cacheKeyForIdentity(identity)] ?? parsed[identity];
     if (typeof raw === "string") return { projectId: stringValue(raw), base: null };
     const entry = record(raw);
     return {
@@ -116,19 +141,29 @@ function writeCachedProjectInfo(identity, info, options = {}) {
         current = {};
       }
     }
-    const existing = record(current[identity]);
-    const prevProjectId = typeof current[identity] === "string" ? stringValue(current[identity]) : stringValue(existing?.projectId);
+    const key = cacheKeyForIdentity(identity);
+    const rawExisting = current[key] ?? current[identity];
+    const existing = record(rawExisting);
+    const prevProjectId = typeof rawExisting === "string" ? stringValue(rawExisting) : stringValue(existing?.projectId);
     const prevBase = stringValue(existing?.base);
     const nextProjectId = info.projectId ?? prevProjectId ?? null;
     const nextBase = info.base ?? prevBase ?? null;
-    if (existing && prevProjectId === nextProjectId && prevBase === nextBase) return;
-    current[identity] = { projectId: nextProjectId, base: nextBase };
-    tmp = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+    const hasLegacyKey = key !== identity && Object.prototype.hasOwnProperty.call(current, identity);
+    if (!hasLegacyKey && record(current[key]) && prevProjectId === nextProjectId && prevBase === nextBase) return;
+    if (hasLegacyKey) delete current[identity];
+    current[key] = { projectId: nextProjectId, base: nextBase };
+    tmp = `${cachePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, { encoding: "utf-8", mode: 0o600, flag: "wx" });
     renameSync(tmp, cachePath);
     try {
       const st = statSync(cachePath);
-      projectInfoMemCache.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, data: current });
+      projectInfoMemCache.set(cachePath, {
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        ino: st.ino,
+        size: st.size,
+        data: current,
+      });
     } catch {
       projectInfoMemCache.delete(cachePath);
     }
@@ -150,7 +185,7 @@ function writeCachedProjectInfo(identity, info, options = {}) {
  * @param {string} base
  * @param {typeof fetch | undefined} fetchFn
  * @param {number | undefined} timeoutMs
- * @returns {Promise<{ projectId: string | null, authError: boolean }>}
+ * @returns {Promise<{ projectId: string | null, authError: boolean, error: string | null }>}
  */
 async function resolveProjectId(access, base, fetchFn, timeoutMs) {
   const response = await requestJson(`${base}/v1internal:loadCodeAssist`, {
@@ -165,14 +200,21 @@ async function resolveProjectId(access, base, fetchFn, timeoutMs) {
     fetchFn,
     timeoutMs,
   });
-  if (!response.ok) return { projectId: null, authError: Boolean(response.authError) };
+  if (!response.ok) {
+    return {
+      projectId: null,
+      authError: Boolean(response.authError),
+      error: response.error ?? `HTTP ${response.status}`,
+    };
+  }
   const body = record(response.body);
   const project = body?.cloudaicompanionProject;
-  if (typeof project === "string" && project) return { projectId: project, authError: false };
+  if (typeof project === "string" && project) return { projectId: project, authError: false, error: null };
   const projectRecord = record(project);
   return {
     projectId: stringValue(projectRecord?.id) ?? stringValue(projectRecord?.name),
     authError: false,
+    error: null,
   };
 }
 
@@ -238,7 +280,7 @@ export async function fetchQuota(credential, options = {}) {
   };
 
   if (!credential.access && !credential.refresh) {
-    return degradedResult({ ...base, error: "Pi store has no antigravity credential; run /login antigravity in Pi" });
+    return degradedResult({ ...base, error: "Pi store has no antigravity credential; run /login antigravity in Pi", now });
   }
 
   const fetchFn = options.fetchFn;
@@ -267,6 +309,7 @@ export async function fetchQuota(credential, options = {}) {
     return degradedResult({
       ...base,
       error: `Antigravity access token refresh failed: ${freshness.error}`,
+      now,
     });
   }
   const cachedInfo = readCachedProjectInfo(credential.identity, options);
@@ -289,6 +332,10 @@ export async function fetchQuota(credential, options = {}) {
       } else if (resolved.authError) {
         authFailed = true;
         lastError = "Antigravity token rejected; run /login antigravity in Pi";
+        continue;
+      } else if (resolved.error) {
+        authFailed = false;
+        lastError = `Antigravity project lookup failed: ${resolved.error}`;
         continue;
       }
     }
@@ -366,5 +413,5 @@ export async function fetchQuota(credential, options = {}) {
   }
 
   const suffix = authFailed ? ` (${describeOAuthClient({ env: options.env })})` : "";
-  return degradedResult({ ...base, error: `${lastError ?? "Antigravity quota unavailable"}${suffix}` });
+  return degradedResult({ ...base, error: `${lastError ?? "Antigravity quota unavailable"}${suffix}`, now });
 }

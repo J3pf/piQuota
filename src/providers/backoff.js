@@ -11,6 +11,7 @@
  * layer then republishes the previous good snapshot, so the card survives.
  */
 
+import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -18,7 +19,7 @@ import { dirname, join } from "node:path";
 const DEFAULT_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
 
-/** @type {Map<string, { mtimeMs: number, size: number, state: Record<string, number> }>} */
+/** @type {Map<string, { mtimeMs: number, ctimeMs: number, ino: number, size: number, state: Record<string, number> }>} */
 const backoffMemCache = new Map();
 
 /**
@@ -41,12 +42,24 @@ export function readBackoff(options = {}) {
   try {
     const stat = statSync(path);
     const cached = backoffMemCache.get(path);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size
+    ) {
       return { ...cached.state };
     }
     const parsed = JSON.parse(readFileSync(path, "utf-8"));
     const state = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    backoffMemCache.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, state: { ...state } });
+    backoffMemCache.set(path, {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      ino: stat.ino,
+      size: stat.size,
+      state: { ...state },
+    });
     return state;
   } catch {
     backoffMemCache.delete(path);
@@ -61,10 +74,10 @@ export function readBackoff(options = {}) {
  */
 function writeBackoff(state, options = {}) {
   const path = resolveBackoffPath(options);
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const temporary = `${path}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: "utf-8", mode: 0o600 });
+    writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: "utf-8", mode: 0o600, flag: "wx" });
     try {
       chmodSync(temporary, 0o600);
     } catch {
@@ -73,7 +86,13 @@ function writeBackoff(state, options = {}) {
     renameSync(temporary, path);
     try {
       const stat = statSync(path);
-      backoffMemCache.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, state: { ...state } });
+      backoffMemCache.set(path, {
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        ino: stat.ino,
+        size: stat.size,
+        state: { ...state },
+      });
     } catch {
       backoffMemCache.delete(path);
     }
@@ -154,7 +173,7 @@ export function isThrottled(error) {
 export function isAuthFailure(error) {
   if (!error || typeof error !== "string") return false;
   if (isThrottled(error)) return false;
-  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
+  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|API key rejected|not signed in|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
 }
 
 /**

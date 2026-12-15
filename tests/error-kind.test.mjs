@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { errorKind, errorCaption, errorGlyph, isRecoverableError, ERROR_KINDS } from "../src/providers/error-kind.js";
+import { isAuthFailure } from "../src/providers/backoff.js";
 
 test("errorKind: missing-credential messages from every provider classify as 'missing'", () => {
   assert.equal(errorKind("no claude credential in the Pi store or from the Claude Code CLI"), "missing");
@@ -90,4 +91,24 @@ test("errorCaption: each kind has a short user-facing description", () => {
   assert.equal(errorCaption("HTTP 401"), "credential rejected");
   assert.equal(errorCaption("no claude credential in the Pi store"), "not configured");
   assert.equal(errorCaption("anything else"), "unavailable");
+  assert.equal(errorCaption(null), "no data");
+});
+
+test("errorKind and isAuthFailure classify copilot, openrouter, claude-code, and agy messages accurately", () => {
+  assert.equal(errorKind("Pi store has no github-copilot token; run /login github-copilot in Pi"), "missing");
+  assert.equal(errorKind("Pi store has no openrouter API key; configure openrouter in Pi"), "missing");
+  assert.equal(errorKind("Claude Code store has no access token; run `claude` once to sign in (/tmp/.credentials.json)"), "missing");
+  assert.equal(errorKind("no Claude Code access token in /tmp/.credentials.json; run `claude` once to sign in"), "missing");
+
+  assert.equal(errorKind("GitHub Copilot token expired or rejected; run /login github-copilot in Pi"), "expired");
+  assert.equal(isAuthFailure("GitHub Copilot token expired or rejected; run /login github-copilot in Pi"), true);
+
+  assert.equal(errorKind("OpenRouter API key rejected; check your openrouter key in Pi"), "auth");
+  assert.equal(isAuthFailure("OpenRouter API key rejected; check your openrouter key in Pi"), true);
+
+  assert.equal(errorKind("agy is not signed in (Error: not logged in); run `agy` once in a terminal to authenticate"), "auth");
+  assert.equal(isAuthFailure("agy is not signed in (Error: not logged in); run `agy` once in a terminal to authenticate"), true);
+
+  assert.equal(errorKind("GitHub Actions gh CLI timed out after 15000ms; retry or increase --timeout."), "transient");
+  assert.equal(isRecoverableError("GitHub Actions gh CLI timed out after 15000ms; retry or increase --timeout."), true);
 });

@@ -137,6 +137,7 @@ export async function fetchQuota(credential, options = {}) {
       error: fromClaudeCode
         ? `Claude Code store has no access token; run \`claude\` once to sign in (${credential.source})`
         : "Pi store has no anthropic access token; run /login anthropic in Pi",
+      now,
     });
   }
 
@@ -156,7 +157,7 @@ export async function fetchQuota(credential, options = {}) {
         ? "Claude Code token expired or rejected; run `claude` once to refresh it"
         : "Claude token expired or rejected; use any Claude model in Pi to refresh it"
       : `Claude usage request failed: ${response.error}`;
-    return degradedResult({ ...base, error });
+    return degradedResult({ ...base, error, now });
   }
 
   const body = record(response.body) ?? {};
@@ -184,6 +185,7 @@ export async function fetchQuota(credential, options = {}) {
     return degradedResult({
       ...base,
       error: "Claude usage response had no recognizable rate-limit windows (API shape may have changed)",
+      now,
     });
   }
 

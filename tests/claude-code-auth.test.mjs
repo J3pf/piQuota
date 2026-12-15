@@ -196,15 +196,18 @@ test("a store with no expiry still loads, so freshness is simply unknown", () =>
   assert.equal(loaded.credential.expiresAtMs, null);
 });
 
+const FIXED_NOW = 1_800_000_000_000;
+
 test("describeClaudeCodeSource reports paths and never token material", () => {
   const { credentialsPath, home, usersRoot } = makeClaudeCodeHome();
-  const described = describeClaudeCodeSource({ home, usersRoot, env: {}, platform: "linux" });
+  const described = describeClaudeCodeSource({ home, usersRoot, env: {}, platform: "linux", now: FIXED_NOW });
 
   assert.equal(described.ok, true);
   assert.equal(described.path, credentialsPath);
   assert.equal(described.paths.includes(credentialsPath), true);
   assert.equal(described.hasAccessToken, true);
   assert.equal(described.hasRefreshToken, true);
+  assert.equal(described.expiresInMin, Math.round((EXPIRES_AT_MS - FIXED_NOW) / 60000));
   assert.equal(described.expiresInMin > 0, true);
   assert.equal(JSON.stringify(described).includes(FAKE_ACCESS), false);
   assert.equal(JSON.stringify(described).includes(FAKE_REFRESH), false);
@@ -212,38 +215,75 @@ test("describeClaudeCodeSource reports paths and never token material", () => {
 
 test("describeClaudeCodeSource explains an empty search without throwing", () => {
   const empty = mkdtempSync(join(tmpdir(), "pi-quota-no-claude-"));
-  const described = describeClaudeCodeSource({ home: empty, usersRoot: join(empty, "no-windows-profiles"), env: {}, platform: "linux" });
+  const described = describeClaudeCodeSource({ home: empty, usersRoot: join(empty, "no-windows-profiles"), env: {}, platform: "linux", now: FIXED_NOW });
   assert.equal(described.ok, false);
   assert.deepEqual(described.paths, []);
   assert.match(described.error, /Claude Code/);
 });
 
-test("an abandoned .oauth_refresh.lock is automatically cleaned up when stale", () => {
+test("default loadClaudeCodeCredential is strictly read-only and reports a stale lock without deleting it", () => {
   const { home, usersRoot } = makeClaudeCodeHome();
   const claudeDir = join(home, ".claude");
   const lockDir = join(claudeDir, OAUTH_REFRESH_LOCK_NAME);
   mkdirSync(lockDir);
-  // Set mtime to 10 minutes ago
-  const tenMinutesAgo = (Date.now() - 600_000) / 1000;
+  const tenMinutesAgo = (FIXED_NOW - 600_000) / 1000;
+  utimesSync(lockDir, tenMinutesAgo, tenMinutesAgo);
+
+  const loaded = loadClaudeCodeCredential({ home, usersRoot, env: {}, platform: "linux", now: FIXED_NOW });
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.recoveredLock, null);
+  assert.equal(loaded.staleLock?.lockPath, lockDir);
+  assert.ok((loaded.staleLock?.ageMs ?? 0) >= 599_000);
+  assert.equal(existsSync(lockDir), true, "default read-only load must never mutate ~/.claude/");
+
+  const described = describeClaudeCodeSource({ home, usersRoot, env: {}, platform: "linux", now: FIXED_NOW });
+  assert.equal(described.hasStaleLock, true);
+  assert.ok((described.lockAgeSec ?? 0) >= 599);
+});
+
+test("an abandoned .oauth_refresh.lock is cleaned up when recoverStaleLock is explicitly enabled", () => {
+  const { home, usersRoot } = makeClaudeCodeHome();
+  const claudeDir = join(home, ".claude");
+  const lockDir = join(claudeDir, OAUTH_REFRESH_LOCK_NAME);
+  mkdirSync(lockDir);
+  const tenMinutesAgo = (FIXED_NOW - 600_000) / 1000;
   utimesSync(lockDir, tenMinutesAgo, tenMinutesAgo);
 
   assert.equal(existsSync(lockDir), true);
 
-  const loaded = loadClaudeCodeCredential({ home, usersRoot, env: {}, platform: "linux" });
+  const loaded = loadClaudeCodeCredential({
+    home,
+    usersRoot,
+    env: {},
+    platform: "linux",
+    now: FIXED_NOW,
+    recoverStaleLock: true,
+  });
   assert.equal(loaded.ok, true);
   assert.equal(loaded.recoveredLock?.recovered, true);
-  assert.equal(existsSync(lockDir), false, "the stale lock directory must be deleted");
+  assert.equal(loaded.staleLock, null);
+  assert.equal(existsSync(lockDir), false, "the stale lock directory must be deleted when opted in");
 });
 
-test("a recent .oauth_refresh.lock (< staleMs) is not removed", () => {
+test("a recent .oauth_refresh.lock (< staleMs) is not removed even when recoverStaleLock is enabled", () => {
   const { home, usersRoot } = makeClaudeCodeHome();
   const claudeDir = join(home, ".claude");
   const lockDir = join(claudeDir, OAUTH_REFRESH_LOCK_NAME);
   mkdirSync(lockDir);
+  const thirtySecondsAgo = (FIXED_NOW - 30_000) / 1000;
+  utimesSync(lockDir, thirtySecondsAgo, thirtySecondsAgo);
 
   assert.equal(existsSync(lockDir), true);
 
-  const loaded = loadClaudeCodeCredential({ home, usersRoot, env: {}, platform: "linux", staleMs: 120_000 });
+  const loaded = loadClaudeCodeCredential({
+    home,
+    usersRoot,
+    env: {},
+    platform: "linux",
+    now: FIXED_NOW,
+    staleMs: 120_000,
+    recoverStaleLock: true,
+  });
   assert.equal(loaded.ok, true);
   assert.equal(loaded.recoveredLock, null);
   assert.equal(existsSync(lockDir), true, "a fresh lock must be preserved");
@@ -320,10 +360,17 @@ test("recoverStaleClaudeLock refuses to remove a regular file at .oauth_refresh.
   const { home, usersRoot } = makeClaudeCodeHome();
   const lockFile = join(home, ".claude", OAUTH_REFRESH_LOCK_NAME);
   writeFileSync(lockFile, "not-a-directory", "utf-8");
-  const tenMinutesAgo = (Date.now() - 600_000) / 1000;
+  const tenMinutesAgo = (FIXED_NOW - 600_000) / 1000;
   utimesSync(lockFile, tenMinutesAgo, tenMinutesAgo);
 
-  const loaded = loadClaudeCodeCredential({ home, usersRoot, env: {}, platform: "linux" });
+  const loaded = loadClaudeCodeCredential({
+    home,
+    usersRoot,
+    env: {},
+    platform: "linux",
+    now: FIXED_NOW,
+    recoverStaleLock: true,
+  });
   assert.equal(loaded.ok, true);
   assert.equal(loaded.recoveredLock, null);
   assert.equal(existsSync(lockFile), true, "non-directory lock path must never be recursively deleted");

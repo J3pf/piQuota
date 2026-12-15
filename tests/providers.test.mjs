@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,8 +13,11 @@ import { fetchQuota as fetchClaude } from "../src/providers/claude.js";
 import { fetchQuota as fetchCodex } from "../src/providers/codex.js";
 import { fetchQuota as fetchAntigravity } from "../src/providers/antigravity.js";
 import { fetchQuota as fetchOpenCodeGo } from "../src/providers/opencode-go.js";
+import { fetchQuota as fetchCopilot } from "../src/providers/copilot.js";
+import { fetchQuota as fetchOpenRouter } from "../src/providers/openrouter.js";
 import { normalizeCredential } from "../src/auth/pi-auth.js";
-import { redact } from "../src/http.js";
+import { runCommandAsync } from "../src/exec.js";
+import { redact, requestJson } from "../src/http.js";
 import {
   antigravityUsageBody,
   claudeUsageBody,
@@ -482,4 +485,344 @@ test("antigravity: caches discovered projectId in state directory so subsequent 
   assert.equal(second.ok, true);
   assert.equal(loadCodeAssistCalls, 1, "second call must use cached projectId without calling loadCodeAssist");
   assert.equal(dailyCalls, 1, "second call must prioritize the cached working cloudBase without retrying the failing daily host");
+
+  // Verify project cache hashes the email identity instead of persisting raw email on disk
+  const cachePath = join(home, ".local", "state", "pi-quota", "antigravity-projects.json");
+  const rawCache = readFileSync(cachePath, "utf-8");
+  assert.equal(rawCache.includes("agy-user@example.com"), false, "raw email must not be persisted as cache key");
+  assert.match(rawCache, /cached-proj-12345678/);
+});
+
+test("antigravity: loadCodeAssist 429 and 503 errors are preserved instead of overwritten as missing project id", async () => {
+  const credential = {
+    provider: "antigravity",
+    family: "antigravity",
+    label: "Antigravity (Pi)",
+    source: "/tmp/fake",
+    identity: "agy-err@example.com",
+    access: "ya29.valid",
+    expiresAtMs: NOW + 3_600_000,
+    projectId: null,
+    kind: "oauth",
+  };
+
+  const rateLimited = await fetchAntigravity(credential, {
+    now: NOW,
+    fetchFn: async () => new Response("slow down", { status: 429, headers: { "retry-after": "30" } }),
+  });
+  assert.equal(rateLimited.ok, false);
+  assert.match(rateLimited.error ?? "", /HTTP 429|rate limited/i);
+  assert.equal(rateLimited.updatedAt, new Date(NOW).toISOString());
+
+  const unavailable = await fetchAntigravity(credential, {
+    now: NOW,
+    fetchFn: async () => new Response("backend down", { status: 503 }),
+  });
+  assert.equal(unavailable.ok, false);
+  assert.match(unavailable.error ?? "", /HTTP 503/);
+  assert.equal((unavailable.error ?? "").includes("has no Cloud Code project id"), false);
+});
+
+test("antigravity: project cache reads legacy raw-email keys and prioritizes options.home over XDG_STATE_HOME", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-agy-legacy-"));
+  const ignoredXdg = mkdtempSync(join(tmpdir(), "pi-quota-agy-xdg-"));
+  const stateDir = join(home, ".local", "state", "pi-quota");
+  mkdirSync(stateDir, { recursive: true });
+  const cachePath = join(stateDir, "antigravity-projects.json");
+  writeFileSync(
+    cachePath,
+    JSON.stringify({ "legacy@example.com": { projectId: "legacy-proj-99", base: "https://cloudcode-pa.googleapis.com" } }),
+  );
+
+  let loadCodeAssistCalls = 0;
+  const fetchFn = async (url) => {
+    if (String(url).includes("loadCodeAssist")) {
+      loadCodeAssistCalls += 1;
+      return jsonResponse({}, { status: 500 });
+    }
+    return jsonResponse({
+      paidTier: "google-ai-pro",
+      groups: [
+        {
+          displayName: "Gemini",
+          buckets: [{ bucketId: "five-hour", remainingFraction: 0.9, resetTime: "2030-01-01T05:00:00Z" }],
+        },
+      ],
+    });
+  };
+  const credential = {
+    provider: "antigravity",
+    family: "antigravity",
+    label: "Antigravity (Pi)",
+    source: "/tmp/fake",
+    identity: "legacy@example.com",
+    access: "ya29.valid",
+    expiresAtMs: NOW + 3_600_000,
+    projectId: null,
+    kind: "oauth",
+  };
+
+  const result = await fetchAntigravity(credential, {
+    now: NOW,
+    fetchFn,
+    home,
+    env: { XDG_STATE_HOME: ignoredXdg },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(loadCodeAssistCalls, 0, "must read legacy key from options.home, ignoring ambient XDG_STATE_HOME");
+  assert.equal(readFileSync(cachePath, "utf-8").includes("legacy@example.com"), false, "migrates legacy raw key to hashed key");
+});
+
+test("copilot: reads snapshots, handles unlimited, 401, missing token, and malformed payloads", async () => {
+  const credential = {
+    provider: "github-copilot",
+    family: "copilot",
+    label: "GitHub Copilot (Pi)",
+    source: "/tmp/auth.json",
+    identity: "copilot-user",
+    refresh: "ghu_FAKE_TOKEN_1234567890",
+    access: "tid=short-lived",
+    kind: "oauth",
+  };
+
+  const healthy = await fetchCopilot(credential, {
+    now: NOW,
+    fetchFn: async (_url, init) => {
+      const headers = /** @type {Record<string, string>} */ (init?.headers);
+      assert.equal(headers.Authorization, "token ghu_FAKE_TOKEN_1234567890");
+      return jsonResponse({
+        copilot_plan: "individual",
+        quota_reset_date_utc: "2030-02-01T00:00:00Z",
+        quota_snapshots: {
+          premium_interactions: { entitlement: 300, remaining: 240, percent_remaining: 80, unlimited: false },
+          chat: { unlimited: true },
+        },
+      });
+    },
+  });
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.plan, "individual");
+  assert.equal(healthy.windows.length, 1);
+  assert.equal(healthy.windows[0].remainingPercent, 80);
+  assert.equal(healthy.windows[0].note, "60/300 requests");
+
+  const unlimited = await fetchCopilot(credential, {
+    now: NOW,
+    fetchFn: async () =>
+      jsonResponse({
+        copilot_plan: "enterprise",
+        quota_snapshots: { premium_interactions: { unlimited: true } },
+      }),
+  });
+  assert.equal(unlimited.ok, true);
+  assert.equal(unlimited.windows[0].remainingPercent, 100);
+  assert.equal(unlimited.windows[0].note, "unlimited");
+
+  const rejected = await fetchCopilot(credential, {
+    now: NOW,
+    fetchFn: async () => jsonResponse({}, { status: 401 }),
+  });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error ?? "", /expired or rejected/i);
+  assert.equal(rejected.updatedAt, new Date(NOW).toISOString());
+
+  const missing = await fetchCopilot({ ...credential, refresh: undefined, access: undefined, key: undefined }, { now: NOW });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error ?? "", /no github-copilot token/);
+
+  const malformed = await fetchCopilot(credential, {
+    now: NOW,
+    fetchFn: async () => jsonResponse({ copilot_plan: "individual", quota_snapshots: {} }),
+  });
+  assert.equal(malformed.ok, false);
+  assert.match(malformed.error ?? "", /no recognizable quota_snapshots/);
+});
+
+test("openrouter: covers per-key limit, /credits fallback, spend-only, 401, missing key, and malformed payloads", async () => {
+  const credential = {
+    provider: "openrouter",
+    family: "openrouter",
+    label: "OpenRouter (Pi)",
+    source: "/tmp/auth.json",
+    identity: "or-user",
+    key: "sk-or-v1-FAKE_KEY_12345",
+    kind: "api_key",
+  };
+
+  const limited = await fetchOpenRouter(credential, {
+    now: NOW,
+    fetchFn: async () =>
+      jsonResponse({
+        data: { label: "prod-key", limit: 20, limit_remaining: 15, is_free_tier: false },
+      }),
+  });
+  assert.equal(limited.ok, true);
+  assert.equal(limited.account, "prod-key");
+  assert.equal(limited.plan, "paid");
+  assert.equal(limited.windows[0].usedPercent, 25);
+  assert.equal(limited.windows[0].note, "$5.00 / $20.00");
+
+  const creditsFallback = await fetchOpenRouter(credential, {
+    now: NOW,
+    fetchFn: async (url) => {
+      if (String(url).endsWith("/credits")) {
+        return jsonResponse({ data: { total_credits: 50, total_usage: 10 } });
+      }
+      return jsonResponse({ data: { limit: null, is_free_tier: false } });
+    },
+  });
+  assert.equal(creditsFallback.ok, true);
+  assert.equal(creditsFallback.windows[0].label, "Credits");
+  assert.equal(creditsFallback.windows[0].usedPercent, 20);
+  assert.equal(creditsFallback.windows[0].note, "$10.00 / $50.00");
+
+  const spendOnly = await fetchOpenRouter(credential, {
+    now: NOW,
+    fetchFn: async (url) => {
+      if (String(url).endsWith("/credits")) {
+        return jsonResponse({}, { status: 403 });
+      }
+      return jsonResponse({ data: { limit: null, usage_daily: 1.25, usage_weekly: 4.5, usage_monthly: 9.75, is_free_tier: true } });
+    },
+  });
+  assert.equal(spendOnly.ok, true);
+  assert.equal(spendOnly.plan, "free");
+  assert.equal(spendOnly.windows[0].label, "Spend (no cap)");
+  assert.equal(spendOnly.windows[0].note, "today $1.25 · 7d $4.50 · 30d $9.75");
+
+  const rejected = await fetchOpenRouter(credential, {
+    now: NOW,
+    fetchFn: async () => jsonResponse({}, { status: 401 }),
+  });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error ?? "", /API key rejected/);
+  assert.equal(rejected.updatedAt, new Date(NOW).toISOString());
+
+  const missing = await fetchOpenRouter({ ...credential, key: undefined, access: undefined }, { now: NOW });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error ?? "", /no openrouter API key/);
+
+  const malformed = await fetchOpenRouter(credential, {
+    now: NOW,
+    fetchFn: async (url) => {
+      if (String(url).endsWith("/credits")) return jsonResponse({}, { status: 404 });
+      return jsonResponse({ data: {} });
+    },
+  });
+  assert.equal(malformed.ok, false);
+  assert.match(malformed.error ?? "", /no recognizable key limit or usage fields/);
+});
+
+test("http: requestJson covers timeout/AbortError, HTTP-date Retry-After, redact-before-slice JWT, st_ redaction, and invalid JSON", async () => {
+  // st_ session token redaction
+  const sessionText = "session token st_abc12345_secret_token_999 leaked";
+  const redactedSession = redact(sessionText);
+  assert.equal(redactedSession.includes("abc12345"), false);
+  assert.match(redactedSession, /st_<redacted>/);
+
+  // AbortError / timeout
+  const timedOut = await requestJson("https://example.invalid/slow", {
+    timeoutMs: 25,
+    fetchFn: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.status, 0);
+  assert.equal(timedOut.error, "timed out after 25ms");
+
+  // HTTP-date Retry-After on 429
+  const futureDate = new Date(Date.now() + 120_000).toUTCString();
+  const throttled = await requestJson("https://example.invalid/429", {
+    fetchFn: async () => new Response("rate limited", { status: 429, headers: { "retry-after": futureDate } }),
+  });
+  assert.equal(throttled.ok, false);
+  assert.equal(throttled.status, 429);
+  assert.match(throttled.error ?? "", /retry in \d+s/);
+
+  // Redact BEFORE slicing on non-2xx so a JWT straddling byte 200 is never bisected
+  const jwt = makeFakeJwt({ sub: "secret-user-payload-1234567890", scope: "admin" });
+  const prefix = "x".repeat(185);
+  const badStatus = await requestJson("https://example.invalid/500", {
+    fetchFn: async () => new Response(`${prefix} ${jwt} trailing`, { status: 500 }),
+  });
+  assert.equal(badStatus.ok, false);
+  assert.equal(badStatus.status, 500);
+  assert.equal((badStatus.error ?? "").includes("eyJ"), false, "bisected JWT prefix must never leak");
+  assert.match(badStatus.error ?? "", /<jwt>/);
+
+  // Invalid JSON response redacts text
+  const invalidJson = await requestJson("https://example.invalid/html", {
+    fetchFn: async () => new Response("<html>user@example.com st_1234567890abcdef</html>", { status: 200 }),
+  });
+  assert.equal(invalidJson.ok, false);
+  assert.equal(invalidJson.error, "response was not valid JSON");
+  assert.equal((invalidJson.text ?? "").includes("user@example.com"), false);
+  assert.equal((invalidJson.text ?? "").includes("1234567890abcdef"), false);
+});
+
+test("exec: runCommandAsync handles success, non-zero exit, timeout, and missing binary without rejecting", async () => {
+  const ok = await runCommandAsync(process.execPath, ["-e", 'process.stdout.write("hello")'], { timeoutMs: 5_000 });
+  assert.equal(ok.status, 0);
+  assert.equal(ok.stdout, "hello");
+  assert.equal(ok.error, null);
+  assert.equal(ok.timedOut, false);
+
+  const nonZero = await runCommandAsync(process.execPath, ["-e", 'process.stderr.write("boom"); process.exit(2)'], { timeoutMs: 5_000 });
+  assert.equal(nonZero.status, 2);
+  assert.equal(nonZero.stderr, "boom");
+  assert.equal(nonZero.error, null);
+  assert.equal(nonZero.timedOut, false);
+
+  const timedOut = await runCommandAsync(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeoutMs: 50 });
+  assert.equal(timedOut.status, null);
+  assert.equal(timedOut.timedOut, true);
+  assert.match(timedOut.error ?? "", /ETIMEDOUT|timed out/i);
+
+  const missing = await runCommandAsync("/nonexistent/pi-quota-binary-xyz", [], { timeoutMs: 5_000 });
+  assert.equal(missing.status, null);
+  assert.equal(missing.timedOut, false);
+  assert.match(missing.error ?? "", /ENOENT/);
+});
+
+test("claude, codex, and antigravity stamp deterministic updatedAt from injected now on degraded results", async () => {
+  const expectedIso = new Date(NOW).toISOString();
+
+  const claudeMissing = await fetchClaude(
+    { provider: "anthropic", family: "claude", label: "Claude (Pi)", source: "/tmp/auth.json", identity: "u", kind: "oauth" },
+    { now: NOW },
+  );
+  assert.equal(claudeMissing.ok, false);
+  assert.equal(claudeMissing.updatedAt, expectedIso);
+
+  const claude401 = await fetchClaude(
+    { provider: "anthropic", family: "claude", label: "Claude (Pi)", source: "/tmp/auth.json", identity: "u", access: "sk-ant-x", kind: "oauth" },
+    { now: NOW, fetchFn: async () => jsonResponse({}, { status: 401 }) },
+  );
+  assert.equal(claude401.updatedAt, expectedIso);
+
+  const codexMissing = await fetchCodex(
+    { provider: "openai-codex", family: "codex", label: "Codex (Pi)", source: "/tmp/auth.json", identity: "u", kind: "oauth" },
+    { now: NOW },
+  );
+  assert.equal(codexMissing.ok, false);
+  assert.equal(codexMissing.updatedAt, expectedIso);
+
+  const codex401 = await fetchCodex(
+    { provider: "openai-codex", family: "codex", label: "Codex (Pi)", source: "/tmp/auth.json", identity: "u", access: "tok", kind: "oauth" },
+    { now: NOW, fetchFn: async () => jsonResponse({}, { status: 401 }) },
+  );
+  assert.equal(codex401.updatedAt, expectedIso);
+
+  const agyMissing = await fetchAntigravity(
+    { provider: "antigravity", family: "antigravity", label: "Antigravity (Pi)", source: "/tmp/auth.json", identity: "u", kind: "oauth" },
+    { now: NOW },
+  );
+  assert.equal(agyMissing.ok, false);
+  assert.equal(agyMissing.updatedAt, expectedIso);
 });

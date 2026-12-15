@@ -26,6 +26,7 @@ export function redact(value) {
   text = text.replace(/\b(ya29\.)[A-Za-z0-9._-]+/g, "$1<redacted>");
   text = text.replace(/\b(1\/\/)[A-Za-z0-9._/-]+/g, "$1<redacted>");
   text = text.replace(/\b(rt\.[\w.]{4})[A-Za-z0-9_-]+/g, "$1<redacted>");
+  text = text.replace(/\b(st_)[A-Za-z0-9._-]{8,}/g, "$1<redacted>");
   text = text.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1<redacted>");
   text = text.replace(/\b((?:__Host-console_session|auth)=)[^;\s]+/gi, "$1<redacted>");
   return text;
@@ -103,7 +104,8 @@ export async function requestJson(url, options = {}) {
     if (!response.ok) {
       let detail = "";
       try {
-        detail = (await response.text()).slice(0, 200);
+        const rawBody = await response.text();
+        detail = redact(rawBody).replace(/\s+/g, " ").trim().slice(0, 200);
       } catch {
         // Body is optional: the status alone is enough to report the failure.
       }
@@ -111,7 +113,7 @@ export async function requestJson(url, options = {}) {
         ok: false,
         status: response.status,
         error: detail
-          ? `HTTP ${response.status}: ${redact(detail).replace(/\s+/g, " ")}`
+          ? `HTTP ${response.status}: ${detail}`
           : `HTTP ${response.status}`,
       };
     }

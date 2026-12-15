@@ -11,20 +11,21 @@
  * window model: `command.data.groups[].buckets[]` with
  * `{ id, name, window, remaining_fraction, reset_time }`.
  *
- * The print-mode round trip takes seconds, so this provider is never on the
- * hot path: `collectQuota` falls back to it only when the Pi store has no
- * `antigravity` entry, and the report cache absorbs repeated polls.
+ * The print-mode round trip runs asynchronously via `runCommandAsync` so it
+ * never blocks sibling provider polls, and the report cache absorbs repeated
+ * refreshes.
  */
 
-import { runCommand as defaultRunCommand } from "../exec.js";
+import { runCommandAsync as defaultRunCommand } from "../exec.js";
+import { redact } from "../http.js";
 import { degradedResult } from "../model.js";
 import { windowFromBucket } from "./antigravity.js";
 
 export const AGY_USAGE_ARGS = ["--print", "/usage", "--output-format", "json", "--print-timeout", "30s"];
-/** agy's own print timeout is 30 s; the watchdog only needs to outlive it. */
-export const AGY_TIMEOUT_MS = 45_000;
+/** Default watchdog timeout (fits inside Pi TUI's 30 s subprocess budget). */
+export const AGY_TIMEOUT_MS = 25_000;
 
-const AUTH_FAILURE = /not logged in|not signed in|unauthor|unauthoriz|forbidden|401|403|login|sign in|consent/i;
+const AUTH_FAILURE = /not logged in|not signed in|unauthori[sz]ed|forbidden|401|403|login|sign in|consent/i;
 
 /**
  * @param {unknown} value
@@ -182,17 +183,27 @@ function windowsFromGroups(groups, now) {
  * @returns {string}
  */
 function firstLine(stderr) {
-  return (stderr.split(/\r?\n/).find((line) => line.trim() !== "") ?? "").trim().slice(0, 200);
+  const line = (stderr.split(/\r?\n/).find((entry) => entry.trim() !== "") ?? "").trim();
+  return redact(line).slice(0, 200);
 }
 
 /**
  * @param {import("../auth/pi-auth.js").PiCredential} credential
- * @param {{ now?: number, runCommand?: typeof import("../exec.js").runCommand, env?: Record<string, string | undefined> }} [options]
+ * @param {{
+ *   now?: number,
+ *   timeoutMs?: number,
+ *   runCommand?: typeof import("../exec.js").runCommandAsync | typeof import("../exec.js").runCommand,
+ *   env?: Record<string, string | undefined>,
+ * }} [options]
  * @returns {Promise<import("../model.js").QuotaResult>}
  */
 export async function fetchQuota(credential, options = {}) {
   const now = options.now ?? Date.now();
   const binary = credential.source || "agy";
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : AGY_TIMEOUT_MS;
   const base = {
     family: "antigravity",
     label: "Antigravity (agy CLI)",
@@ -205,17 +216,28 @@ export async function fetchQuota(credential, options = {}) {
 
   let outcome;
   try {
-    outcome = run(binary, AGY_USAGE_ARGS, { timeoutMs: AGY_TIMEOUT_MS });
+    outcome = await run(binary, AGY_USAGE_ARGS, { timeoutMs, env: options.env });
   } catch (error) {
-    return degradedResult({ ...base, error: `agy CLI could not be started: ${error instanceof Error ? error.message : String(error)}`, now });
+    return degradedResult({
+      ...base,
+      error: `agy CLI could not be started: ${redact(error instanceof Error ? error.message : String(error))}`,
+      now,
+    });
   }
 
+  if (outcome.timedOut || (outcome.error && /ETIMEDOUT|timed out/i.test(outcome.error))) {
+    return degradedResult({
+      ...base,
+      error: `agy CLI timed out after ${timeoutMs}ms`,
+      now,
+    });
+  }
   if (outcome.error) {
     return degradedResult({
       ...base,
       error: /ENOENT|not found/i.test(outcome.error)
-        ? `agy CLI was not found at ${binary}; install the Antigravity CLI or set PI_QUOTA_AGY_BIN`
-        : `agy CLI failed: ${outcome.error}`,
+        ? `agy CLI was not found at ${redact(binary)}; install the Antigravity CLI or set PI_QUOTA_AGY_BIN`
+        : `agy CLI failed: ${redact(outcome.error)}`,
       now,
     });
   }
@@ -240,7 +262,7 @@ export async function fetchQuota(credential, options = {}) {
   } catch (error) {
     return degradedResult({
       ...base,
-      error: `agy --print /usage returned unparsable quota data: ${error instanceof Error ? error.message : String(error)}`,
+      error: `agy --print /usage returned unparsable quota data: ${redact(error instanceof Error ? error.message : String(error))}`,
       now,
     });
   }

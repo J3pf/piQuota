@@ -150,3 +150,69 @@ test("agy: an authentication failure becomes a login hint, other exits stay diag
   assert.equal(empty.ok, false);
   assert.match(empty.error ?? "", /no output/);
 });
+
+test("agy: stderr containing tokens or emails is redacted in degraded errors", async () => {
+  const credential = { family: "antigravity", source: "/opt/agy", sourceKind: "agy-cli", expiresAtMs: null };
+  const secretToken = "ya29.super-secret-oauth-token-12345";
+  const secretEmail = "alice@example.com";
+
+  const authFailure = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    runCommand: () => ({
+      status: 1,
+      stdout: "",
+      stderr: `unauthorized for ${secretEmail} with Bearer ${secretToken}`,
+      error: null,
+    }),
+  });
+  assert.equal(authFailure.ok, false);
+  assert.equal((authFailure.error ?? "").includes(secretToken), false);
+  assert.equal((authFailure.error ?? "").includes(secretEmail), false);
+  assert.match(authFailure.error ?? "", /<email>/);
+  assert.match(authFailure.error ?? "", /<redacted>/);
+
+  const exitFailure = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    runCommand: () => ({
+      status: 2,
+      stdout: "",
+      stderr: `crash dumping token ${secretToken} for ${secretEmail}`,
+      error: null,
+    }),
+  });
+  assert.equal(exitFailure.ok, false);
+  assert.equal((exitFailure.error ?? "").includes(secretToken), false);
+  assert.equal((exitFailure.error ?? "").includes(secretEmail), false);
+});
+
+test("agy: async runner works, respects timeoutMs and env, and reports timeouts as transient", async () => {
+  const credential = { family: "antigravity", source: "/opt/agy", sourceKind: "agy-cli", expiresAtMs: null };
+  const env = { CUSTOM_VAR: "1" };
+  let receivedOptions = null;
+
+  const okResult = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    timeoutMs: 9_500,
+    env,
+    runCommand: async (_cmd, _args, opts) => {
+      receivedOptions = opts;
+      return { status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null, timedOut: false };
+    },
+  });
+  assert.equal(okResult.ok, true);
+  assert.deepEqual(receivedOptions, { timeoutMs: 9_500, env });
+
+  const timedOutResult = await fetchAntigravityAgy(credential, {
+    now: NOW,
+    timeoutMs: 7_000,
+    runCommand: async () => ({
+      status: null,
+      stdout: "",
+      stderr: "",
+      error: "Command timed out after 7000ms (ETIMEDOUT)",
+      timedOut: true,
+    }),
+  });
+  assert.equal(timedOutResult.ok, false);
+  assert.match(timedOutResult.error ?? "", /timed out after 7000ms/);
+});

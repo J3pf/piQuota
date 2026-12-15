@@ -39,7 +39,7 @@ export const ERROR_KINDS = ["transient", "throttle", "expired", "auth", "missing
 export function errorKind(error) {
   if (!error || typeof error !== "string") return "unknown";
   if (
-    /token expired|token EXPIRED|token -?\d+m|expires in -\d+|sign-in expired|re-authenticate|expired or rejected|rejected by .* zen|rejected; run \/login|reconnect OpenCode in Pi/i.test(
+    /token expired|token -?\d+m|expires in -\d+|sign-in expired|re-authenticate|expired or rejected|rejected by .* zen|rejected; run \/login|reconnect OpenCode in Pi/i.test(
       error,
     )
   ) {
@@ -48,11 +48,11 @@ export function errorKind(error) {
   if (/HTTP 429|rate limited|backing off|throttle/i.test(error)) {
     return "throttle";
   }
-  if (/\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|token rejected/i.test(error)) {
+  if (/\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|token rejected|not signed in|API key rejected/i.test(error)) {
     return "auth";
   }
   if (
-    /no [a-z-]+ credential|has no (anthropic|openai-codex|antigravity|opencode-go) (access )?token|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i.test(
+    /no [a-z-]+ credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i.test(
       error,
     )
   ) {
@@ -109,9 +109,8 @@ export function errorGlyph(error) {
  * @returns {string}
  */
 export function errorCaption(error) {
-  const kind = errorKind(error);
-  if (!error) return kind === "unknown" ? "no data" : "no data";
-  switch (kind) {
+  if (!error) return "no data";
+  switch (errorKind(error)) {
     case "throttle":
       return "rate-limited upstream";
     case "transient":

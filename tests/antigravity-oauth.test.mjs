@@ -64,11 +64,19 @@ test("client resolution prefers the environment, then the package, then the buil
   assert.match(builtin.clientId, /apps\.googleusercontent\.com$/);
 });
 
-test("describeOAuthClient explains where the client came from", () => {
+test("describeOAuthClient explains where the client came from and honors passed env", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-agy-desc-"));
   const path = join(dir, "oauth.ts");
   writeFileSync(path, "export const x = 1;");
   assert.match(describeOAuthClient({ client: resolveOAuthClient({ env: {}, sourcePath: path }) }), /builtin public Google/);
+  assert.match(
+    describeOAuthClient({
+      env: { ANTIGRAVITY_CLIENT_ID: "env-client-id", ANTIGRAVITY_CLIENT_SECRET: "env-client-secret" },
+      sourcePath: path,
+    }),
+    /ANTIGRAVITY_CLIENT_ID\/SECRET/,
+  );
+  assert.match(describeOAuthClient({ env: {}, sourcePath: path }), /builtin public Google/);
 });
 
 test("a refresh returns rotated tokens without writing anything", async () => {

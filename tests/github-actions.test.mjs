@@ -376,3 +376,113 @@ test("GitHub Actions: supports multiple comma-separated organizations in PI_QUOT
   assert.match(result.windows[1].note, /100 of 2000 min used/);
 });
 
+test("GitHub Actions: gh ETIMEDOUT returns a transient timeout error, not a missing-CLI error", async () => {
+  const { errorKind } = await import("../src/providers/error-kind.js");
+
+  for (const failureResult of [
+    { status: null, stdout: "", stderr: "", error: "Command timed out after 4000ms (ETIMEDOUT)", timedOut: true },
+    { status: null, stdout: "", stderr: "", error: "spawnSync gh ETIMEDOUT", timedOut: false },
+  ]) {
+    const gh = fakeGh({ failure: () => failureResult });
+    const result = await fetchQuota(null, {
+      now: NOW,
+      timeoutMs: 4000,
+      env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+      runCommand: gh.runCommand,
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? "", /timed out after 4000ms/i);
+    assert.equal((result.error ?? "").includes("not installed"), false);
+    assert.equal(errorKind(result.error), "transient");
+  }
+});
+
+test("GitHub Actions: optional /settings/billing/usage failure still returns healthy summary quota", async () => {
+  const gh = fakeGh({
+    failure: (path) => {
+      if (path.startsWith("/orgs/")) {
+        return { status: 0, stdout: JSON.stringify({ login: "KoralisSoft", plan: { name: "free" } }), stderr: "", error: null };
+      }
+      if (path.includes("/usage/summary")) {
+        return { status: 0, stdout: JSON.stringify(githubActionsSummaryBody()), stderr: "", error: null };
+      }
+      return { status: 1, stdout: "", stderr: "HTTP 502 Bad Gateway", error: null };
+    },
+  });
+  const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+  assert.equal(result.ok, true);
+  assert.equal(result.windows[0].usedPercent, 2.6);
+  assert.equal(result.windows[0].note, "52 of 2000 min used | 1948 left");
+});
+
+test("GitHub Actions: personal user account works with PI_QUOTA_GITHUB_ACTIONS_MINUTES via /users/ fallback", async () => {
+  const calls = [];
+  const runCommand = async (_cmd, args) => {
+    const path = args.at(-1);
+    calls.push(path);
+    if (path.startsWith("/organizations/J3pf/")) {
+      return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null, timedOut: false };
+    }
+    if (path.includes("/users/J3pf/settings/billing/usage/summary")) {
+      return {
+        status: 0,
+        stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 250, unitType: "minutes" }])),
+        stderr: "",
+        error: null,
+        timedOut: false,
+      };
+    }
+    if (path.includes("/users/J3pf/settings/billing/usage?")) {
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null, timedOut: false };
+    }
+    return { status: 1, stdout: "", stderr: "unexpected path", error: null, timedOut: false };
+  };
+
+  const result = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "J3pf", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    runCommand,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.account, "J3pf");
+  assert.equal(result.windows[0].usedPercent, 12.5);
+  assert.match(result.windows[0].note ?? "", /250 of 2000 min used \| 1750 left/);
+  assert.equal(calls.some((path) => path.startsWith("/orgs/")), false);
+});
+
+test("GitHub Actions: multi-org partial failure surfaces failed orgs in result and window notes", async () => {
+  const runCommand = async (_cmd, args) => {
+    const path = args.at(-1);
+    if (path === "/orgs/BrokenOrg" || path === "/users/BrokenOrg") {
+      return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null, timedOut: false };
+    }
+    if (path === "/orgs/HealthyOrg") {
+      return { status: 0, stdout: JSON.stringify({ login: "HealthyOrg", plan: { name: "free" } }), stderr: "", error: null, timedOut: false };
+    }
+    if (path.includes("/organizations/HealthyOrg/settings/billing/usage/summary")) {
+      return {
+        status: 0,
+        stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 100, unitType: "minutes" }])),
+        stderr: "",
+        error: null,
+        timedOut: false,
+      };
+    }
+    if (path.includes("/organizations/HealthyOrg/settings/billing/usage?")) {
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null, timedOut: false };
+    }
+    return { status: 1, stdout: "", stderr: "unexpected path", error: null, timedOut: false };
+  };
+
+  const result = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "BrokenOrg, HealthyOrg" },
+    runCommand,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.windows.length, 1);
+  assert.equal(result.windows[0].id, "monthly");
+  assert.match(result.windows[0].note ?? "", /failed: BrokenOrg/);
+  assert.match(/** @type {{ note?: string }} */ (result).note ?? "", /partial failure:.*BrokenOrg/);
+});
+

@@ -40,7 +40,7 @@ export const OAUTH_REFRESH_LOCK_NAME = ".oauth_refresh.lock";
 export const DEFAULT_STALE_LOCK_MS = 120_000;
 
 /**
- * @param {string} value
+ * @param {unknown} value
  * @returns {string | null}
  */
 function text(value) {
@@ -421,18 +421,77 @@ export function recoverStaleClaudeLock(configDir, options = {}) {
 }
 
 /**
+ * Read-only inspection for an abandoned Claude Code OAuth refresh lock.
+ *
+ * @param {string} configDir
+ * @param {{ now?: number, staleMs?: number }} [options]
+ * @returns {{ lockPath: string, ageMs: number } | null}
+ */
+function inspectStaleClaudeLock(configDir, options = {}) {
+  const lockPath = join(configDir, OAUTH_REFRESH_LOCK_NAME);
+  if (!existsSync(lockPath)) return null;
+
+  const now = options.now ?? Date.now();
+  const staleMs = options.staleMs ?? DEFAULT_STALE_LOCK_MS;
+
+  try {
+    const stat = lstatSync(lockPath);
+    if (!stat.isDirectory()) return null;
+    const ageMs = Math.max(0, now - stat.mtimeMs);
+    if (ageMs < staleMs) return null;
+    return { lockPath, ageMs };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Normalize the Claude Code store into the same credential shape `pi-auth.js`
  * produces, so every downstream surface treats both Claude sources identically.
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string, platform?: string, usersRoot?: string, paths?: string[] | null }} [options]
- * @returns {{ ok: true, credential: import("./pi-auth.js").PiCredential & { sourceKind: string, rateLimitTier: string | null }, paths: string[] }
- *   | { ok: false, credential: null, error: string, paths: string[] }}
+ * Read-only by default: abandoned `.oauth_refresh.lock` directories are
+ * reported in `staleLock` without touching `~/.claude/` unless the caller
+ * explicitly opts in via `recoverStaleLock: true`.
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   platform?: string,
+ *   usersRoot?: string,
+ *   paths?: string[] | null,
+ *   profilePath?: string,
+ *   keychainReader?: () => string | null,
+ *   now?: number,
+ *   staleMs?: number,
+ *   recoverStaleLock?: boolean,
+ * }} [options]
+ * @returns {{
+ *   ok: true,
+ *   credential: import("./pi-auth.js").PiCredential & { sourceKind: string, rateLimitTier: string | null },
+ *   paths: string[],
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ * } | {
+ *   ok: false,
+ *   credential: null,
+ *   error: string,
+ *   paths: string[],
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ * }}
  */
 export function loadClaudeCodeCredential(options = {}) {
   const paths = options.paths ?? resolveClaudeCodeCredentialPaths(options);
   const useKeychain = keychainApplies(options);
   if (paths.length === 0 && !useKeychain) {
-    return { ok: false, credential: null, error: missingMessage(claudeCodeCandidatePaths(options)[0]), paths: [] };
+    return {
+      ok: false,
+      credential: null,
+      error: missingMessage(claudeCodeCandidatePaths(options)[0]),
+      paths: [],
+      recoveredLock: null,
+      staleLock: null,
+    };
   }
 
   /**
@@ -465,10 +524,13 @@ export function loadClaudeCodeCredential(options = {}) {
 
   let lastError = null;
   let recoveredLock = null;
+  let staleLock = null;
   for (const path of paths) {
-    if (options.recoverStaleLock !== false) {
+    if (options.recoverStaleLock === true) {
       const recovery = recoverStaleClaudeLock(dirname(path), { now: options.now, staleMs: options.staleMs });
       if (recovery.recovered) recoveredLock = recovery;
+    } else if (!staleLock) {
+      staleLock = inspectStaleClaudeLock(dirname(path), { now: options.now, staleMs: options.staleMs });
     }
     const read = readClaudeCodeCredentialFile(path);
     if (!read.ok) {
@@ -481,28 +543,56 @@ export function loadClaudeCodeCredential(options = {}) {
       lastError = `no Claude Code access token in ${path}; run \`claude\` once to sign in`;
       continue;
     }
-    return { ok: true, paths, recoveredLock, credential };
+    return { ok: true, paths, recoveredLock, staleLock, credential };
   }
 
   if (useKeychain) {
     const read = readClaudeCodeKeychain(options);
     if (read.ok) {
       const credential = toCredential(read.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`);
-      if (credential) return { ok: true, paths, recoveredLock, credential };
+      if (credential) return { ok: true, paths, recoveredLock, staleLock, credential };
       lastError = `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
     } else {
       lastError = lastError ?? read.error;
     }
   }
 
-  return { ok: false, credential: null, error: lastError ?? missingMessage(claudeCodeCandidatePaths(options)[0]), paths, recoveredLock };
+  return {
+    ok: false,
+    credential: null,
+    error: lastError ?? missingMessage(claudeCodeCandidatePaths(options)[0]),
+    paths,
+    recoveredLock,
+    staleLock,
+  };
 }
 
 /**
  * Diagnostics for `piquota --explain`: names only, never token material.
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string, platform?: string, usersRoot?: string, paths?: string[] | null }} [options]
- * @returns {{ ok: boolean, paths: string[], path: string | null, hasAccessToken: boolean, hasRefreshToken: boolean, expiresInMin: number | null, plan: string | null, error: string | null }}
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   platform?: string,
+ *   usersRoot?: string,
+ *   paths?: string[] | null,
+ *   profilePath?: string,
+ *   keychainReader?: () => string | null,
+ *   now?: number,
+ *   staleMs?: number,
+ * }} [options]
+ * @returns {{
+ *   ok: boolean,
+ *   paths: string[],
+ *   path: string | null,
+ *   hasAccessToken: boolean,
+ *   hasRefreshToken: boolean,
+ *   hasStaleLock: boolean,
+ *   lockAgeSec: number | null,
+ *   expiresInMin: number | null,
+ *   plan: string | null,
+ *   error: string | null,
+ * }}
  */
 export function describeClaudeCodeSource(options = {}) {
   const now = options.now ?? Date.now();
@@ -514,10 +604,12 @@ export function describeClaudeCodeSource(options = {}) {
   let lockAgeSec = null;
   if (existsSync(lockPath)) {
     try {
-      const stat = statSync(lockPath);
-      const ageMs = now - stat.mtimeMs;
-      lockAgeSec = Math.max(0, Math.round(ageMs / 1000));
-      hasStaleLock = ageMs >= (options.staleMs ?? DEFAULT_STALE_LOCK_MS);
+      const stat = lstatSync(lockPath);
+      if (stat.isDirectory()) {
+        const ageMs = now - stat.mtimeMs;
+        lockAgeSec = Math.max(0, Math.round(ageMs / 1000));
+        hasStaleLock = ageMs >= (options.staleMs ?? DEFAULT_STALE_LOCK_MS);
+      }
     } catch {
       // Degrade gracefully if stat fails
     }

@@ -1,5 +1,5 @@
 /**
- * OpenRouter quota from a Pi API key (`openrouter` in `auth.json` or `$OPENROUTER_API_KEY`).
+ * OpenRouter quota from Pi's `openrouter` API key (`auth.json`).
  *
  * Endpoint: GET https://openrouter.ai/api/v1/key
  * Optional fallback: GET https://openrouter.ai/api/v1/credits (when no per-key limit is set

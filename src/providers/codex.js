@@ -79,7 +79,7 @@ export async function fetchQuota(credential, options = {}) {
   };
 
   if (!credential.access) {
-    return degradedResult({ ...base, error: "Pi store has no openai-codex access token; run /login openai-codex in Pi" });
+    return degradedResult({ ...base, error: "Pi store has no openai-codex access token; run /login openai-codex in Pi", now });
   }
 
   /** @type {Record<string, string>} */
@@ -95,7 +95,7 @@ export async function fetchQuota(credential, options = {}) {
     const error = response.authError
       ? "Codex token expired or rejected; use any Codex model in Pi to refresh it"
       : `Codex usage request failed: ${response.error}`;
-    return degradedResult({ ...base, error });
+    return degradedResult({ ...base, error, now });
   }
 
   const body = record(response.body) ?? {};
@@ -137,6 +137,7 @@ export async function fetchQuota(credential, options = {}) {
       ...base,
       plan,
       error: "Codex usage response had no primary/secondary window (API shape may have changed)",
+      now,
     });
   }
 
