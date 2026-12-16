@@ -11,6 +11,7 @@ import {
   parseThresholds,
   resolveNotifyStatePath,
 } from "../src/notify.js";
+import { sanitizeReportForExport } from "../src/model.js";
 
 const NOW = Date.parse("2026-10-04T05:00:00.000Z");
 
@@ -234,6 +235,172 @@ test("notifyReport disambiguates multi-account providers sharing family+sourceKi
     const rawState = readFileSync(statePath, "utf8");
     assert.equal(rawState.includes("alice@example.com"), false);
     assert.equal(rawState.includes("bob@example.com"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD3-002: multi-account hysteresis keys stay invariant across live vs cached sanitized reports and sibling failures", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-notify-jd3-002-"));
+  try {
+    const statePath = join(dir, "notify-state.json");
+    const dispatched = [];
+    const dispatch = async (event) => {
+      dispatched.push(event);
+    };
+
+    // Case A: Two email accounts in the same (family, sourceKind) group.
+    const liveEmailReport = {
+      providers: [
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "alice@example.com",
+          source: "/home/u/.pi/agent/auth.json",
+          sourceKind: "pi",
+          ok: true,
+          windows: [{ id: "5h", label: "5h window", usedPercent: 85, remainingPercent: 15, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "bob@example.com",
+          source: "/home/u/.pi/agent/auth.json",
+          sourceKind: "pi",
+          ok: true,
+          windows: [{ id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+      ],
+      byFamily: {},
+      warnings: [],
+    };
+
+    // 1. Live unsanitized report fires threshold once for account 0 with deterministic `idx0` key.
+    const liveRun = await notifyReport(liveEmailReport, { statePath, now: NOW, dispatch });
+    assert.equal(liveRun.events.length, 1);
+    assert.equal(liveRun.events[0].key, "codex:pi:5h:idx0");
+
+    // 2. Subsequent warm cache hit (`sanitizeReportForExport()`) produces ZERO duplicate alerts!
+    const cachedEmailReport = sanitizeReportForExport(liveEmailReport);
+    assert.equal(cachedEmailReport.providers[0].account, "<email>");
+    assert.equal(cachedEmailReport.providers[1].account, "<email>");
+    const cachedRun = await notifyReport(cachedEmailReport, { statePath, now: NOW + 10_000, dispatch });
+    assert.equal(cachedRun.events.length, 0, "sanitized cached report must not emit duplicate alert");
+    assert.equal(cachedRun.stateChanged, false);
+
+    // 3. Sibling account 1 fails transiently (`ok: false`): account 0 keeps `:idx0` and emits ZERO duplicate alerts!
+    const sibling1Failed = {
+      providers: [
+        liveEmailReport.providers[0],
+        { ...liveEmailReport.providers[1], ok: false, windows: [], error: "HTTP 503" },
+      ],
+    };
+    const partialRun1 = await notifyReport(sibling1Failed, { statePath, now: NOW + 20_000, dispatch });
+    assert.equal(partialRun1.events.length, 0, "failing sibling 1 must not drop multi-account suffix on account 0");
+
+    // 4. Sibling account 0 fails transiently (`ok: false`) while account 1 crosses 80%: account 1 gets `:idx1`, not `:idx0` or bare!
+    const sibling0Failed = {
+      providers: [
+        { ...liveEmailReport.providers[0], ok: false, windows: [], error: "HTTP 503" },
+        {
+          ...liveEmailReport.providers[1],
+          windows: [{ id: "5h", label: "5h window", usedPercent: 86, remainingPercent: 14, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+      ],
+    };
+    const partialRun2 = await notifyReport(sibling0Failed, { statePath, now: NOW + 30_000, dispatch });
+    assert.equal(partialRun2.events.length, 1);
+    assert.equal(partialRun2.events[0].key, "codex:pi:5h:idx1", "failing sibling 0 must not shift surviving sibling 1 index");
+
+    // 5. Case B: Two distinct non-email accounts (`acct_1111…`, `acct_2222…`) get stable hashed keys across live, cached, and partial failure.
+    const distinctStatePath = join(dir, "notify-distinct.json");
+    const liveDistinct = {
+      providers: [
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "acct_1111…",
+          source: "/store/a/auth.json",
+          sourceKind: "pi",
+          ok: true,
+          windows: [{ id: "5h", label: "5h window", usedPercent: 84, remainingPercent: 16, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "acct_2222…",
+          source: "/store/b/auth.json",
+          sourceKind: "pi",
+          ok: true,
+          windows: [{ id: "5h", label: "5h window", usedPercent: 15, remainingPercent: 85, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+      ],
+      byFamily: {},
+      warnings: [],
+    };
+    const d1 = await notifyReport(liveDistinct, { statePath: distinctStatePath, now: NOW, dispatch });
+    assert.equal(d1.events.length, 1);
+    assert.match(d1.events[0].key, /^codex:pi:5h:[0-9a-f]{8}$/);
+    const d2 = await notifyReport(sanitizeReportForExport(liveDistinct), {
+      statePath: distinctStatePath,
+      now: NOW + 10_000,
+      dispatch,
+    });
+    assert.equal(d2.events.length, 0);
+    const d3 = await notifyReport(
+      {
+        providers: [
+          liveDistinct.providers[0],
+          { ...liveDistinct.providers[1], ok: false, windows: [], error: "HTTP 503" },
+        ],
+      },
+      { statePath: distinctStatePath, now: NOW + 20_000, dispatch },
+    );
+    assert.equal(d3.events.length, 0, "distinct non-email sibling failure must not cause duplicate alert");
+
+    // Persisted state contains zero raw emails.
+    const rawState = readFileSync(statePath, "utf-8");
+    assert.equal(rawState.includes("alice@example.com"), false);
+    assert.equal(rawState.includes("bob@example.com"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD3-I06: backward resetsAt shift never re-fires a duplicate threshold alert while forward shift still fires", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-notify-jd3-i06-"));
+  const statePath = join(dir, "notify-state.json");
+  const dispatched = [];
+  const dispatch = async (event) => {
+    dispatched.push(event);
+  };
+  try {
+    // Cross 80% on window ending at 10:00Z.
+    const first = await notifyReport(makeReport(84, { resetsAt: "2026-10-04T10:00:00.000Z" }), {
+      statePath,
+      now: NOW,
+      dispatch,
+    });
+    assert.equal(first.events.length, 1);
+    assert.equal(first.events[0].type, "threshold");
+
+    // Backward resetsAt shift (-5 minutes, e.g. sticky-cache restore or clock jitter): must NOT re-fire!
+    const backward = await notifyReport(makeReport(84, { resetsAt: "2026-10-04T09:55:00.000Z" }), {
+      statePath,
+      now: NOW + 30_000,
+      dispatch,
+    });
+    assert.equal(backward.events.length, 0, "backward resetsAt shift must not emit duplicate threshold alert");
+    assert.equal(backward.stateChanged, false);
+
+    // Forward resetsAt shift (+5 hours, new window cycle already above 80%): DOES fire once for the new cycle.
+    const forward = await notifyReport(makeReport(84, { resetsAt: "2026-10-04T15:00:00.000Z" }), {
+      statePath,
+      now: NOW + 60_000,
+      dispatch,
+    });
+    assert.equal(forward.events.length, 1, "forward resetsAt shift into new window cycle must fire threshold alert");
+    assert.equal(forward.events[0].type, "threshold");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

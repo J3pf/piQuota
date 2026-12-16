@@ -152,12 +152,13 @@ test("publishRecords writes valid JSON atomically and leaves no temp files", () 
     assert.equal(JSON.parse(readFileSync(join(dir, "pi-claude.json"), "utf-8")).id, "pi-claude");
     assert.deepEqual(readdirSync(dir), ["pi-claude.json"]);
 
-    // A second run with identical data and same limitsFetchedAt but a later updatedAt does not rewrite the file on disk.
+    // A second run built with a later updatedAt (+1h) and new limitsFetchedAt does not rewrite the file on disk (JD3-I02).
     const unchangedContentBefore = readFileSync(join(dir, "pi-claude.json"), "utf-8");
-    publishRecords(
-      [{ id: records[0].id, record: { ...records[0].record, updatedAt: "2026-10-04T06:00:00.000Z" } }],
-      { dir },
+    const laterRecords = buildRecords(
+      /** @type {any} */ ({ providers: [provider({ updatedAt: "2026-10-04T06:00:00.000Z" })] }),
+      { now: NOW + 3_600_000 },
     );
+    publishRecords(laterRecords, { dir });
     assert.equal(readFileSync(join(dir, "pi-claude.json"), "utf-8"), unchangedContentBefore);
 
     // A run with a changed tierLabel replaces the file in place.
@@ -1269,5 +1270,69 @@ test("buildRecords emits Omarchy 4 accounts[] for multi-account families without
   const serialized = JSON.stringify(records);
   assert.equal(serialized.includes("alice@example.com"), false);
   assert.equal(serialized.includes("bob@example.com"), false);
+});
+
+test("JD3-I02: publishRecords masks limitsFetchedAt and accounts[].fetchedAt, and buildRecord eliminates sticky ±500ms jitter", () => {
+  const dir = tempDir();
+  try {
+    // 1. Real mergeLastGood sticky record preserves T0 in updatedAt; buildRecord prefers exact updatedAtMs (< now - 1000) with zero ±500ms jitter.
+    const t0 = NOW - 1_800_000;
+    const stickyA = buildRecord(
+      provider({ provenance: "sticky-cache", staleAgeSec: 1800, updatedAt: new Date(t0).toISOString() }),
+      { now: NOW },
+    );
+    const stickyB = buildRecord(
+      provider({ provenance: "sticky-cache", staleAgeSec: 1800, updatedAt: new Date(t0).toISOString() }),
+      { now: NOW + 450 },
+    );
+    assert.equal(stickyA.record.limitsFetchedAt, t0);
+    assert.equal(stickyB.record.limitsFetchedAt, t0, "exact updatedAtMs eliminates integer-second ±500ms jitter");
+
+    // 2. Multi-account record republished with advanced updatedAt + accounts[].fetchedAt does not rewrite file on disk.
+    const multiFirst = buildRecords(
+      /** @type {any} */ ({
+        providers: [
+          provider({ family: "antigravity", label: "Antigravity (agy CLI)", sourceKind: "agy-cli", updatedAt: new Date(NOW).toISOString() }),
+          provider({ family: "antigravity", label: "Antigravity (Pi)", sourceKind: "pi", updatedAt: new Date(NOW).toISOString() }),
+        ],
+      }),
+      { now: NOW },
+    );
+    publishRecords(multiFirst, { dir });
+    const target = join(dir, "pi-antigravity.json");
+    const contentBefore = readFileSync(target, "utf-8");
+
+    const multiLater = buildRecords(
+      /** @type {any} */ ({
+        providers: [
+          provider({ family: "antigravity", label: "Antigravity (agy CLI)", sourceKind: "agy-cli", updatedAt: new Date(NOW + 600_000).toISOString() }),
+          provider({ family: "antigravity", label: "Antigravity (Pi)", sourceKind: "pi", updatedAt: new Date(NOW + 600_000).toISOString() }),
+        ],
+      }),
+      { now: NOW + 600_000 },
+    );
+    publishRecords(multiLater, { dir });
+    assert.equal(readFileSync(target, "utf-8"), contentBefore, "unchanged multi-account record must not be rewritten");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD3-I08: recordName applies (Pi) disambiguation to all 6 native Omarchy 4 families when nativeFamilies includes them", () => {
+  const allNative = new Set(["claude", "codex", "antigravity", "copilot", "opencode-go", "openrouter"]);
+  const cases = [
+    ["claude", "Claude (Pi)", "Claude", "Claude (Pi)"],
+    ["codex", "Codex (Pi)", "Codex", "Codex (Pi)"],
+    ["antigravity", "Antigravity (Pi)", "Agy", "Agy (Pi)"],
+    ["copilot", "GitHub Copilot (Pi)", "Copilot", "Copilot (Pi)"],
+    ["opencode-go", "OpenCode Go (Pi)", "OP-Go", "OP-Go (Pi)"],
+    ["openrouter", "OpenRouter (Pi)", "OpenRouter", "OpenRouter (Pi)"],
+  ];
+  for (const [family, label, bareExpected, disambiguatedExpected] of cases) {
+    const bare = buildRecord(provider({ family, label }), { now: NOW });
+    assert.equal(bare.record.name, bareExpected, `${family} without native record keeps bare short name`);
+    const disambiguated = buildRecord(provider({ family, label }), { now: NOW, nativeFamilies: allNative });
+    assert.equal(disambiguated.record.name, disambiguatedExpected, `${family} with native record gets (Pi) suffix`);
+  }
 });
 

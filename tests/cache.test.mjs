@@ -542,3 +542,97 @@ test("withCache evicts stale fetch.lock, respects nonce ownership, cleans up on 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("JD3-I04: readCache recomputes window pace alongside resetsInSec on warm cache hits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-pace-"));
+  const path = join(dir, "usage.json");
+  try {
+    // 5h window: at NOW, 1h has elapsed (20%), 55% used (+35% delta), 4h left.
+    const resetsAt = new Date(NOW + 4 * 3600_000).toISOString();
+    const initialProvider = makeProvider("claude", {
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 55,
+          remainingPercent: 45,
+          resetsAt,
+          resetsInSec: 4 * 3600,
+          windowSeconds: 5 * 3600,
+          note: null,
+          pace: { elapsedPercent: 20, deltaPercent: 35, status: "deficit", runsOutInSec: 2945, lastsUntilReset: false },
+        },
+      ],
+    });
+    const report = {
+      engine: "pi-quota",
+      schemaVersion: 1,
+      readOnly: true,
+      generatedAt: new Date(NOW).toISOString(),
+      sources: ["/tmp/auth.json"],
+      warnings: [],
+      providers: [initialProvider],
+      byFamily: { claude: [initialProvider] },
+    };
+    writeCache(report, { path, now: NOW });
+
+    // 30 minutes later (within 1h TTL): 1.5h elapsed (30%), delta drops from 35 to 25, runsOutInSec increases.
+    const hit = readCache({ path, now: NOW + 1800_000, ttlMs: 3600_000 });
+    assert.ok(hit);
+    const win = hit.report.providers[0].windows[0];
+    assert.equal(win.resetsInSec, 3.5 * 3600);
+    assert.ok(win.pace);
+    assert.equal(win.pace.elapsedPercent, 30);
+    assert.equal(win.pace.deltaPercent, 25);
+    assert.equal(win.pace.status, "deficit");
+    assert.ok(typeof win.pace.runsOutInSec === "number" && win.pace.runsOutInSec > 2945);
+
+    const byFamWin = hit.report.byFamily.claude[0].windows[0];
+    assert.equal(byFamWin.resetsInSec, 3.5 * 3600);
+    assert.equal(byFamWin.pace?.elapsedPercent, 30);
+    assert.equal(byFamWin.pace?.deltaPercent, 25);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD3-I07: stale fetch.lock eviction is serialized via .evict lock without unlinking a sibling's fresh lock", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-evict-"));
+  const path = join(dir, "usage.json");
+  const lockPath = resolveFetchLockPath({ path });
+  const evictPath = `${lockPath}.evict`;
+  try {
+    // Seed an expired fetch.lock and launch two concurrent callers; only one may evict and run loader().
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAt: Date.now() - 30_000, nonce: "stale-nonce" }));
+    let loads = 0;
+    const loader = async () => {
+      loads += 1;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return makeReport(["claude"], [], NOW);
+    };
+    const [a, b] = await Promise.all([
+      withCache({ path, now: NOW, ttlMs: 60_000, lockStaleMs: 25_000, lockPollMs: 15, lockWaitMs: 2_000 }, loader),
+      withCache({ path, now: NOW, ttlMs: 60_000, lockStaleMs: 25_000, lockPollMs: 15, lockWaitMs: 2_000 }, loader),
+    ]);
+    assert.equal(loads, 1, "concurrent callers racing on a stale lock must coalesce to a single loader");
+    assert.equal([a.cached, b.cached].sort().join(","), "false,true");
+    assert.equal(existsSync(lockPath), false, "fetch.lock must be cleaned up");
+    assert.equal(existsSync(evictPath), false, "fetch.lock.evict must be cleaned up in finally");
+
+    // Also verify recovery when an abandoned stale `.evict` lock was left behind alongside a stale `fetch.lock`.
+    rmSync(path, { force: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAt: Date.now() - 30_000, nonce: "stale-lock" }));
+    writeFileSync(evictPath, JSON.stringify({ pid: 999998, createdAt: Date.now() - 30_000, nonce: "stale-evict" }));
+    let recoveredLoads = 0;
+    const recovered = await withCache({ path, now: NOW, ttlMs: 60_000, lockStaleMs: 25_000 }, async () => {
+      recoveredLoads += 1;
+      return makeReport(["claude"], [], NOW);
+    });
+    assert.equal(recoveredLoads, 1);
+    assert.equal(recovered.cached, false);
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(existsSync(evictPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

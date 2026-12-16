@@ -749,3 +749,130 @@ test("runWatchLoop respects maxTicks and CLI --watch exits 0 cleanly on SIGINT",
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("JD3-I03 & JD3-I04: runWatchLoop catches countdown render errors (stopping cleanly on EPIPE) and recomputes window pace on ticks", async () => {
+  // 1. EPIPE inside countdown interval emitFrame stops cleanly with exit code 0 and no unhandled rejection.
+  let unhandled = null;
+  const onUnhandled = (reason) => {
+    unhandled = reason;
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let renderCount = 0;
+    const epipeCode = await runWatchLoop({
+      intervalSec: 10,
+      tickMs: 15,
+      maxTicks: 5,
+      isTty: true,
+      handleSignals: false,
+      write: () => {},
+      fetchCycle: async () => ({
+        report: {
+          providers: [
+            {
+              family: "claude",
+              windows: [{ id: "5h", label: "5h window", usedPercent: 50, remainingPercent: 50, resetsInSec: 9000, windowSeconds: 18_000 }],
+            },
+          ],
+        },
+        cached: false,
+        ageMs: 0,
+      }),
+      renderFrame: async () => {
+        renderCount += 1;
+        if (renderCount >= 2) {
+          const e = /** @type {Error & { code?: string }} */ (new Error("write EPIPE"));
+          e.code = "EPIPE";
+          throw e;
+        }
+        return "frame";
+      },
+    });
+    assert.equal(epipeCode, 0, "EPIPE during countdown tick must stop cleanly with exit code 0");
+    assert.ok(renderCount >= 2);
+    assert.equal(unhandled, null, "countdown tick rejection must never surface as unhandledRejection");
+
+    // 2. Countdown ticks recompute win.pace as nowFn advances.
+    const baseNow = 1_800_000_000_000;
+    let fakeNow = baseNow;
+    /** @type {any[]} */
+    const seenPaces = [];
+    const paceCode = await runWatchLoop({
+      intervalSec: 0.08,
+      tickMs: 15,
+      maxTicks: 2,
+      isTty: true,
+      handleSignals: false,
+      nowFn: () => fakeNow,
+      write: () => {},
+      fetchCycle: async () => ({
+        report: {
+          providers: [
+            {
+              family: "claude",
+              windows: [
+                {
+                  id: "5h",
+                  label: "5h window",
+                  usedPercent: 55,
+                  remainingPercent: 45,
+                  resetsAt: new Date(baseNow + 4 * 3600_000).toISOString(),
+                  resetsInSec: 4 * 3600,
+                  windowSeconds: 5 * 3600,
+                  pace: { elapsedPercent: 20, deltaPercent: 35, status: "deficit", runsOutInSec: 2945, lastsUntilReset: false },
+                },
+              ],
+            },
+          ],
+        },
+        cached: false,
+        ageMs: 0,
+      }),
+      renderFrame: (report) => {
+        seenPaces.push(report.providers[0].windows[0].pace);
+        // Advance clock by 30 minutes after initial render so countdown tick recomputes pace!
+        fakeNow = baseNow + 1800_000;
+        return "ok";
+      },
+    });
+    assert.equal(paceCode, 0);
+    assert.equal(seenPaces[0]?.elapsedPercent, 20);
+    assert.ok(
+      seenPaces.some((p) => p?.elapsedPercent === 30 && p?.deltaPercent === 25),
+      "countdown tick must recompute win.pace against advancing clock",
+    );
+    assert.equal(unhandled, null);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("JD3-I09: leading flags before `ingest` are forwarded to runIngestCommand", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-ingest-lead-"));
+  try {
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_CACHE_HOME: join(home, ".cache"),
+      XDG_STATE_HOME: join(home, ".local", "state"),
+    };
+    // `-q` BEFORE `ingest` must suppress stdout/stderr and persist the snapshot.
+    const quietLead = spawnSync(process.execPath, [CLI, "-q", "ingest", "claude-statusline"], {
+      encoding: "utf-8",
+      env,
+      input: JSON.stringify({
+        rate_limits: {
+          five_hour: { used_percentage: 33, resets_at: Math.floor((Date.now() + 7200_000) / 1000) },
+        },
+      }),
+    });
+    assert.equal(quietLead.status, 0, `stderr was: ${quietLead.stderr}`);
+    assert.equal(quietLead.stdout, "", "leading -q before ingest must silence stdout");
+    assert.equal(quietLead.stderr, "", "leading -q before ingest must silence stderr");
+    const snapPath = join(home, ".local", "state", "pi-quota", "statusline", "claude.json");
+    assert.equal(existsSync(snapPath), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

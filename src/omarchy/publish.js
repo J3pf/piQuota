@@ -57,7 +57,31 @@ function resolveAssetSyncStampPath(options = {}) {
 }
 
 /**
- * Compare two serialized Omarchy records ignoring `updatedAt` so identical
+ * Mask volatile fetch timestamps on an Omarchy record so equality comparison
+ * detects genuine quota/status changes without rewriting unchanged snapshots.
+ *
+ * @param {Record<string, unknown>} rec
+ * @returns {Record<string, unknown>}
+ */
+function normalizeRecordForComparison(rec) {
+  const normalized = {
+    ...rec,
+    updatedAt: "",
+    limitsFetchedAt: 0,
+  };
+  if (Array.isArray(rec.accounts)) {
+    normalized.accounts = rec.accounts.map((acct) =>
+      acct && typeof acct === "object" && !Array.isArray(acct)
+        ? { ...acct, fetchedAt: 0 }
+        : acct,
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Compare two serialized Omarchy records ignoring volatile fetch timestamps
+ * (`updatedAt`, `limitsFetchedAt`, and `accounts[].fetchedAt`) so identical
  * quota snapshots do not trigger redundant disk writes and `inotify` reloads.
  *
  * @param {string} existingRaw
@@ -69,8 +93,8 @@ function recordsEqualIgnoringTimestamp(existingRaw, nextRecord) {
     const existing = JSON.parse(existingRaw);
     if (!existing || typeof existing !== "object" || Array.isArray(existing)) return false;
     return (
-      JSON.stringify({ ...existing, updatedAt: "" }) ===
-      JSON.stringify({ ...nextRecord, updatedAt: "" })
+      JSON.stringify(normalizeRecordForComparison(existing)) ===
+      JSON.stringify(normalizeRecordForComparison(nextRecord))
     );
   } catch {
     return false;

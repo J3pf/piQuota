@@ -301,11 +301,16 @@ function normalizeAgyBucket(bucket, now) {
   const resetIso =
     rawReset !== undefined && rawReset !== null ? parseReset(rawReset, now).resetsAt : null;
 
+  const rawDisplayName = stringValue(bucket.displayName) ?? stringValue(bucket.name);
+  const rawDescription = stringValue(bucket.description);
+  const rawWindow = stringValue(bucket.window) ?? stringValue(bucket.id) ?? stringValue(bucket.bucketId);
+  const rawBucketId = stringValue(bucket.bucketId) ?? stringValue(bucket.id);
+
   return {
-    bucketId: stringValue(bucket.bucketId) ?? stringValue(bucket.id),
-    displayName: stringValue(bucket.displayName) ?? stringValue(bucket.name),
-    description: stringValue(bucket.description),
-    window: stringValue(bucket.window) ?? stringValue(bucket.id) ?? stringValue(bucket.bucketId),
+    bucketId: rawBucketId ? redact(rawBucketId) : null,
+    displayName: rawDisplayName ? redact(rawDisplayName) : null,
+    description: rawDescription ? redact(rawDescription) : null,
+    window: rawWindow ? redact(rawWindow) : null,
     remainingFraction,
     resetTime: resetIso,
   };
@@ -340,15 +345,17 @@ function windowsFromAgyLimits(rawLimits, now) {
 
     if (used === null && remaining === null) continue;
 
-    const rawName =
+    const rawName = redact(
       stringValue(item.window) ??
-      stringValue(item.kind) ??
-      stringValue(item.label) ??
-      stringValue(item.name) ??
-      stringValue(item.id) ??
-      "window";
+        stringValue(item.kind) ??
+        stringValue(item.label) ??
+        stringValue(item.name) ??
+        stringValue(item.id) ??
+        "window",
+    );
     const mapped = windowFromName(rawName);
-    const explicitId = stringValue(item.id);
+    const rawExplicitId = stringValue(item.id);
+    const explicitId = rawExplicitId ? redact(rawExplicitId) : null;
     const baseId = explicitId ? explicitId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") : mapped.id;
     let id = baseId || "window";
     if (usedIds.has(id)) {
@@ -358,12 +365,13 @@ function windowsFromAgyLimits(rawLimits, now) {
     }
     usedIds.add(id);
 
-    const label = stringValue(item.label) ?? stringValue(item.name) ?? mapped.label;
+    const label = redact(stringValue(item.label) ?? stringValue(item.name) ?? mapped.label);
     const rawReset = item.resets_at ?? item.resetsAt ?? item.reset_time ?? item.resetTime;
     const resets = rawReset !== undefined && rawReset !== null ? parseReset(rawReset, now) : { resetsAt: null, resetsInSec: null };
     const windowSeconds =
       finiteNumber(item.window_seconds ?? item.windowSeconds) ??
       inferWindowSeconds({ id, label, usedPercent: used, remainingPercent: remaining, resetsAt: resets.resetsAt, resetsInSec: resets.resetsInSec, windowSeconds: null, note: null });
+    const rawNote = stringValue(item.note) ?? stringValue(item.description);
 
     windows.push(
       buildWindow({
@@ -373,7 +381,7 @@ function windowsFromAgyLimits(rawLimits, now) {
         remainingPercent: remaining,
         resetsAt: resets.resetsAt,
         windowSeconds,
-        note: stringValue(item.note) ?? stringValue(item.description),
+        note: rawNote ? redact(rawNote) : null,
         now,
       }),
     );
@@ -408,7 +416,8 @@ function windowsFromAgyRateLimits(rawRateLimits, now) {
       remainingPct ?? (remainingFrac !== null ? clampPercent(remainingFrac <= 1 ? remainingFrac * 100 : remainingFrac) : null);
     if (used === null && remaining === null) continue;
 
-    const mapped = windowFromName(key);
+    const safeKey = redact(key);
+    const mapped = windowFromName(safeKey);
     let id =
       key === "five_hour"
         ? "5h"
@@ -416,7 +425,7 @@ function windowsFromAgyRateLimits(rawRateLimits, now) {
           ? "weekly"
           : mapped.id !== "window"
             ? mapped.id
-            : key.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "window";
+            : safeKey.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "window";
     if (usedIds.has(id)) {
       let suffix = 2;
       while (usedIds.has(`${id}-${suffix}`)) suffix += 1;
@@ -429,12 +438,13 @@ function windowsFromAgyRateLimits(rawRateLimits, now) {
         ? "5h window"
         : key === "seven_day"
           ? "Weekly window"
-          : stringValue(item.label) ?? stringValue(item.name) ?? mapped.label;
+          : redact(stringValue(item.label) ?? stringValue(item.name) ?? mapped.label);
     const rawReset = item.resets_at ?? item.resetsAt ?? item.reset_time ?? item.resetTime;
     const resets = rawReset !== undefined && rawReset !== null ? parseReset(rawReset, now) : { resetsAt: null, resetsInSec: null };
     const windowSeconds =
       finiteNumber(item.window_seconds ?? item.windowSeconds) ??
       inferWindowSeconds({ id, label, usedPercent: used, remainingPercent: remaining, resetsAt: resets.resetsAt, resetsInSec: resets.resetsInSec, windowSeconds: null, note: null });
+    const rawNote = stringValue(item.note) ?? stringValue(item.description);
 
     windows.push(
       buildWindow({
@@ -444,7 +454,7 @@ function windowsFromAgyRateLimits(rawRateLimits, now) {
         remainingPercent: remaining,
         resetsAt: resets.resetsAt,
         windowSeconds,
-        note: stringValue(item.note) ?? stringValue(item.description),
+        note: rawNote ? redact(rawNote) : null,
         now,
       }),
     );
@@ -474,7 +484,7 @@ export function parseAgyStatusline(raw, now = Date.now()) {
   if (rawGroups) {
     const normalizedGroups = rawGroups
       .map((group) => {
-        const groupName = stringValue(group.displayName) ?? stringValue(group.name) ?? "Models";
+        const groupName = redact(stringValue(group.displayName) ?? stringValue(group.name) ?? "Models");
         const buckets = (Array.isArray(group.buckets) ? group.buckets : [])
           .map((item) => record(item))
           .filter(/** @returns {b is Record<string, unknown>} */ (b) => b !== null)

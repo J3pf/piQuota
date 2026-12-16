@@ -13,7 +13,7 @@
  */
 
 import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, parseResetSeconds, stringValue, windowFromSeconds } from "../model.js";
-import { requestJson } from "../http.js";
+import { redact, requestJson } from "../http.js";
 import { extractChatGptAccountId } from "../auth/jwt.js";
 
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
@@ -138,7 +138,8 @@ export async function fetchQuota(credential, options = {}) {
       if (!entry) continue;
       const rawName = stringValue(entry.limit_name) ?? stringValue(entry.name) ?? stringValue(entry.metered_feature);
       if (!rawName) continue;
-      const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "limit";
+      const safeName = redact(rawName);
+      const slug = safeName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "limit";
       const extraRate = record(entry.rate_limit) ?? entry;
       for (const [slot, fallbackId] of [
         ["primary_window", "5h"],
@@ -158,7 +159,7 @@ export async function fetchQuota(credential, options = {}) {
         }
         const window = windowFromRateLimit(rawWin, fallbackId, now, {
           id,
-          label: `${rawName} · ${kindTag}`,
+          label: `${safeName} · ${kindTag}`,
         });
         if (window) {
           usedIds.add(id);

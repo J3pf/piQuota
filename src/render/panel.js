@@ -145,6 +145,26 @@ function wrapPlain(text, width) {
 }
 
 /**
+ * Append wrapped upstream statuspage incident lines when present.
+ *
+ * @param {string[]} lines
+ * @param {import("../model.js").QuotaResult} provider
+ * @param {import("./theme.js").Paint} paint
+ * @param {number} contentWidth
+ * @param {string} indent
+ */
+function pushIncidentLines(lines, provider, paint, contentWidth, indent) {
+  if (!provider.providerIncident?.description) return;
+  const incidentHeader =
+    provider.providerIncident.indicator && provider.providerIncident.indicator !== "none"
+      ? `status (${provider.providerIncident.indicator}): ${provider.providerIncident.description}`
+      : `status: ${provider.providerIncident.description}`;
+  for (const piece of wrapPlain(incidentHeader, Math.max(1, contentWidth - indent.length))) {
+    lines.push(`${indent}${paint("dim", piece)}`);
+  }
+}
+
+/**
  * Per-provider detail lines, without box decoration.
  *
  * @param {import("../model.js").QuotaResult} provider
@@ -181,21 +201,15 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
     const wrapped = wrapPlain(provider.error ?? "unavailable", Math.max(1, contentWidth - 4));
     lines.push(`  ${paint("danger", "!")} ${paint("warn", wrapped[0])}`);
     for (const extra of wrapped.slice(1)) lines.push(`    ${paint("warn", extra)}`);
-    if (provider.providerIncident?.description) {
-      const incidentHeader =
-        provider.providerIncident.indicator && provider.providerIncident.indicator !== "none"
-          ? `status (${provider.providerIncident.indicator}): ${provider.providerIncident.description}`
-          : `status: ${provider.providerIncident.description}`;
-      for (const piece of wrapPlain(incidentHeader, Math.max(1, contentWidth - 4))) {
-        lines.push(`    ${paint("dim", piece)}`);
-      }
-    }
+    pushIncidentLines(lines, provider, paint, contentWidth, "    ");
     for (const window of provider.windows ?? []) {
       const windowBudget = Math.max(1, contentWidth - window.label.length - 3);
       lines.push(`  ${paint("dim", window.label)} ${renderWindow(window, paint, windowBudget)}`);
     }
     return lines;
   }
+
+  pushIncidentLines(lines, provider, paint, contentWidth, "  ");
 
   if ((provider.windows ?? []).length === 0) {
     lines.push(`  ${paint("dim", "no rate-limit windows reported")}`);

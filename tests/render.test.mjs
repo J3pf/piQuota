@@ -17,6 +17,8 @@ import {
   renderStatusLine,
   visibleLength,
 } from "../src/render/panel.js";
+import { fetchQuota as fetchCodexQuota } from "../src/providers/codex.js";
+import { jsonResponse } from "./helpers.mjs";
 import {
   buildWindow,
   clampPercent,
@@ -715,5 +717,95 @@ test("selectPrimaryWindow and renderBoxWidget keep primary 5h/weekly selection u
   assert.equal(selectPrimaryWindow(weeklyOnly)?.id, "weekly");
   const box = renderBoxWidget([providerFixture({ family: "claude", windows: weeklyOnly })], plainPaint, 0).join("\n");
   assert.match(box, /Claude:\s+.*20%\s+7d/);
+});
+
+test("JD3-001: renderProviderLines and renderPanel render providerIncident on restored ok sticky-cache providers", () => {
+  const plainPaint = (_key, text) => text;
+  const stickyWithIncident = providerFixture({
+    family: "claude",
+    label: "Claude (Pi)",
+    ok: true,
+    provenance: "sticky-cache",
+    staleAgeSec: 600,
+    providerIncident: { indicator: "major", description: "Elevated errors on Claude API" },
+    windows: [windowFixture({ id: "5h", label: "5h window", usedPercent: 40, remainingPercent: 60, resetsInSec: 3600 })],
+  });
+
+  const lines = renderProviderLines(stickyWithIncident, plainPaint, 100).join("\n");
+  assert.match(lines, /stale 10m/);
+  assert.match(lines, /status \(major\): Elevated errors on Claude API/);
+  assert.match(lines, /60% left/);
+
+  const panel = renderPanel([stickyWithIncident], plainPaint, {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    maxWidth: 76,
+  });
+  const widths = new Set(panel.map(visibleLength));
+  assert.equal(widths.size, 1, "panel must maintain uniform width with incident on sticky-cache provider");
+  assert.equal(panel.some((line) => line.includes("Elevated errors on Claude API")), true);
+});
+
+test("JD3-I01: sanitizeQuotaResultForExport redacts label, plan, and currency; Codex additional_rate_limits redacts names", async () => {
+  const secretEmail = "ops.leak@example.com";
+  const secretToken = "sk-proj-CODEXSECRET98765";
+  const dirty = providerFixture({
+    account: secretEmail,
+    plan: `team ${secretEmail} ${secretToken}`,
+    spend: { amount: 12.5, cap: 50, currency: `USD ${secretEmail} ${secretToken}` },
+    extraUsage: { used: 12.5, limit: 50, currency: `EUR ${secretEmail} ${secretToken}`, utilization: 25 },
+    windows: [
+      windowFixture({
+        id: "extra-1",
+        label: `Pool ${secretEmail} ${secretToken}`,
+        note: `note ${secretEmail}`,
+      }),
+    ],
+  });
+
+  const sanitized = sanitizeQuotaResultForExport(dirty);
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes(secretEmail), false, "export must redact emails in label/plan/currency");
+  assert.equal(serialized.includes("CODEXSECRET98765"), false, "export must redact tokens in label/plan/currency");
+  assert.match(sanitized.plan ?? "", /<email>/);
+  assert.match(sanitized.windows[0].label, /<email>/);
+  assert.match(sanitized.spend?.currency ?? "", /<email>/);
+  assert.match(sanitized.extraUsage?.currency ?? "", /<email>/);
+
+  const codexResult = await fetchCodexQuota(
+    {
+      provider: "openai-codex",
+      family: "codex",
+      label: "Codex (Pi)",
+      access: "fake-access-token",
+      accountId: "acct_12345678",
+      source: "/tmp/auth.json",
+      sourceKind: "pi",
+      planType: "plus",
+    },
+    {
+      now: 1_800_000_000_000,
+      fetchFn: async () =>
+        jsonResponse({
+          plan_type: "plus",
+          rate_limit: {
+            primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_after_seconds: 3600 },
+          },
+          additional_rate_limits: [
+            {
+              limit_name: `Spark ${secretEmail} ${secretToken}`,
+              rate_limit: {
+                primary_window: { used_percent: 30, limit_window_seconds: 18_000, reset_after_seconds: 3600 },
+              },
+            },
+          ],
+        }),
+    },
+  );
+  assert.equal(codexResult.ok, true);
+  const extraWin = codexResult.windows.find((w) => w.id.startsWith("extra-"));
+  assert.ok(extraWin);
+  assert.equal(extraWin.label.includes(secretEmail), false, "Codex additional_rate_limits label must redact emails");
+  assert.equal(extraWin.label.includes("CODEXSECRET98765"), false, "Codex additional_rate_limits label must redact tokens");
+  assert.equal(extraWin.id.includes("ops"), false, "Codex additional_rate_limits id must not leak email username");
 });
 

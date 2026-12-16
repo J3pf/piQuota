@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { escapePango, renderWaybarJson } from "../src/render/waybar.js";
+
+const CLI = fileURLToPath(new URL("../bin/piquota.js", import.meta.url));
 
 test("escapePango escapes &, <, and > safely", () => {
   assert.equal(escapePango("a & b <c>"), "a &amp; b &lt;c&gt;");
@@ -129,4 +136,30 @@ test("renderWaybarJson marks auth failures critical (percentage 100), escapes Pa
   assert.equal(transientWithIncident.class, "warning");
   assert.equal(transientWithIncident.percentage, 0);
   assert.match(transientWithIncident.tooltip, /status \(major\): API &lt;outage&gt; &amp; elevated errors/);
+});
+
+test("JD3-I05: CLI --waybar exits 0 with valid JSON even when no provider is configured or ok", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-waybar-exit0-"));
+  try {
+    const res = spawnSync(process.execPath, [CLI, "codex", "--waybar", "--no-cache"], {
+      encoding: "utf-8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, ".config"),
+        XDG_CACHE_HOME: join(home, ".cache"),
+        XDG_STATE_HOME: join(home, ".local", "state"),
+        PI_AUTH_PATH: join(home, ".pi", "agent", "auth.json"),
+        PI_QUOTA_CODEX_AUTH_PATH: join(home, ".codex", "auth.json"),
+      },
+    });
+    assert.equal(res.status, 0, `waybar must exit 0 so Waybar renders the payload; stderr: ${res.stderr}`);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(typeof payload.text, "string");
+    assert.equal(typeof payload.tooltip, "string");
+    assert.equal(typeof payload.class, "string");
+    assert.equal(typeof payload.percentage, "number");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

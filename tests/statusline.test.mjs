@@ -381,3 +381,92 @@ test("runIngestCommand handles claude-statusline, agy-statusline, --quiet, --hel
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("JD3-I01: parseAgyStatusline and writeStatuslineSnapshot redact emails and tokens in untrusted labels, groups, and notes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sl-redact-"));
+  try {
+    const secretToken = "sk-ant-oat01-AGYSECRET9999";
+    const secretEmail = "leak.owner@corp.example";
+
+    // Shape 1: groups[] with email/token in group displayName and bucket displayName/description
+    const fromGroups = parseAgyStatusline(
+      {
+        plan: `pro ${secretEmail} ${secretToken}`,
+        groups: [
+          {
+            displayName: `Custom ${secretEmail} ${secretToken}`,
+            buckets: [
+              {
+                bucketId: "custom-5h",
+                displayName: `Bucket ${secretEmail}`,
+                description: `Token ${secretToken}`,
+                window: "5h",
+                remainingFraction: 0.6,
+                resetTime: new Date(NOW + 3600_000).toISOString(),
+              },
+            ],
+          },
+        ],
+      },
+      NOW,
+    );
+    assert.ok(fromGroups);
+    const groupsText = JSON.stringify(fromGroups);
+    assert.equal(groupsText.includes(secretEmail), false, "groups[] must redact emails in labels/notes");
+    assert.equal(groupsText.includes("AGYSECRET9999"), false, "groups[] must redact tokens in labels/notes");
+
+    // Shape 2: limits[] with email/token in label and note
+    const fromLimits = parseAgyStatusline(
+      {
+        limits: [
+          {
+            id: `limit-${secretEmail}`,
+            label: `Quota for ${secretEmail} ${secretToken}`,
+            used_percentage: 40,
+            resets_at: new Date(NOW + 3600_000).toISOString(),
+            note: `owner ${secretEmail} bearer Bearer ${secretToken}`,
+          },
+        ],
+      },
+      NOW,
+    );
+    assert.ok(fromLimits);
+    const limitsText = JSON.stringify(fromLimits);
+    assert.equal(limitsText.includes(secretEmail), false, "limits[] must redact emails in id/label/note");
+    assert.equal(limitsText.includes("AGYSECRET9999"), false, "limits[] must redact tokens in label/note");
+
+    // Shape 3: rate_limits with email/token in custom key, label, and description
+    const fromRateLimits = parseAgyStatusline(
+      {
+        rate_limits: {
+          [`custom_${secretEmail}`]: {
+            label: `Pool ${secretEmail} ${secretToken}`,
+            used_percentage: 55,
+            description: `detail ${secretEmail}`,
+          },
+        },
+      },
+      NOW,
+    );
+    assert.ok(fromRateLimits);
+    const rateLimitsText = JSON.stringify(fromRateLimits);
+    assert.equal(rateLimitsText.includes(secretEmail), false, "rate_limits must redact emails");
+    assert.equal(rateLimitsText.includes("AGYSECRET9999"), false, "rate_limits must redact tokens");
+
+    // On-disk persistence must also remain 100% free of leaked emails/tokens (even if passed an unsanitized object).
+    const unsanitized = {
+      ...fromLimits,
+      plan: `max ${secretEmail}`,
+      spend: { amount: 5, cap: 50, currency: `USD ${secretEmail} ${secretToken}` },
+      extraUsage: { used: 5, limit: 50, currency: `EUR ${secretEmail}`, utilization: 10 },
+      windows: [{ ...fromLimits.windows[0], label: `Window ${secretEmail} ${secretToken}` }],
+    };
+    const written = writeStatuslineSnapshot("antigravity", unsanitized, { statuslineDir: dir, now: NOW });
+    assert.equal(written.ok, true);
+    const rawDisk = readFileSync(written.path, "utf-8");
+    assert.equal(rawDisk.includes(secretEmail), false, "persisted snapshot must redact emails in label/plan/currency");
+    assert.equal(rawDisk.includes("AGYSECRET9999"), false, "persisted snapshot must redact tokens in label/plan/currency");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

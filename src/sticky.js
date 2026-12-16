@@ -377,6 +377,11 @@ export function mergeLastGood(report, options = {}) {
           return "pace" in win ? { ...updated, pace: computeWindowPace(updated, now) } : updated;
         }),
       };
+      if (fresh?.providerIncident) {
+        carried.providerIncident = fresh.providerIncident;
+      } else {
+        delete carried.providerIncident;
+      }
       restoredAges.push(ageMinutes);
       reconciledResults.push(carried);
       nextStoredEntries.push(storedEntry);

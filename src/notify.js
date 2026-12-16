@@ -249,6 +249,70 @@ export async function dispatchDesktopNotification(event, options = {}) {
 }
 
 /**
+ * Compute deterministic, redaction-invariant account suffixes for multi-account
+ * `(family, sourceKind)` groups across ALL non-`notConfigured` providers
+ * (including transiently failing siblings).
+ *
+ * When every provider in a multi-account group has a unique, non-placeholder
+ * redacted identity (`redactedAccount + "|" + (source ?? "")`), hashes that
+ * normalized identity (first 8 hex chars of SHA-256). Otherwise falls back to
+ * deterministic ordinal suffixes (`idx0`, `idx1`, ...) for every member in the
+ * group so unsanitized live reports, `sanitizeReportForExport()` cached
+ * reports, and partial sibling failures always resolve the exact same keys.
+ *
+ * @param {import("./model.js").QuotaResult[]} providers
+ * @returns {Map<number, string>}
+ */
+function buildGroupAccountSuffixes(providers) {
+  /** @type {Map<string, Array<{ provider: import("./model.js").QuotaResult, providerIndex: number }>>} */
+  const groups = new Map();
+  for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
+    const provider = providers[providerIndex];
+    if (!provider || provider.notConfigured === true) continue;
+    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
+    let list = groups.get(groupKey);
+    if (!list) {
+      list = [];
+      groups.set(groupKey, list);
+    }
+    list.push({ provider, providerIndex });
+  }
+
+  /** @type {Map<number, string>} */
+  const suffixes = new Map();
+  for (const members of groups.values()) {
+    if (members.length <= 1) continue;
+    const identities = members.map(({ provider }) => {
+      const redactedAccount = typeof provider.account === "string" ? redact(provider.account).trim() : "";
+      const source = typeof provider.source === "string" ? provider.source : "";
+      const validAccount =
+        redactedAccount !== "" && redactedAccount !== "unknown" && redactedAccount !== "<email>";
+      return {
+        validAccount,
+        identity: `${redactedAccount}|${source}`,
+      };
+    });
+    const allValid = identities.every((item) => item.validAccount);
+    const allUnique = allValid && new Set(identities.map((item) => item.identity)).size === members.length;
+    if (allUnique) {
+      const hashes = identities.map((item) =>
+        createHash("sha256").update(item.identity).digest("hex").slice(0, 8),
+      );
+      if (new Set(hashes).size === members.length) {
+        for (let i = 0; i < members.length; i += 1) {
+          suffixes.set(members[i].providerIndex, hashes[i]);
+        }
+        continue;
+      }
+    }
+    for (let i = 0; i < members.length; i += 1) {
+      suffixes.set(members[i].providerIndex, `idx${i}`);
+    }
+  }
+  return suffixes;
+}
+
+/**
  * Evaluate a quota report for threshold crossings and reset recoveries,
  * dispatching desktop notifications and persisting hysteresis state atomically
  * when state changes. Never throws.
@@ -277,36 +341,18 @@ export async function notifyReport(report, options = {}) {
   const events = [];
   let stateChanged = false;
 
-  /** @type {Map<string, number>} */
-  const groupCounts = new Map();
-  for (const provider of providers) {
-    if (!provider || provider.ok !== true || provider.notConfigured === true) continue;
-    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
-    groupCounts.set(groupKey, (groupCounts.get(groupKey) ?? 0) + 1);
-  }
-  /** @type {Map<string, number>} */
-  const groupSeen = new Map();
-  /** @type {Set<string>} */
-  const usedKeys = new Set();
+  const groupSuffixes = buildGroupAccountSuffixes(providers);
 
-  for (const provider of providers) {
+  for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
+    const provider = providers[providerIndex];
     if (!provider || provider.ok !== true || provider.notConfigured === true) continue;
     const window = pickNotifyWindow(provider);
     if (!window || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
 
     const used = Math.min(100, Math.max(0, window.usedPercent));
     const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
-    const groupIdx = groupSeen.get(groupKey) ?? 0;
-    groupSeen.set(groupKey, groupIdx + 1);
-    let key = `${groupKey}:${window.id}`;
-    if ((groupCounts.get(groupKey) ?? 0) > 1) {
-      const acct = typeof provider.account === "string" && provider.account.trim() !== "" && provider.account !== "unknown"
-        ? createHash("sha256").update(provider.account.trim()).digest("hex").slice(0, 8)
-        : `idx${groupIdx}`;
-      key = `${key}:${acct}`;
-      if (usedKeys.has(key)) key = `${key}#${groupIdx}`;
-    }
-    usedKeys.add(key);
+    const suffix = groupSuffixes.get(providerIndex);
+    const key = suffix ? `${groupKey}:${window.id}:${suffix}` : `${groupKey}:${window.id}`;
     const prev = state.windows[key] ?? { lastThreshold: 0, resetsAt: null, updatedAt: 0 };
     const nextResetsAt = typeof window.resetsAt === "string" && window.resetsAt.trim() !== "" ? window.resetsAt : null;
 
@@ -317,7 +363,6 @@ export async function notifyReport(report, options = {}) {
 
     const shiftMs = resetsAtShiftMs(prev.resetsAt, nextResetsAt);
     const resetsAdvanced = shiftMs > RESET_SHIFT_MS;
-    const resetsChangedSignificantly = Math.abs(shiftMs) > RESET_SHIFT_MS;
 
     const name = providerDisplayName(provider);
     const windowLabel = redact(window.label || window.id || "window");
@@ -326,7 +371,7 @@ export async function notifyReport(report, options = {}) {
         ? ` · resets in ${humanDuration(window.resetsInSec)}`
         : "";
 
-    if (crossed > 0 && (crossed > prev.lastThreshold || resetsChangedSignificantly)) {
+    if (crossed > 0 && (crossed > prev.lastThreshold || resetsAdvanced)) {
       /** @type {NotifyEvent} */
       const event = {
         type: "threshold",

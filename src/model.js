@@ -483,12 +483,14 @@ export function sanitizeQuotaResultForExport(result) {
   const sanitized = {
     ...result,
     account: typeof result.account === "string" ? redact(result.account) : result.account,
+    ...(typeof result.plan === "string" ? { plan: redact(result.plan) } : {}),
     error: typeof result.error === "string" ? redact(result.error) : result.error,
     windows: Array.isArray(result.windows)
       ? result.windows.map((win) =>
           win && typeof win === "object"
             ? {
                 ...win,
+                ...(typeof win.label === "string" ? { label: redact(win.label) } : {}),
                 note: typeof win.note === "string" ? redact(win.note) : win.note,
                 ...(win.pace && typeof win.pace === "object" ? { pace: { ...win.pace } } : {}),
               }
@@ -500,10 +502,18 @@ export function sanitizeQuotaResultForExport(result) {
     sanitized.note = typeof result.note === "string" ? redact(result.note) : result.note;
   }
   if (result.spend && typeof result.spend === "object") {
-    sanitized.spend = { ...result.spend };
+    sanitized.spend = {
+      ...result.spend,
+      ...(typeof result.spend.currency === "string" ? { currency: redact(result.spend.currency) } : {}),
+    };
   }
   if (result.extraUsage && typeof result.extraUsage === "object") {
-    sanitized.extraUsage = { ...result.extraUsage };
+    sanitized.extraUsage = {
+      ...result.extraUsage,
+      ...(typeof result.extraUsage.currency === "string"
+        ? { currency: redact(result.extraUsage.currency) }
+        : {}),
+    };
   }
   if (result.providerIncident && typeof result.providerIncident === "object") {
     sanitized.providerIncident = {

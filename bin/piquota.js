@@ -24,7 +24,7 @@ import { parseArgs } from "../src/cli/args.js";
 import { err, out } from "../src/cli/output.js";
 import { enabledFamilies, resolveFamilies } from "../src/families.js";
 import { redact } from "../src/http.js";
-import { sanitizeReportForExport } from "../src/model.js";
+import { computeWindowPace, sanitizeReportForExport } from "../src/model.js";
 
 /** @type {string | null} */
 let cachedVersion = null;
@@ -132,11 +132,13 @@ function tickReportCountdowns(report, fetchedAtMs, nowMs) {
           if (typeof win.resetsAt === "string" && win.resetsAt) {
             const target = Date.parse(win.resetsAt);
             if (Number.isFinite(target)) {
-              return { ...win, resetsInSec: Math.max(0, Math.round((target - nowMs) / 1000)) };
+              const updated = { ...win, resetsInSec: Math.max(0, Math.round((target - nowMs) / 1000)) };
+              return { ...updated, pace: computeWindowPace(updated, nowMs) };
             }
           }
           if (typeof win.resetsInSec === "number" && Number.isFinite(win.resetsInSec)) {
-            return { ...win, resetsInSec: Math.max(0, win.resetsInSec - elapsedSec) };
+            const updated = { ...win, resetsInSec: Math.max(0, win.resetsInSec - elapsedSec) };
+            return { ...updated, pace: computeWindowPace(updated, nowMs) };
           }
           return win;
         }),
@@ -244,6 +246,10 @@ export function runWatchLoop(options) {
         await emitFrame(result.report, { cached: result.cached, ageMs: result.ageMs });
       } catch (error) {
         if (!stopped) {
+          if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+            stop(0);
+            return;
+          }
           err(`watch refresh failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`);
         }
       }
@@ -257,7 +263,14 @@ export function runWatchLoop(options) {
         countdownTimer = setInterval(() => {
           if (stopped || !lastSnapshot) return;
           const ticked = tickReportCountdowns(lastSnapshot.report, lastSnapshot.fetchedAtMs, nowFn());
-          void emitFrame(ticked, { cached: lastSnapshot.cached, ageMs: lastSnapshot.ageMs });
+          emitFrame(ticked, { cached: lastSnapshot.cached, ageMs: lastSnapshot.ageMs }).catch((error) => {
+            if (stopped) return;
+            if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+              stop(0);
+              return;
+            }
+            err(`watch render failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`);
+          });
         }, tickMs);
         countdownTimer.unref?.();
       }
@@ -305,7 +318,9 @@ async function main() {
   if (command === "ingest") {
     const { runIngestCommand } = await import("../src/cli/commands/ingest.js");
     const ingestIdx = argv.indexOf("ingest");
-    return runIngestCommand(ingestIdx >= 0 ? argv.slice(ingestIdx + 1) : bare.slice(1));
+    return runIngestCommand(
+      ingestIdx >= 0 ? [...argv.slice(0, ingestIdx), ...argv.slice(ingestIdx + 1)] : bare.slice(1),
+    );
   }
 
   if (command === "auth") {
@@ -547,6 +562,7 @@ async function main() {
   }
 
   out(await renderOutput(report, { cached, ageMs }));
+  if (args.waybar) return 0;
   return report.providers.some((provider) => provider.ok) ? 0 : 1;
 }
 

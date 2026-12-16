@@ -188,10 +188,9 @@ const SHORT_NAMES = {
  * @returns {string}
  */
 function recordName(provider, options = {}) {
-  if (SHORT_NAMES[provider.family]) {
-    return SHORT_NAMES[provider.family];
-  }
-  const base = redact(String(provider.label || provider.family).replace(/\s*\(Pi\)\s*$/i, ""));
+  const base =
+    SHORT_NAMES[provider.family] ??
+    redact(String(provider.label || provider.family).replace(/\s*\(Pi\)\s*$/i, ""));
   if (options.nativeFamilies?.has?.(provider.family)) {
     return `${base} (Pi)`;
   }
@@ -324,8 +323,12 @@ export function buildRecord(provider, options = {}) {
   const limitsStale = provider.provenance === "sticky-cache";
   const limitsFetchedAt = failed
     ? 0
-    : limitsStale && staleAgeSec > 0
-      ? Math.max(0, Math.round(now - staleAgeSec * 1000))
+    : limitsStale
+      ? updatedAtMs < now - 1000
+        ? Math.max(0, Math.round(updatedAtMs))
+        : staleAgeSec > 0
+          ? Math.max(0, Math.round(now - staleAgeSec * 1000))
+          : Math.max(0, Math.round(updatedAtMs))
       : Math.max(0, Math.round(updatedAtMs));
 
   const id = recordId(provider.family);

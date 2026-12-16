@@ -520,3 +520,61 @@ test("mergeLastGood preserves live provenance on healthy snapshots and updates p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("JD3-001: mergeLastGood preserves fresh providerIncident on sticky restore and clears stale historical incidents", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-incident-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    // Seed a stored snapshot that happens to carry an old resolved incident.
+    const healthyWithOldIncident = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      updatedAt: new Date(baseNow).toISOString(),
+      providerIncident: { indicator: "minor", description: "Old resolved incident" },
+    });
+    mergeLastGood(
+      { ...report([healthyWithOldIncident]), byFamily: { claude: [healthyWithOldIncident] } },
+      { path, now: baseNow },
+    );
+
+    // 1. Transient failure WITH a fresh Statuspage incident -> carried sticky snapshot preserves fresh.providerIncident.
+    const failingWithIncident = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      ok: false,
+      windows: [],
+      error: "Claude usage request failed: HTTP 503",
+      providerIncident: { indicator: "major", description: "Active Anthropic API outage" },
+    });
+    const restoredWithIncident = mergeLastGood(
+      { ...report([failingWithIncident]), byFamily: { claude: [failingWithIncident] } },
+      { path, now: baseNow + 120_000 },
+    );
+    assert.deepEqual(restoredWithIncident.restored, ["claude"]);
+    assert.equal(restoredWithIncident.report.providers[0].ok, true);
+    assert.equal(restoredWithIncident.report.providers[0].provenance, "sticky-cache");
+    assert.deepEqual(restoredWithIncident.report.providers[0].providerIncident, {
+      indicator: "major",
+      description: "Active Anthropic API outage",
+    });
+
+    // 2. Transient failure WITHOUT a fresh incident -> old stored providerIncident is cleared and never lingers.
+    const failingNoIncident = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      ok: false,
+      windows: [],
+      error: "Claude usage request failed: HTTP 503",
+    });
+    const restoredNoIncident = mergeLastGood(
+      { ...report([failingNoIncident]), byFamily: { claude: [failingNoIncident] } },
+      { path, now: baseNow + 240_000 },
+    );
+    assert.deepEqual(restoredNoIncident.restored, ["claude"]);
+    assert.equal(restoredNoIncident.report.providers[0].ok, true);
+    assert.equal(restoredNoIncident.report.providers[0].providerIncident, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

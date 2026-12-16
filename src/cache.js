@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { writeFileAtomically } from "./fs-utils.js";
-import { sanitizeReportForExport } from "./model.js";
+import { computeWindowPace, sanitizeReportForExport } from "./model.js";
 
 export const DEFAULT_TTL_MS = 60_000;
 export const DEFAULT_LOCK_STALE_MS = 25_000;
@@ -221,13 +221,30 @@ export function readCache(options = {}) {
     }
   }
 
-  for (const provider of effectiveReport.providers) {
-    for (const win of provider.windows ?? []) {
+  /** @type {WeakSet<object>} */
+  const refreshedWindows = new WeakSet();
+  /** @param {import("./model.js").QuotaResult | undefined} provider */
+  const refreshProviderWindows = (provider) => {
+    for (const win of provider?.windows ?? []) {
+      if (!win || typeof win !== "object" || refreshedWindows.has(win)) continue;
+      refreshedWindows.add(win);
       if (win.resetsAt) {
         const parsedMs = Date.parse(win.resetsAt);
         if (!Number.isNaN(parsedMs)) {
           win.resetsInSec = Math.max(0, Math.round((parsedMs - now) / 1000));
+          win.pace = computeWindowPace(win, now);
         }
+      }
+    }
+  };
+  for (const provider of effectiveReport.providers) {
+    refreshProviderWindows(provider);
+  }
+  if (effectiveReport.byFamily && typeof effectiveReport.byFamily === "object") {
+    for (const list of Object.values(effectiveReport.byFamily)) {
+      if (!Array.isArray(list)) continue;
+      for (const provider of list) {
+        refreshProviderWindows(provider);
       }
     }
   }
@@ -469,8 +486,61 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
   }
 
   const ageMs = readLockAgeMs(lockPath);
-  if (ageMs === null || ageMs >= lockStaleMs) {
-    if (ageMs !== null && ageMs >= lockStaleMs) {
+  if (ageMs === null) {
+    try {
+      createLockFile(lockPath, nonce);
+      return { acquired: true, lockPath, nonce };
+    } catch (error) {
+      if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
+        return { acquired: false, busy: true };
+      }
+      return { acquired: false };
+    }
+  }
+
+  if (ageMs < lockStaleMs) {
+    return { acquired: false, busy: true };
+  }
+
+  // Guard stale-lock eviction + fresh lock creation behind a short exclusive
+  // `.evict` lock so two concurrent callers observing the same expired lock
+  // cannot unlink each other's freshly created `fetch.lock`.
+  const evictPath = `${lockPath}.evict`;
+  const evictNonce = randomBytes(8).toString("hex");
+  const evictStaleMs = Math.min(5_000, Math.max(50, lockStaleMs));
+  let evictAcquired = false;
+  try {
+    createLockFile(evictPath, evictNonce);
+    evictAcquired = true;
+  } catch (error) {
+    if (/** @type {{ code?: string }} */ (error)?.code !== "EEXIST") {
+      return { acquired: false };
+    }
+    const evictAgeMs = readLockAgeMs(evictPath);
+    if (evictAgeMs !== null && evictAgeMs >= evictStaleMs) {
+      try {
+        rmSync(evictPath, { force: true });
+      } catch {}
+      try {
+        createLockFile(evictPath, evictNonce);
+        evictAcquired = true;
+      } catch (retryError) {
+        if (/** @type {{ code?: string }} */ (retryError)?.code === "EEXIST") {
+          return { acquired: false, busy: true };
+        }
+        return { acquired: false };
+      }
+    } else {
+      return { acquired: false, busy: true };
+    }
+  }
+
+  try {
+    const currentAgeMs = readLockAgeMs(lockPath);
+    if (currentAgeMs !== null && currentAgeMs < lockStaleMs) {
+      return { acquired: false, busy: true };
+    }
+    if (currentAgeMs !== null) {
       try {
         rmSync(lockPath, { force: true });
       } catch {}
@@ -484,9 +554,11 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
       }
       return { acquired: false };
     }
+  } finally {
+    if (evictAcquired) {
+      releaseFetchLock({ acquired: true, lockPath: evictPath, nonce: evictNonce });
+    }
   }
-
-  return { acquired: false, busy: true };
 }
 
 /**
