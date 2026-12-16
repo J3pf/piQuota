@@ -65,6 +65,14 @@ type QuotaWindow = {
   windowSeconds?: number | null;
   note: string | null;
   pace?: WindowPace | null;
+  sparkline?: string | null;
+  recentBurnPctPerHour?: number | null;
+};
+
+type ResetCredits = {
+  available: number;
+  nextExpiresAt: string | null;
+  expirations: string[];
 };
 
 type QuotaProvider = {
@@ -82,6 +90,7 @@ type QuotaProvider = {
   provenance?: "live-api" | "cli-usage" | "statusline" | "sticky-cache";
   staleAgeSec?: number | null;
   providerIncident?: ProviderIncident | null;
+  resetCredits?: ResetCredits | null;
   updatedAt: string;
   expiresInMin: number | null;
 };
@@ -92,6 +101,7 @@ type QuotaReport = {
   sources: string[];
   warnings: string[];
   byFamily: Record<string, QuotaProvider[]>;
+  recommended?: { best: unknown; ranked: unknown[]; summary: string } | null;
 };
 
 type Theme = {
@@ -792,6 +802,17 @@ function renderPanel(report: QuotaReport, theme: Theme): string[] {
       Number.isFinite(provider.staleAgeSec)
     ) {
       meta.push(theme.fg("warning", `stale ${humanDuration(provider.staleAgeSec)}`));
+    }
+    if (
+      provider.resetCredits &&
+      typeof provider.resetCredits.available === "number" &&
+      Number.isFinite(provider.resetCredits.available) &&
+      provider.resetCredits.available > 0
+    ) {
+      const count = Math.floor(provider.resetCredits.available);
+      if (count > 0) {
+        meta.push(`${count} reset ${count === 1 ? "credit" : "credits"}`);
+      }
     }
     lines.push(`${name} ${theme.fg("dim", `· ${meta.join(" · ")}`)}`);
 

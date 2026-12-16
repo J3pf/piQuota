@@ -7,6 +7,9 @@
  *   piquota --waybar             Waybar custom-module JSON ({ text, tooltip, class, percentage })
  *   piquota --watch [seconds]    live in-process refresh loop with ticking countdowns
  *   piquota --compact | --status | --explain [--json]
+ *   piquota recommend [families...] [--json]
+ *                                rank active providers by real remaining headroom
+ *   piquota mcp                  zero-dependency stdio MCP server (JSON-RPC 2.0)
  *   piquota auth opencode        open the OpenCode login and capture the session
  *   piquota auth status          show which credential sources are reachable
  *   piquota ingest <target>      passive statusline collector (claude-statusline | agy-statusline)
@@ -42,13 +45,15 @@ function buildHelp() {
 
 Usage:
   piquota [families...] [flags]
+  piquota recommend [families...] [--json] [flags]
+  piquota mcp [--no-cache] [--ttl <seconds>] [--timeout <ms>]
   piquota auth <opencode|status> [flags]
   piquota ingest <claude-statusline|agy-statusline> [--quiet]
   piquota gentle-pi <status|apply|revert>
   piquota omarchy [--all] [--notify]
 
 Quota:
-  --json             Emit the normalized report as JSON (for rp-host and automations)
+  --json             Emit the normalized report as JSON (with \`recommended\`, for rp-host and automations)
   --waybar           Emit Waybar custom-module JSON ({ text, tooltip, class, percentage })
   --watch [seconds]  Refresh continuously in-process (default 30s; Ctrl-C exits 0)
   --compact, -c      One line per provider
@@ -60,6 +65,7 @@ Quota:
   --all              With \`omarchy\` / \`--sync-omarchy\`, bypass native Omarchy 4 dedup
   --no-color         Disable ANSI colors
   --no-cache         Skip the local cache
+  --no-history       Skip rolling history recording and sparkline/burn enrichment
   --force            Ignore a still-fresh cache entry
   --ttl <seconds>    Cache TTL (default 60)
   --timeout <ms>     Per-request timeout (default 15000)
@@ -67,6 +73,12 @@ Quota:
   --explain          Show which stores/fields are read (names only; add --json for offline JSON)
   --clear-cache      Delete the local cache and exit
   --version          Print the version and exit
+
+Routing & MCP:
+  piquota recommend [families...] [--json]
+                                   rank active providers by remaining headroom, pace & velocity
+  piquota mcp                      run the read-only stdio MCP server (JSON-RPC 2.0)
+  piquota mcp --help               print MCP usage and client configuration snippet
 
 Auth (OpenCode Go session, the only credential Pi does not store):
   piquota auth opencode            open the login and capture the browser cookie
@@ -96,6 +108,39 @@ Guarantees:
     piQuota's part to gentle-pi's rail allowlist so the card can be painted there.
     The edit is one array literal, it is reversible with \`piquota gentle-pi revert\`,
     and the previous revision is kept next to the file as a \`.pi-quota-backup\`.
+`;
+}
+
+function buildMcpHelp() {
+  const version = readVersion();
+  return `piquota mcp (${version}) — zero-dependency read-only stdio MCP server
+
+Usage:
+  piquota mcp [--no-cache] [--ttl <seconds>] [--timeout <ms>]
+
+Transport:
+  Newline-delimited JSON-RPC 2.0 on stdin/stdout (protocol 2024-11-05).
+  Diagnostics go strictly to stderr; stdout emits only JSON-RPC frames.
+
+Tools (read-only, strictly redacted):
+  get_quota            Read quota windows, burn pace, sparklines, and status
+  recommend_provider   Rank active providers by real remaining headroom
+  explain_diagnostics  Offline credential-store, cache, and backoff diagnostics
+  check_incidents      Query public vendor Statuspage endpoints
+
+Resources:
+  piquota://quota/current
+  piquota://diagnostics
+
+Client config snippet (Claude Code / Codex / Cursor / Pi):
+  {
+    "mcpServers": {
+      "piquota": {
+        "command": "piquota",
+        "args": ["mcp"]
+      }
+    }
+  }
 `;
 }
 
@@ -296,6 +341,10 @@ async function main() {
       const { runIngestCommand } = await import("../src/cli/commands/ingest.js");
       return runIngestCommand(["--help"]);
     }
+    if (command === "mcp") {
+      process.stdout.write(buildMcpHelp());
+      return 0;
+    }
     process.stdout.write(buildHelp());
     return 0;
   }
@@ -313,6 +362,16 @@ async function main() {
     err(`unknown flag: ${args.unknown.join(" ")}\n`);
     process.stdout.write(buildHelp());
     return 2;
+  }
+
+  if (command === "mcp") {
+    const { runMcpServer } = await import("../src/mcp/server.js");
+    return await runMcpServer({
+      version: readVersion(),
+      ttlMs: args.ttlMs,
+      timeoutMs: args.timeoutMs,
+      noCache: args.noCache,
+    });
   }
 
   if (command === "ingest") {
@@ -394,9 +453,10 @@ async function main() {
     return exitCode;
   }
 
-  const { families, unknown, explicit } = resolveFamilies(
-    command === "quota" ? bare.slice(1) : bare.filter((value) => value !== "quota"),
-  );
+  const isRecommend = command === "recommend";
+  const familyArgs =
+    isRecommend || command === "quota" ? bare.slice(1) : bare.filter((value) => value !== "quota");
+  const { families, unknown, explicit } = resolveFamilies(familyArgs);
 
   if (unknown.length > 0) {
     err(`unknown argument: ${unknown.join(" ")}\n`);
@@ -466,8 +526,41 @@ async function main() {
       report = merged.report;
       restored = merged.restored;
     }
+
+    if (!args.noHistory) {
+      try {
+        const { attachHistoryToReport } = await import("../src/history.js");
+        report = attachHistoryToReport(report, {});
+      } catch {
+        // Best-effort history enrichment; never fail CLI output if state dir is unwritable.
+      }
+    }
     return { report, cached, ageMs, restored };
   };
+
+  if (isRecommend) {
+    const { report, cached, ageMs } = await collectCycle();
+    const { recommendProvider, renderRecommendation } = await import("../src/recommend.js");
+    const rec = recommendProvider(sanitizeReportForExport(report));
+    if (args.json) {
+      out(
+        JSON.stringify(
+          {
+            ...rec,
+            generatedAt: report.generatedAt,
+            cache: { used: cached, ageMs },
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      const { ansiPalette } = await import("../src/render/theme.js");
+      const paint = ansiPalette(args.color === false ? { color: false } : {});
+      out(renderRecommendation(rec, paint).join("\n"));
+    }
+    return rec.best ? 0 : 1;
+  }
 
   /** @param {any} report */
   const runSideEffects = async (report) => {
@@ -503,7 +596,14 @@ async function main() {
    */
   const renderOutput = async (report, meta) => {
     if (args.json) {
-      return JSON.stringify({ ...sanitizeReportForExport(report), cache: { used: meta.cached, ageMs: meta.ageMs } }, null, 2);
+      const sanitized = sanitizeReportForExport(report);
+      const { recommendProvider } = await import("../src/recommend.js");
+      const recommended = recommendProvider(sanitized);
+      return JSON.stringify(
+        { ...sanitized, recommended, cache: { used: meta.cached, ageMs: meta.ageMs } },
+        null,
+        2,
+      );
     }
     if (args.waybar) {
       const { renderWaybarJson } = await import("../src/render/waybar.js");

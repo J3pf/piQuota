@@ -11,10 +11,12 @@ shuvquota, and it never writes to a credential file.
 | Surface | Command |
 | --- | --- |
 | Terminal | `piquota` · `piquota --json` · `piquota --status` · `piquota --compact` · `piquota --watch [sec]` |
+| Smart Routing | `piquota recommend [families...] [--json]` (deterministic headroom ranking across active providers) |
+| MCP Server (stdio) | `piquota mcp` (zero-dep read-only JSON-RPC 2.0 server for Claude Code, Codex, Cursor, Pi) |
 | Waybar | `piquota --waybar` (native `{ text, tooltip, class, percentage }` JSON with Pango escaping) |
 | Pi TUI | `/quota` · `/usage` |
 | Passive statusline ingestion | `piquota ingest <claude-statusline\|agy-statusline>` (zero credential reads) |
-| External / `rp-host` / automation | `piquota --json` (structured JSON feed with `primaryWindowId`, pace ETA, and countdowns) |
+| External / `rp-host` / automation | `piquota --json` (structured JSON feed with `primaryWindowId`, pace ETA, sparklines, `resetCredits`, and `recommended`) |
 | Omarchy Bar Panel | `piquota omarchy [--all]` (or systemd user timer via `--omarchy-timer`) |
 
 > [!NOTE]
@@ -53,6 +55,7 @@ shuvquota, and it never writes to a credential file.
   | `~/.cache/pi-quota/fetch.lock`, `incidents.json` | cross-process single-flight fetch lock and 5-minute Statuspage incident cache |
   | `~/.cache/pi-quota/last-good.json`, `backoff.json` | sticky snapshots and throttle state |
   | `~/.local/state/pi-quota/antigravity-projects.json` | cached Cloud Code project IDs and preferred endpoints |
+  | `~/.local/state/pi-quota/history.json` | bounded rolling quota history ring buffer (max 48 samples/window) for `sparkline` and `recentBurnPctPerHour` (skip with `--no-history`) |
   | `~/.local/state/pi-quota/statusline/{claude,antigravity}.json` | opt-in passive statusline snapshots written by `piquota ingest` |
   | `~/.local/state/pi-quota/notify-state.json` | opt-in desktop notification threshold/reset hysteresis state (`--notify`) |
   | `${XDG_CONFIG_HOME:-~/.config}/pi-quota/opencode-cookie` | only after `piquota auth opencode`, mode `600` |
@@ -64,7 +67,7 @@ shuvquota, and it never writes to a credential file.
 | Provider | Source | Endpoint | Result |
 | --- | --- | --- | --- |
 | Claude | Claude Code CLI store, else `anthropic.access` | `GET api.anthropic.com/api/oauth/usage` | ✅ 5h + weekly + plan |
-| Codex | `openai-codex.access` + `accountId` (or `~/.codex/auth.json`) | `GET chatgpt.com/backend-api/wham/usage` | ✅ 5h + weekly + plan |
+| Codex | `openai-codex.access` + `accountId` (or `~/.codex/auth.json`) | `GET chatgpt.com/backend-api/wham/usage` (+ optional `/wham/rate-limit-reset-credits`) | ✅ 5h + weekly + plan + `resetCredits` |
 | Antigravity | `antigravity.access` + `projectId`, else the `agy` CLI | `POST cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`, else `agy --print /usage --output-format json` | ✅ Gemini + Claude/GPT buckets, **with in-memory refresh**; the CLI source covers bridge/ACP installs |
 | OpenCode Go | `opencode-go.key` (fallback opencode.ai session cookie) | `GET opencode.ai/zen/go/v1/usage` (fallback `/console/api/go/status` & `/workspace/<id>/go`) | ✅ 5h + weekly + monthly, verified live |
 | GitHub Copilot (auto) | `github-copilot.refresh` / `access` | `GET api.github.com/copilot_internal/user` | ✅ monthly premium requests + chat/completions |
@@ -211,9 +214,16 @@ piquota --no-color      # plain output
 piquota --ttl 300       # cache TTL in seconds (default 60)
 piquota --timeout 5000  # per-request timeout in ms (default 15000)
 piquota --no-cache      # ignore the cache entirely
+piquota --no-history    # skip rolling history recording and sparkline/burn enrichment
 piquota --force         # ignore a still-fresh cache entry
 piquota --no-refresh    # never refresh Antigravity's token in memory
 piquota --version       # the version this binary reports
+
+piquota recommend               # rank active providers by real remaining headroom
+piquota recommend claude codex --json
+                                # machine-readable provider ranking (exits 0 if healthy, 1 if none)
+piquota mcp                     # zero-dependency read-only stdio MCP server (JSON-RPC 2.0)
+piquota mcp --help              # print MCP tools, resources, and client config snippet
 
 piquota auth status             # every credential source, including opencode.ai
 piquota auth opencode           # open the login in Firefox and capture the session
@@ -374,6 +384,20 @@ Rp suite) without external network daemons or closed-source intermediaries:
 * **`notConfigured` vs `ok`**: unconfigured providers report `notConfigured: true`,
   allowing consumers to cleanly omit them without displaying false-positive
   error indicators.
+* **Rolling history (`sparkline` & `recentBurnPctPerHour`)**: standard CLI runs
+  record bounded samples (max 48 per window, atomic writes, zero raw emails) in
+  `~/.local/state/pi-quota/history.json` and enrich windows with a Unicode
+  `sparkline` (`▁▂▃▄▅▆▇█`) and recent burn velocity (`recentBurnPctPerHour`).
+  Pass `--no-history` to bypass recording and enrichment.
+* **Codex `resetCredits`**: when available, Codex providers include
+  `resetCredits: { available, nextExpiresAt, expirations }` (also surfaced in the
+  terminal panel, Waybar tooltip, Pi `/quota panel`, and Omarchy 4 records).
+* **Work-days pacing (`PI_QUOTA_PACE_WORKDAYS`)**: set `PI_QUOTA_PACE_WORKDAYS=1`
+  to compute burn-rate pace for weekly (`>= 5d`) windows against UTC Monday–Friday
+  working time instead of 7-day calendar time.
+* **Smart routing (`recommended`)**: `piquota --json` attaches a top-level
+  `recommended` object (`{ best, ranked, summary }`) produced by the same
+  deterministic scorer behind `piquota recommend`.
 
 ```json
 {
@@ -397,6 +421,11 @@ Rp suite) without external network daemons or closed-source intermediaries:
       "error": null,
       "updatedAt": "2026-10-15T05:35:21.210Z",
       "primaryWindowId": "5h",
+      "resetCredits": {
+        "available": 1,
+        "nextExpiresAt": "2026-10-22T00:00:00.000Z",
+        "expirations": ["2026-10-22T00:00:00.000Z"]
+      },
       "windows": [
         {
           "id": "5h",
@@ -406,13 +435,60 @@ Rp suite) without external network daemons or closed-source intermediaries:
           "resetsAt": "2026-10-15T10:35:24.000Z",
           "resetsInSec": 18003,
           "windowSeconds": 18000,
+          "sparkline": "▁▂▃▄",
+          "recentBurnPctPerHour": 4.2,
           "note": null
         }
       ]
     }
-  ]
+  ],
+  "recommended": {
+    "best": {
+      "family": "codex",
+      "label": "Codex (Pi)",
+      "score": 85.5,
+      "remainingPercent": 85.5,
+      "reason": "86% remaining"
+    },
+    "ranked": [],
+    "summary": "Use Codex (Pi) — 86% remaining"
+  }
 }
 ```
+
+## MCP Server & Smart Headroom Routing
+
+`piquota mcp` starts a zero-dependency, strictly read-only **Model Context Protocol**
+server over newline-delimited JSON-RPC 2.0 (`stdin`/`stdout`, protocol `2024-11-05`).
+All outputs are strictly redacted (zero tokens or raw e-mail addresses), and
+diagnostics go only to `stderr`.
+
+Exposed read-only tools:
+
+* `get_quota` (`families?`, `force?`, `checkIncidents?`) — normalized quota windows, pace, sparklines, and `resetCredits`
+* `recommend_provider` (`families?`, `checkIncidents?`) — ranked provider headroom recommendation
+* `explain_diagnostics` (`families?`) — offline redacted credential-store, cache, and backoff diagnostics
+* `check_incidents` (`families?`) — public vendor Statuspage incident lookup
+
+Exposed read-only resources: `piquota://quota/current` and `piquota://diagnostics`.
+
+Add to Claude Code, Codex, Cursor, or Pi MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "piquota": {
+      "command": "piquota",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For shell scripts, hooks, or quick terminal checks, `piquota recommend [families...] [--json]`
+runs the same deterministic headroom scorer (remaining %, pace status, exhaustion ETA,
+recent burn velocity, sticky-cache freshness, and active vendor incidents) and exits
+`0` when a healthy provider is available or `1` otherwise.
 
 ### Caching, backoff and sticky resilience
 
@@ -485,8 +561,11 @@ src/providers/incidents.js     lazy public Statuspage.io incident lookup (5 min 
 src/statusline/ingest.js       passive Claude Code & agy statusLine snapshot reader/writer
 src/sticky.js                  last-good snapshots and transient/throttle recovery
 src/engine.js                  collectQuota() -> one normalized report
-src/model.js                   window normalization, pace ETA, percent and reset parsing
-src/render/{theme,panel,waybar}.js  colors, rings, bars, boxed panel, and Waybar JSON
+src/model.js                   window normalization, pace ETA (calendar + work-days), percent & reset parsing
+src/history.js                 bounded rolling quota history ring buffer, recent burn velocity & sparklines
+src/recommend.js               deterministic provider headroom scorer & terminal renderer
+src/mcp/server.js              zero-dependency read-only stdio MCP server (JSON-RPC 2.0)
+src/render/{theme,panel,waybar}.js  colors, rings, bars, boxed panel, sparklines, and Waybar JSON
 src/notify.js                  opt-in desktop threshold & reset recovery alerts
 src/cache.js                   report cache + cross-process single-flight fetch.lock
 src/omarchy/record.js          pure mapping from the report to Omarchy 4 usage records
@@ -521,20 +600,22 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 471 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 475 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store
 (including that the refresh token never leaves it and that reading leaves the file
-byte-identical), Claude source precedence, the five providers (including GitHub
-Actions plan resolution, opt-in gating and degradation, the two Antigravity
-failures and the OpenCode degradation), the `agy` CLI source (binary discovery,
-the live `/usage` payload, and every degradation path), the dashboard parser's three
-strategies, the Firefox and Linux Chromium cookie readers against synthetic SQLite
-databases, the Antigravity refresh (in-memory only), sticky and last-good snapshots
-resilience, the Omarchy record mapping and atomic writer, the renderers, the Pi
-extension contract, argument parsing, and the structure of these documents
-themselves (tables, fences, links, anchors).
+byte-identical), Claude source precedence, the providers (including Codex
+`resetCredits`, GitHub Actions plan resolution, opt-in gating and degradation, the
+two Antigravity failures and the OpenCode degradation), the `agy` CLI source (binary
+discovery, the live `/usage` payload, and every degradation path), the dashboard
+parser's three strategies, the Firefox and Linux Chromium cookie readers against
+synthetic SQLite databases, the Antigravity refresh (in-memory only), sticky and
+last-good snapshots resilience, work-days pacing, rolling history/sparklines/recent
+burn velocity, smart provider routing, the zero-dependency stdio MCP server, the
+Omarchy record mapping and atomic writer, the renderers, the Pi extension contract,
+argument parsing, and the structure of these documents themselves (tables, fences,
+links, anchors).
 
 ## Acknowledgments & Prior Art
 

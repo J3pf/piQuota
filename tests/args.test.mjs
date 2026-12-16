@@ -876,3 +876,233 @@ test("JD3-I09: leading flags before `ingest` are forwarded to runIngestCommand",
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("v0.17 flags and subcommands: --no-history, mcp, and recommend parse cleanly and --help documents them", () => {
+  assert.equal(parseArgs([]).noHistory, false);
+  const noHistory = parseArgs(["--no-history"]);
+  assert.equal(noHistory.noHistory, true);
+  assert.deepEqual(noHistory.unknown, []);
+
+  const mcpArgs = parseArgs(["mcp"]);
+  assert.deepEqual(mcpArgs.positionals, ["mcp"]);
+  assert.deepEqual(mcpArgs.unknown, []);
+
+  const recArgs = parseArgs(["recommend", "claude", "codex", "--json", "--no-history"]);
+  assert.deepEqual(recArgs.positionals, ["recommend", "claude", "codex"]);
+  assert.equal(recArgs.json, true);
+  assert.equal(recArgs.noHistory, true);
+  assert.deepEqual(recArgs.unknown, []);
+
+  const help = runCli(["--help"]);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--no-history/);
+  assert.match(help.stdout, /piquota recommend/);
+  assert.match(help.stdout, /piquota mcp/);
+
+  const mcpHelp = runCli(["mcp", "--help"]);
+  assert.equal(mcpHelp.status, 0);
+  assert.match(mcpHelp.stdout, /mcpServers/);
+  assert.match(mcpHelp.stdout, /get_quota/);
+  assert.match(mcpHelp.stdout, /recommend_provider/);
+  assert.match(mcpHelp.stdout, /explain_diagnostics/);
+  assert.match(mcpHelp.stdout, /check_incidents/);
+});
+
+test("CLI piquota mcp speaks strict newline-delimited JSON-RPC 2.0 over stdio", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-mcp-"));
+  try {
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_CACHE_HOME: join(home, ".cache"),
+      XDG_STATE_HOME: join(home, ".local", "state"),
+      PI_QUOTA_AUTH_PATH: join(home, ".pi", "agent", "auth.json"),
+      PI_AUTH_PATH: join(home, ".pi", "agent", "auth.json"),
+      PI_QUOTA_CLAUDE_CODE_CREDENTIALS: join(home, ".claude", ".credentials.json"),
+      PI_QUOTA_CODEX_AUTH_PATH: join(home, ".codex", "auth.json"),
+    };
+
+    const result = await new Promise((resolveDone, rejectDone) => {
+      const child = spawn(process.execPath, [CLI, "mcp"], {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectDone(new Error("piquota mcp did not exit on stdin EOF"));
+      }, 15_000);
+
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk.toString("utf-8");
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk.toString("utf-8");
+      });
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolveDone({ status, stdout, stderr });
+      });
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        rejectDone(error);
+      });
+
+      const frames = [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+        }),
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+      ];
+      child.stdin.end(`${frames.join("\n")}\n`);
+    });
+
+    assert.equal(result.status, 0, `mcp exited ${result.status}, stderr: ${result.stderr}`);
+    const lines = result.stdout.split("\n").filter((line) => line.trim() !== "");
+    assert.equal(lines.length, 3, `expected exactly 3 JSON-RPC responses on stdout, got: ${result.stdout}`);
+    const parsed = lines.map((line) => JSON.parse(line));
+
+    assert.equal(parsed[0].jsonrpc, "2.0");
+    assert.equal(parsed[0].id, 1);
+    assert.equal(parsed[0].result.protocolVersion, "2024-11-05");
+    assert.equal(parsed[0].result.serverInfo.name, "piquota");
+    assert.equal(parsed[0].result.serverInfo.version, PKG_VERSION);
+
+    assert.equal(parsed[1].jsonrpc, "2.0");
+    assert.equal(parsed[1].id, 2);
+    assert.deepEqual(parsed[1].result, {});
+
+    assert.equal(parsed[2].jsonrpc, "2.0");
+    assert.equal(parsed[2].id, 3);
+    const toolNames = parsed[2].result.tools.map((t) => t.name);
+    assert.deepEqual(toolNames, ["get_quota", "recommend_provider", "explain_diagnostics", "check_incidents"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI piquota recommend [--json] ranks providers, --json attaches recommended, and --no-history skips history.json", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-rec-"));
+  const emptyHome = mkdtempSync(join(tmpdir(), "pi-quota-cli-rec-empty-"));
+  try {
+    const cacheDir = join(home, ".cache", "pi-quota");
+    mkdirSync(cacheDir, { recursive: true });
+    const now = Date.now();
+    const claude = {
+      family: "claude",
+      label: "Claude (Pi)",
+      account: "alice@example.com",
+      plan: "max",
+      primaryWindowId: "5h",
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 20,
+          remainingPercent: 80,
+          resetsAt: new Date(now + 10_800_000).toISOString(),
+          resetsInSec: 10_800,
+          windowSeconds: 18_000,
+          note: null,
+        },
+      ],
+      error: null,
+      ok: true,
+      updatedAt: new Date(now).toISOString(),
+      source: "/tmp/auth.json",
+      sourceKind: "pi",
+      expiresInMin: 120,
+    };
+    const codex = {
+      family: "codex",
+      label: "Codex (Pi)",
+      account: "alice@example.com",
+      plan: "plus",
+      primaryWindowId: "5h",
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 85,
+          remainingPercent: 15,
+          resetsAt: new Date(now + 10_800_000).toISOString(),
+          resetsInSec: 10_800,
+          windowSeconds: 18_000,
+          note: null,
+        },
+      ],
+      error: null,
+      ok: true,
+      updatedAt: new Date(now).toISOString(),
+      source: "/tmp/auth.json",
+      sourceKind: "pi",
+      expiresInMin: 120,
+    };
+    writeFileSync(
+      join(cacheDir, "usage.json"),
+      JSON.stringify({
+        savedAt: now,
+        partial: false,
+        familySavedAt: { claude: now, codex: now },
+        report: {
+          engine: "pi-quota",
+          schemaVersion: 1,
+          readOnly: true,
+          generatedAt: new Date(now).toISOString(),
+          sources: [],
+          warnings: [],
+          providers: [claude, codex],
+          byFamily: { claude: [claude], codex: [codex] },
+        },
+      }),
+    );
+
+    const historyPath = join(home, ".local", "state", "pi-quota", "history.json");
+
+    // 1. piquota --json attaches `recommended` and respects --no-history (no history.json written).
+    const jsonRes = runCli(["claude", "codex", "--json", "--no-history"], { home });
+    assert.equal(jsonRes.status, 0, `stderr was: ${jsonRes.stderr}`);
+    assert.equal(jsonRes.stdout.includes("alice@example.com"), false, "--json must redact emails");
+    const jsonReport = JSON.parse(jsonRes.stdout);
+    assert.ok(jsonReport.recommended, "--json output must include recommended");
+    assert.equal(jsonReport.recommended.best?.family, "claude");
+    assert.equal(jsonReport.recommended.ranked.length, 2);
+    assert.equal(existsSync(historyPath), false, "--no-history must not create history.json");
+
+    // 2. piquota recommend --json ranks providers and records history when --no-history is absent.
+    const recJsonRes = runCli(["recommend", "claude", "codex", "--json"], { home });
+    assert.equal(recJsonRes.status, 0, `stderr was: ${recJsonRes.stderr}`);
+    assert.equal(recJsonRes.stdout.includes("alice@example.com"), false, "recommend --json must redact emails");
+    const recJson = JSON.parse(recJsonRes.stdout);
+    assert.equal(recJson.best?.family, "claude");
+    assert.equal(recJson.ranked.length, 2);
+    assert.equal(recJson.ranked[1].family, "codex");
+    assert.equal(typeof recJson.generatedAt, "string");
+    assert.equal(recJson.cache.used, true);
+    assert.equal(existsSync(historyPath), true, "normal run should persist rolling history.json");
+
+    // 3. piquota recommend text output renders cleanly with --no-color.
+    const recTextRes = runCli(["recommend", "claude", "codex", "--no-color"], { home });
+    assert.equal(recTextRes.status, 0, `stderr was: ${recTextRes.stderr}`);
+    assert.match(recTextRes.stdout, /Recommended:/);
+    assert.match(recTextRes.stdout, /Claude/);
+    assert.equal(recTextRes.stdout.includes("\u001b["), false);
+
+    // 4. piquota recommend exits 1 when no healthy provider has remaining headroom.
+    const emptyRes = runCli(["recommend", "codex", "--no-cache", "--json"], { home: emptyHome });
+    assert.equal(emptyRes.status, 1);
+    const emptyJson = JSON.parse(emptyRes.stdout);
+    assert.equal(emptyJson.best, null);
+    assert.deepEqual(emptyJson.ranked, []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(emptyHome, { recursive: true, force: true });
+  }
+});

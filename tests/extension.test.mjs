@@ -1550,3 +1550,92 @@ test("isHotPace prefers window.pace metadata, and renderLine/renderPanel surface
   assert.match(panel, /status \(major\): Elevated API errors/);
 });
 
+test("renderPanel surfaces provider.resetCredits in header meta and accepts v0.17 extended report fields", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const reportWithCredits = {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    sources: [],
+    warnings: [],
+    recommended: { best: { family: "codex", score: 80 }, ranked: [{ family: "codex", score: 80 }], summary: "Use Codex (Pi)" },
+    providers: [
+      {
+        family: "codex",
+        label: "Codex (Pi)",
+        primaryWindowId: "5h",
+        account: "acct_a",
+        plan: "plus",
+        resetCredits: {
+          available: 2,
+          nextExpiresAt: "2030-01-10T00:00:00.000Z",
+          expirations: ["2030-01-10T00:00:00.000Z", "2030-01-20T00:00:00.000Z"],
+        },
+        windows: [
+          {
+            id: "5h",
+            label: "5h window",
+            usedPercent: 20,
+            remainingPercent: 80,
+            resetsAt: null,
+            resetsInSec: 7200,
+            note: null,
+            sparkline: "▁▂▃▄",
+            recentBurnPctPerHour: 12.5,
+          },
+        ],
+        error: null,
+        ok: true,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+      },
+      {
+        family: "claude",
+        label: "Claude (Pi)",
+        primaryWindowId: "5h",
+        account: "acct_b",
+        plan: "pro",
+        resetCredits: {
+          available: 1,
+          nextExpiresAt: null,
+          expirations: [],
+        },
+        windows: [
+          { id: "5h", label: "5h window", usedPercent: 30, remainingPercent: 70, resetsAt: null, resetsInSec: 3600, note: null },
+        ],
+        error: null,
+        ok: true,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+      },
+      {
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        primaryWindowId: "gemini-5h",
+        account: "acct_c",
+        plan: null,
+        resetCredits: {
+          available: 0,
+          nextExpiresAt: null,
+          expirations: [],
+        },
+        windows: [
+          { id: "gemini-5h", label: "Gemini · 5h", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null },
+        ],
+        error: null,
+        ok: true,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+      },
+    ],
+  };
+
+  const harness = makeHarness({ report: reportWithCredits });
+  module.default(harness.pi);
+  const quota = harness.commands.find((command) => command.name === "quota");
+  await quota.definition.handler("panel", harness.ctx);
+  const panel = plain(harness.widgets.at(-1).join("\n"));
+
+  assert.match(panel, /Codex \(Pi\) · acct_a · plan plus · token 60m · 2 reset credits/);
+  assert.match(panel, /Claude \(Pi\) · acct_b · plan pro · token 60m · 1 reset credit(?!s)/);
+  assert.match(panel, /Antigravity \(Pi\) · acct_c · token 60m(?![^\n]*reset credit)/);
+});
+

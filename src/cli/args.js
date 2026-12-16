@@ -13,6 +13,7 @@
  * @property {boolean} compact
  * @property {boolean | undefined} color
  * @property {boolean} noCache
+ * @property {boolean} noHistory
  * @property {boolean} force
  * @property {boolean} explain
  * @property {boolean} help
@@ -91,6 +92,7 @@ export function parseArgs(argv, defaults = {}) {
     compact: false,
     color: undefined,
     noCache: false,
+    noHistory: false,
     force: false,
     explain: false,
     help: false,
@@ -186,6 +188,9 @@ export function parseArgs(argv, defaults = {}) {
         break;
       case "--no-cache":
         parsed.noCache = true;
+        break;
+      case "--no-history":
+        parsed.noHistory = true;
         break;
       case "--force":
       case "--refresh":
