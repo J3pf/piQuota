@@ -22,14 +22,9 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { clearCache } from "../src/cache.js";
 import { MAX_TIMER_MS, parseArgs } from "../src/cli/args.js";
 import { err, out } from "../src/cli/output.js";
-import { collectQuota } from "../src/engine.js";
-import { enabledFamilies, resolveFamilies } from "../src/families.js";
-import { redact } from "../src/http.js";
-import { computeWindowPace, sanitizeReportForExport } from "../src/model.js";
-import { loadQuotaReport, readPackageVersion } from "../src/report.js";
+import { readPackageVersion } from "../src/version.js";
 
 function buildHelp() {
   const version = readPackageVersion();
@@ -144,7 +139,7 @@ Client config snippet (Claude Code / Codex / Cursor / Pi):
  * @param {number} fetchedAtMs
  * @param {number} nowMs
  */
-function tickReportCountdowns(report, fetchedAtMs, nowMs) {
+function tickReportCountdowns(report, fetchedAtMs, nowMs, computePace) {
   if (!report || !Array.isArray(report.providers)) return report;
   const elapsedSec = Math.max(0, Math.floor((nowMs - fetchedAtMs) / 1000));
   return {
@@ -159,12 +154,12 @@ function tickReportCountdowns(report, fetchedAtMs, nowMs) {
             const target = Date.parse(win.resetsAt);
             if (Number.isFinite(target)) {
               const updated = { ...win, resetsInSec: Math.max(0, Math.round((target - nowMs) / 1000)) };
-              return { ...updated, pace: computeWindowPace(updated, nowMs) };
+              return { ...updated, pace: computePace(updated, nowMs) };
             }
           }
           if (typeof win.resetsInSec === "number" && Number.isFinite(win.resetsInSec)) {
             const updated = { ...win, resetsInSec: Math.max(0, win.resetsInSec - elapsedSec) };
-            return { ...updated, pace: computeWindowPace(updated, nowMs) };
+            return { ...updated, pace: computePace(updated, nowMs) };
           }
           return win;
         }),
@@ -195,7 +190,11 @@ function tickReportCountdowns(report, fetchedAtMs, nowMs) {
  * }} options
  * @returns {Promise<number>}
  */
-export function runWatchLoop(options) {
+export async function runWatchLoop(options) {
+  const [{ computeWindowPace }, { redact }] = await Promise.all([
+    import("../src/model.js"),
+    import("../src/http.js"),
+  ]);
   const intervalMs = Math.min(MAX_TIMER_MS, Math.max(10, Math.round((options.intervalSec || 30) * 1000)));
   const isTty = options.isTty ?? Boolean(process.stdout.isTTY);
   const stdoutStream = options.stdout ?? process.stdout;
@@ -303,7 +302,7 @@ export function runWatchLoop(options) {
       if (tickMs > 0 && lastSnapshot) {
         countdownTimer = setInterval(() => {
           if (stopped || !lastSnapshot) return;
-          const ticked = tickReportCountdowns(lastSnapshot.report, lastSnapshot.fetchedAtMs, nowFn());
+          const ticked = tickReportCountdowns(lastSnapshot.report, lastSnapshot.fetchedAtMs, nowFn(), computeWindowPace);
           emitFrame(ticked, { cached: lastSnapshot.cached, ageMs: lastSnapshot.ageMs }).catch((error) => {
             if (stopped) return;
             if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
@@ -349,6 +348,7 @@ async function main() {
     return 0;
   }
   if (args.clearCache) {
+    const { clearCache } = await import("../src/cache.js");
     const result = clearCache({});
     out(result.removed ? `cache cleared: ${result.path}` : `no cache at ${result.path}`);
     return 0;
@@ -402,9 +402,12 @@ async function main() {
       process.stdout.write(buildHelp());
       return 2;
     }
-    const { inspectNativeRecords, preSkippedFamilies, runOmarchyCommand } = await import(
-      "../src/cli/commands/omarchy.js"
-    );
+    const [{ inspectNativeRecords, preSkippedFamilies, runOmarchyCommand }, { enabledFamilies }, { loadQuotaReport }] =
+      await Promise.all([
+        import("../src/cli/commands/omarchy.js"),
+        import("../src/families.js"),
+        import("../src/report.js"),
+      ]);
     const inspected = inspectNativeRecords(undefined, { env: process.env });
     const preSkip = preSkippedFamilies(process.env, undefined, { inspected, includeNative: args.all });
     const excludeFamilies = preSkip.size > 0 ? preSkip : undefined;
@@ -422,7 +425,7 @@ async function main() {
         timeoutMs: args.timeoutMs,
         checkIncidents: args.incidents,
         skipHistory: true,
-        collectFn: (opts) => collectQuota({ ...opts, refresh }),
+        refresh,
       });
       collectedReport = report;
       return report;
@@ -439,6 +442,7 @@ async function main() {
     return exitCode;
   }
 
+  const { enabledFamilies, resolveFamilies } = await import("../src/families.js");
   const isRecommend = command === "recommend";
   const familyArgs =
     isRecommend || command === "quota" ? bare.slice(1) : bare.filter((value) => value !== "quota");
@@ -462,6 +466,7 @@ async function main() {
     return 0;
   }
 
+  const { loadQuotaReport } = await import("../src/report.js");
   const requestedFamilies = families.length > 0 ? selected : undefined;
 
   /**
@@ -482,7 +487,8 @@ async function main() {
       timeoutMs: args.timeoutMs,
       checkIncidents: args.incidents,
       noHistory: args.noHistory,
-      collectFn: (opts) => collectQuota({ ...opts, explicit, refresh }),
+      explicit,
+      refresh,
     });
   };
 
@@ -493,7 +499,10 @@ async function main() {
       return 2;
     }
     const { report, cached, ageMs } = await collectCycle();
-    const { recommendProvider, renderRecommendation } = await import("../src/recommend.js");
+    const [{ recommendProvider, renderRecommendation }, { sanitizeReportForExport }] = await Promise.all([
+      import("../src/recommend.js"),
+      import("../src/model.js"),
+    ]);
     const rec = recommendProvider(sanitizeReportForExport(report));
     if (args.json) {
       out(
@@ -549,8 +558,11 @@ async function main() {
    */
   const renderOutput = async (report, meta) => {
     if (args.json) {
+      const [{ sanitizeReportForExport }, { recommendProvider }] = await Promise.all([
+        import("../src/model.js"),
+        import("../src/recommend.js"),
+      ]);
       const sanitized = sanitizeReportForExport(report);
-      const { recommendProvider } = await import("../src/recommend.js");
       const recommended = recommendProvider(sanitized);
       return JSON.stringify(
         { ...sanitized, recommended, cache: { used: meta.cached, ageMs: meta.ageMs } },
@@ -637,10 +649,11 @@ if (isDirectInvocation()) {
   });
   main().then(
     (code) => process.exit(code),
-    (error) => {
+    async (error) => {
       if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
         process.exit(0);
       }
+      const { redact } = await import("../src/http.js");
       err(`piquota failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`);
       process.exit(1);
     },

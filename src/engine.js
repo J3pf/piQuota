@@ -40,15 +40,6 @@ import {
   retryAfterFromError,
 } from "./providers/backoff.js";
 import { errorKind } from "./providers/error-kind.js";
-import { checkIncidentsForFamilies } from "./providers/incidents.js";
-import { fetchQuota as fetchClaude } from "./providers/claude.js";
-import { fetchQuota as fetchCodex } from "./providers/codex.js";
-import { fetchQuota as fetchAntigravity } from "./providers/antigravity.js";
-import { fetchQuota as fetchAntigravityAgy } from "./providers/antigravity-agy.js";
-import { fetchQuota as fetchOpenCodeGo } from "./providers/opencode-go.js";
-import { fetchQuota as fetchCopilot } from "./providers/copilot.js";
-import { fetchQuota as fetchOpenRouter } from "./providers/openrouter.js";
-import { fetchQuota as fetchGithubActions } from "./providers/github-actions.js";
 import { readStatuslineSnapshot } from "./statusline/ingest.js";
 
 import { FAMILIES, enabledFamilies } from "./families.js";
@@ -192,29 +183,46 @@ export async function resolveClaudeCredentialsAsync(input) {
   return planClaudeCredentials({ mode, fromPi, claudeCode, now });
 }
 
-/** @type {Record<string, (credential: any, options?: any) => Promise<import("./model.js").QuotaResult>>} */
-const PROVIDERS = {
-  claude: fetchClaude,
-  codex: fetchCodex,
-  antigravity: fetchAntigravity,
-  "opencode-go": fetchOpenCodeGo,
-  copilot: fetchCopilot,
-  openrouter: fetchOpenRouter,
-  "github-actions": fetchGithubActions,
+/** @type {Record<string, () => Promise<{ fetchQuota: (credential: any, options?: any) => Promise<import("./model.js").QuotaResult> }>>} */
+const PROVIDER_LOADERS = {
+  claude: () => import("./providers/claude.js"),
+  codex: () => import("./providers/codex.js"),
+  antigravity: () => import("./providers/antigravity.js"),
+  "agy-cli": () => import("./providers/antigravity-agy.js"),
+  "opencode-go": () => import("./providers/opencode-go.js"),
+  copilot: () => import("./providers/copilot.js"),
+  openrouter: () => import("./providers/openrouter.js"),
+  "github-actions": () => import("./providers/github-actions.js"),
 };
 
+/** @type {Map<string, Promise<(credential: any, options?: any) => Promise<import("./model.js").QuotaResult>>>} */
+const loadedProviders = new Map();
+
 /**
- * Pick the fetcher for one credential.
- *
- * Antigravity has two sources and only the credential knows which one it is:
- * Pi's OAuth store answers over HTTP, the `agy` CLI answers through its own
- * print mode.
+ * Lazily resolve and cache the fetcher for one credential so single-family or
+ * subset runs avoid parsing unused provider/browser modules.
  *
  * @param {any} credential
- * @returns {(credential: any, options?: any) => Promise<import("./model.js").QuotaResult>}
+ * @returns {Promise<(credential: any, options?: any) => Promise<import("./model.js").QuotaResult>>}
  */
-function providerFor(credential) {
-  return credential.sourceKind === "agy-cli" ? fetchAntigravityAgy : PROVIDERS[credential.family];
+function resolveProviderFetch(credential) {
+  const key = credential.sourceKind === "agy-cli" ? "agy-cli" : credential.family;
+  let pending = loadedProviders.get(key);
+  if (!pending) {
+    const load = PROVIDER_LOADERS[key];
+    if (!load) {
+      return Promise.reject(new Error(`unsupported provider family: ${key}`));
+    }
+    pending = load().then(
+      (mod) => mod.fetchQuota,
+      (error) => {
+        loadedProviders.delete(key);
+        throw error;
+      },
+    );
+    loadedProviders.set(key, pending);
+  }
+  return pending;
 }
 
 /**
@@ -542,7 +550,7 @@ async function executeSingleCredential(family, credential, context) {
       `${family}: the ${expiredTokenName(credential)} expired ${Math.abs(freshness.expiresInMin ?? 0)}m ago; ${refreshHint(credential)}`,
     );
   }
-  const fetchQuota = providerFor(credential);
+  const fetchQuota = await resolveProviderFetch(credential);
   try {
     const result = await fetchQuota(credential, {
       now,
@@ -845,6 +853,7 @@ async function enrichTransientIncidents(providers, { now, env, options }) {
       ? Math.min(options.timeoutMs, 4_000)
       : 4_000;
   try {
+    const { checkIncidentsForFamilies } = await import("./providers/incidents.js");
     const incidents = await checkIncidentsForFamilies(transientFamilies, {
       now,
       env,

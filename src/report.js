@@ -4,45 +4,16 @@
  * Centralizes `collectQuota -> withCache -> warm-cache incident enrichment ->
  * mergeLastGood -> attachHistoryToReport`, plus `readPackageVersion()` and
  * `isWarmHealthyReport()`, so CLI commands and the MCP server never drift.
+ *
+ * Heavy provider, sticky, history, and incident modules are loaded lazily so
+ * warm cache hits avoid parsing the full engine/provider/browser graph.
  */
 
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readPackageVersion } from "./version.js";
 
-import { withCache } from "./cache.js";
-import { collectQuota } from "./engine.js";
-import { attachHistoryToReport } from "./history.js";
-import { errorKind } from "./providers/error-kind.js";
-import { checkIncidentsForFamilies } from "./providers/incidents.js";
-import { mergeLastGood } from "./sticky.js";
-
-const PACKAGE_JSON_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
 const INCIDENT_TIMEOUT_CAP_MS = 4_000;
 
-/** @type {string | null} */
-let cachedPackageVersion = null;
-
-/**
- * Read the package version from `package.json` strictly read-only.
- *
- * @param {string} [fallback]
- * @returns {string}
- */
-export function readPackageVersion(fallback = "0.0.0") {
-  if (cachedPackageVersion !== null) return cachedPackageVersion;
-  try {
-    const raw = readFileSync(PACKAGE_JSON_PATH, { encoding: "utf-8", flag: "r" });
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.version === "string" && parsed.version.trim() !== "") {
-      cachedPackageVersion = parsed.version.trim();
-      return cachedPackageVersion;
-    }
-  } catch {
-    // Fall back when package.json is unreadable.
-  }
-  return fallback;
-}
+export { readPackageVersion };
 
 /**
  * True when a cached report already has only healthy provider entries, so
@@ -79,6 +50,8 @@ export async function enrichCachedTransientIncidents(report, options = {}) {
   const providers = Array.isArray(report?.providers) ? report.providers : null;
   if (!providers || providers.length === 0) return report;
 
+  const { errorKind } = await import("./providers/error-kind.js");
+
   const missingFamilies = new Set();
   for (const provider of providers) {
     if (
@@ -102,6 +75,7 @@ export async function enrichCachedTransientIncidents(report, options = {}) {
   /** @type {Record<string, import("./model.js").ProviderIncident | null>} */
   let incidents = {};
   try {
+    const { checkIncidentsForFamilies } = await import("./providers/incidents.js");
     incidents = await checkIncidentsForFamilies([...missingFamilies], {
       now: options.now,
       env: options.env,
@@ -176,6 +150,8 @@ export async function enrichCachedTransientIncidents(report, options = {}) {
  *   families?: string[],
  *   excludeFamilies?: Set<string>,
  *   requiredFamilies?: string[],
+ *   explicit?: boolean,
+ *   refresh?: boolean,
  *   merge?: boolean,
  *   noCache?: boolean,
  *   force?: boolean,
@@ -189,20 +165,22 @@ export async function enrichCachedTransientIncidents(report, options = {}) {
  *   home?: string,
  *   now?: number,
  *   fetchFn?: typeof fetch,
- *   collectFn?: typeof collectQuota,
+ *   collectFn?: typeof import("./engine.js").collectQuota,
  * }} [options]
  * @returns {Promise<{ report: any, cached: boolean, ageMs: number, restored: string[] }>}
  */
 export async function loadQuotaReport(options = {}) {
   const env = options.env ?? process.env;
-  const collect = options.collectFn ?? collectQuota;
   const force = options.force === true;
   const bypassBackoff = options.bypassBackoff ?? force;
 
-  const load = () =>
-    collect({
+  const load = async () => {
+    const collect = options.collectFn ?? (await import("./engine.js")).collectQuota;
+    return collect({
       families: options.families,
       excludeFamilies: options.excludeFamilies,
+      explicit: options.explicit,
+      refresh: options.refresh,
       timeoutMs: options.timeoutMs,
       force,
       bypassBackoff,
@@ -212,6 +190,7 @@ export async function loadQuotaReport(options = {}) {
       now: options.now,
       fetchFn: options.fetchFn,
     });
+  };
 
   let report;
   let cached = false;
@@ -220,6 +199,7 @@ export async function loadQuotaReport(options = {}) {
   if (options.noCache) {
     report = await load();
   } else {
+    const { withCache } = await import("./cache.js");
     const result = await withCache(
       {
         ttlMs: options.ttlMs,
@@ -252,6 +232,7 @@ export async function loadQuotaReport(options = {}) {
   /** @type {string[]} */
   let restored = [];
   if (!(cached && isWarmHealthyReport(report))) {
+    const { mergeLastGood } = await import("./sticky.js");
     const merged = mergeLastGood(report, { env, home: options.home, now: options.now });
     report = merged.report;
     restored = merged.restored;
@@ -259,6 +240,7 @@ export async function loadQuotaReport(options = {}) {
 
   if (options.noHistory !== true && options.skipHistory !== true) {
     try {
+      const { attachHistoryToReport } = await import("./history.js");
       report = attachHistoryToReport(report, {
         env,
         home: options.home,
