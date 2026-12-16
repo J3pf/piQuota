@@ -1,0 +1,475 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
+
+import {
+  createMcpHandler,
+  createMcpServer,
+  MAX_MCP_LINE_BYTES,
+  MCP_PROTOCOL_VERSION,
+  runMcpServer,
+} from "../src/mcp/server.js";
+
+function makeSampleReport() {
+  return {
+    engine: "pi-quota",
+    schemaVersion: 1,
+    readOnly: true,
+    generatedAt: "2026-12-16T21:00:00.000Z",
+    sources: ["/home/tester/.pi/agent/auth.json"],
+    warnings: ["claude: token for alice@example.com failed with Bearer sk-ant-api03-verysecret99999"],
+    providers: [
+      {
+        family: "claude",
+        label: "Claude (Claude Code CLI)",
+        account: "alice@example.com",
+        plan: "max",
+        ok: true,
+        notConfigured: false,
+        error: null,
+        provenance: "live-api",
+        source: "~/.claude/.credentials.json",
+        sourceKind: "claude-code",
+        primaryWindowId: "5h",
+        updatedAt: "2026-12-16T21:00:00.000Z",
+        expiresInMin: 45,
+        windows: [
+          {
+            id: "5h",
+            label: "5h window",
+            usedPercent: 30,
+            remainingPercent: 70,
+            resetsAt: "2026-12-16T23:00:00.000Z",
+            resetsInSec: 7200,
+            windowSeconds: 5 * 3600,
+            note: "owner bob@secret.org",
+            pace: {
+              elapsedPercent: 30,
+              deltaPercent: 0,
+              status: "on-pace",
+              runsOutInSec: null,
+              lastsUntilReset: true,
+            },
+          },
+        ],
+      },
+      {
+        family: "antigravity",
+        label: "Antigravity (agy CLI)",
+        account: "agy CLI",
+        plan: "pro",
+        ok: true,
+        notConfigured: false,
+        error: null,
+        provenance: "cli-usage",
+        source: "agy CLI",
+        sourceKind: "agy-cli",
+        primaryWindowId: "5h",
+        updatedAt: "2026-12-16T21:00:00.000Z",
+        expiresInMin: null,
+        windows: [
+          {
+            id: "5h",
+            label: "5h window",
+            usedPercent: 6,
+            remainingPercent: 94,
+            resetsAt: "2026-12-16T23:30:00.000Z",
+            resetsInSec: 9000,
+            windowSeconds: 5 * 3600,
+            note: null,
+            pace: {
+              elapsedPercent: 10,
+              deltaPercent: -4,
+              status: "on-pace",
+              runsOutInSec: null,
+              lastsUntilReset: true,
+            },
+          },
+        ],
+      },
+    ],
+    byFamily: {},
+  };
+}
+
+/**
+ * Run an end-to-end stdio session over in-memory `PassThrough` streams.
+ *
+ * @param {string[]} lines
+ * @param {Parameters<typeof runMcpServer>[0]} [serverOptions]
+ */
+async function runStdioSession(lines, serverOptions = {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const err = new PassThrough();
+
+  let outRaw = "";
+  let errRaw = "";
+  output.on("data", (chunk) => {
+    outRaw += chunk.toString("utf-8");
+  });
+  err.on("data", (chunk) => {
+    errRaw += chunk.toString("utf-8");
+  });
+
+  const serverPromise = runMcpServer({
+    input,
+    output,
+    err,
+    handleSignals: false,
+    version: "0.17.0-test",
+    nowFn: () => Date.parse("2026-12-16T21:10:00.000Z"),
+    ...serverOptions,
+  });
+
+  for (const line of lines) {
+    input.write(line);
+  }
+  input.end();
+
+  const exitCode = await serverPromise;
+  const rawLines = outRaw.split("\n").filter((line) => line.length > 0);
+  const frames = rawLines.map((line) => JSON.parse(line));
+  return { exitCode, frames, outRaw, errRaw };
+}
+
+test("mcp: handles initialize, silent notifications/initialized, ping, tools/list, all 4 tools/call, resources/list, resources/read, and EOF shutdown", async () => {
+  const quotaCalls = [];
+  const explainCalls = [];
+  const incidentCalls = [];
+
+  const sampleReport = makeSampleReport();
+  sampleReport.byFamily = {
+    claude: [sampleReport.providers[0]],
+    antigravity: [sampleReport.providers[1]],
+  };
+
+  const requests = [
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }) + "\n",
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n",
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }) + "\n",
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: ["claude", "agy"], force: true, checkIncidents: true } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "recommend_provider", arguments: { checkIncidents: false } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "explain_diagnostics", arguments: { families: ["claude"] } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "check_incidents", arguments: { families: ["claude", "codex"] } },
+    }) + "\n",
+    JSON.stringify({ jsonrpc: "2.0", id: 8, method: "resources/list" }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "resources/read",
+      params: { uri: "piquota://quota/current" },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "resources/read",
+      params: { uri: "piquota://diagnostics" },
+    }) + "\n",
+  ];
+
+  const { exitCode, frames, outRaw, errRaw } = await runStdioSession(requests, {
+    loadQuota: async (args) => {
+      quotaCalls.push(args);
+      return sampleReport;
+    },
+    explain: async (families) => {
+      explainCalls.push(families);
+      return {
+        stores: [{ path: "~/.pi/agent/auth.json", exists: true, isFile: true, sizeBytes: 512 }],
+        credentials: { claude: 1, codex: 0 },
+        families,
+        warnings: ["checked account admin@corp.example with ghp_secret1234567890"],
+      };
+    },
+    checkIncidents: async (families) => {
+      incidentCalls.push(families);
+      return {
+        claude: { indicator: "minor", description: "Elevated latency for ops@anthropic.example" },
+        codex: null,
+      };
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(errRaw, "");
+
+  // Exactly 10 responses (notification MUST produce zero response frames)
+  assert.equal(frames.length, 10);
+  assert.deepEqual(
+    frames.map((f) => f.id),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  );
+
+  // 1. initialize
+  assert.equal(frames[0].result.protocolVersion, MCP_PROTOCOL_VERSION);
+  assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
+  assert.deepEqual(frames[0].result.capabilities, { tools: {}, resources: {} });
+  assert.deepEqual(frames[0].result.serverInfo, { name: "piquota", version: "0.17.0-test" });
+
+  // 2. ping
+  assert.deepEqual(frames[1].result, {});
+
+  // 3. tools/list
+  const toolNames = frames[2].result.tools.map((t) => t.name);
+  assert.deepEqual(toolNames, [
+    "get_quota",
+    "recommend_provider",
+    "explain_diagnostics",
+    "check_incidents",
+  ]);
+  const getQuotaSchema = frames[2].result.tools[0].inputSchema;
+  assert.equal(getQuotaSchema.type, "object");
+  assert.deepEqual(Object.keys(getQuotaSchema.properties).sort(), ["checkIncidents", "families", "force"]);
+
+  // 4. tools/call -> get_quota
+  assert.equal(frames[3].result.isError, false);
+  assert.deepEqual(quotaCalls[0], {
+    families: ["claude", "antigravity"],
+    force: true,
+    checkIncidents: true,
+  });
+  const quotaPayload = JSON.parse(frames[3].result.content[0].text);
+  assert.deepEqual(frames[3].result.structuredContent, quotaPayload);
+  assert.equal(quotaPayload.providers[0].account, "<email>");
+  assert.equal(quotaPayload.providers[0].windows[0].note, "owner <email>");
+
+  // 5. tools/call -> recommend_provider
+  assert.equal(frames[4].result.isError, false);
+  const recPayload = frames[4].result.structuredContent;
+  assert.equal(recPayload.best.family, "antigravity");
+  assert.equal(recPayload.best.score, 94);
+  assert.equal(recPayload.summary, "Use Antigravity (agy CLI) — 94% left, on pace");
+
+  // 6. tools/call -> explain_diagnostics
+  assert.equal(frames[5].result.isError, false);
+  assert.deepEqual(explainCalls[0], ["claude"]);
+  const diagPayload = frames[5].result.structuredContent;
+  assert.equal(diagPayload.credentials.claude, 1);
+  assert.match(diagPayload.warnings[0], /<email>/);
+  assert.match(diagPayload.warnings[0], /ghp_<redacted>/);
+
+  // 7. tools/call -> check_incidents
+  assert.equal(frames[6].result.isError, false);
+  assert.deepEqual(incidentCalls[0], ["claude", "codex"]);
+  const incPayload = frames[6].result.structuredContent;
+  assert.equal(incPayload.checkedAt, "2026-12-16T21:10:00.000Z");
+  assert.equal(incPayload.incidents.claude.indicator, "minor");
+  assert.equal(incPayload.incidents.claude.description, "Elevated latency for <email>");
+  assert.equal(incPayload.incidents.codex, null);
+
+  // 8. resources/list
+  assert.deepEqual(
+    frames[7].result.resources.map((r) => ({ uri: r.uri, mimeType: r.mimeType })),
+    [
+      { uri: "piquota://quota/current", mimeType: "application/json" },
+      { uri: "piquota://diagnostics", mimeType: "application/json" },
+    ],
+  );
+
+  // 9. resources/read -> piquota://quota/current
+  assert.equal(frames[8].result.contents.length, 1);
+  assert.equal(frames[8].result.contents[0].uri, "piquota://quota/current");
+  assert.equal(frames[8].result.contents[0].mimeType, "application/json");
+  const quotaResource = JSON.parse(frames[8].result.contents[0].text);
+  assert.equal(quotaResource.providers[0].account, "<email>");
+
+  // 10. resources/read -> piquota://diagnostics
+  assert.equal(frames[9].result.contents.length, 1);
+  assert.equal(frames[9].result.contents[0].uri, "piquota://diagnostics");
+  assert.equal(frames[9].result.contents[0].mimeType, "application/json");
+  const diagResource = JSON.parse(frames[9].result.contents[0].text);
+  assert.ok(diagResource.stores.length === 1);
+
+  // Strict zero-secret / zero-email redaction verification across the ENTIRE stdout wire output
+  assert.ok(!outRaw.includes("alice@example.com"));
+  assert.ok(!outRaw.includes("bob@secret.org"));
+  assert.ok(!outRaw.includes("admin@corp.example"));
+  assert.ok(!outRaw.includes("ops@anthropic.example"));
+  assert.ok(!outRaw.includes("verysecret99999"));
+  assert.ok(!outRaw.includes("ghp_secret1234567890"));
+});
+
+test("mcp: returns exact JSON-RPC error codes for invalid JSON, invalid request, unknown method, invalid params/tool/URI, and survives runtime tool errors", async () => {
+  const requests = [
+    "{not valid json\n",
+    JSON.stringify([1, 2, 3]) + "\n",
+    JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" }) + "\n",
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "unknown/method" }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "delete_everything", arguments: {} },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: "claude" } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: ["not-a-real-family"] } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { force: "yes" } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "resources/read",
+      params: { uri: "piquota://secret/tokens" },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: {} },
+    }) + "\n",
+    JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }) + "\n",
+  ];
+
+  const { exitCode, frames, outRaw, errRaw } = await runStdioSession(requests, {
+    loadQuota: async () => {
+      throw new Error("upstream failed for leaked@user.com Bearer ya29.supersecrettoken12345");
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(frames.length, 11);
+
+  // Parse error (-32700)
+  assert.equal(frames[0].id, null);
+  assert.equal(frames[0].error.code, -32700);
+
+  // Invalid Request (-32600) for array and bad jsonrpc version
+  assert.equal(frames[1].id, null);
+  assert.equal(frames[1].error.code, -32600);
+  assert.equal(frames[2].id, 1);
+  assert.equal(frames[2].error.code, -32600);
+
+  // Method not found (-32601)
+  assert.equal(frames[3].id, 2);
+  assert.equal(frames[3].error.code, -32601);
+
+  // Invalid params (-32602): unknown tool, non-array families, unknown family, non-boolean force, unknown URI
+  for (const idx of [4, 5, 6, 7, 8]) {
+    assert.equal(frames[idx].error.code, -32602);
+  }
+
+  // Runtime tool failure becomes MCP tool isError: true without crashing the server
+  assert.equal(frames[9].id, 8);
+  assert.equal(frames[9].result.isError, true);
+  assert.match(frames[9].result.structuredContent.error, /<email>/);
+  assert.match(frames[9].result.structuredContent.error, /Bearer <redacted>/);
+  assert.ok(!outRaw.includes("leaked@user.com"));
+  assert.ok(!outRaw.includes("supersecrettoken12345"));
+
+  // Diagnostics went strictly to stderr (and were also redacted)
+  assert.match(errRaw, /piquota mcp tool "get_quota" failed/);
+  assert.ok(!errRaw.includes("leaked@user.com"));
+  assert.ok(!errRaw.includes("supersecrettoken12345"));
+
+  // Server stayed alive and served the next request
+  assert.equal(frames[10].id, 9);
+  assert.deepEqual(frames[10].result, {});
+});
+
+test("mcp: enforces the 256 KB max line buffer guard, emits -32700, discards safely, and continues serving", async () => {
+  assert.equal(MAX_MCP_LINE_BYTES, 256 * 1024);
+
+  // Build a >256 KB payload split across multiple chunks with no newline until the end
+  const chunkA = "x".repeat(100 * 1024);
+  const chunkB = "y".repeat(100 * 1024);
+  const chunkC = "z".repeat(100 * 1024);
+  const validAfterOversized = JSON.stringify({ jsonrpc: "2.0", id: 42, method: "ping" }) + "\n";
+
+  const { exitCode, frames } = await runStdioSession([
+    `{"jsonrpc":"2.0","id":1,"method":"ping","padding":"${chunkA}`,
+    chunkB,
+    `${chunkC}"}\n${validAfterOversized}`,
+  ]);
+
+  assert.equal(exitCode, 0);
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].id, null);
+  assert.equal(frames[0].error.code, -32700);
+  assert.match(frames[0].error.message, /262144 byte limit/);
+
+  assert.equal(frames[1].id, 42);
+  assert.deepEqual(frames[1].result, {});
+});
+
+test("mcp: handles CRLF framing, final line without trailing newline, default package version, default check_incidents families, and resource read failures", async () => {
+  let checkedFamilies = null;
+  const { exitCode, frames, errRaw } = await runStdioSession(
+    [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) + "\r\n",
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "check_incidents", arguments: {} } }) + "\r\n",
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "piquota://quota/current" } }) + "\r\n",
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
+    ],
+    {
+      version: undefined,
+      loadQuota: async () => {
+        throw new Error("disk error for owner@example.com");
+      },
+      checkIncidents: async (families) => {
+        checkedFamilies = families;
+        return Object.fromEntries(families.map((fam) => [fam, null]));
+      },
+    },
+  );
+
+  assert.equal(exitCode, 0);
+  assert.equal(frames.length, 4);
+  assert.match(frames[0].result.serverInfo.version, /^\d+\.\d+\.\d+/);
+  assert.deepEqual(checkedFamilies, ["claude", "codex", "copilot", "github-actions"]);
+  assert.equal(frames[1].result.isError, false);
+  assert.equal(frames[2].error.code, -32603);
+  assert.ok(!frames[2].error.message.includes("owner@example.com"));
+  assert.match(errRaw, /piquota mcp method "resources\/read" failed/);
+  assert.equal(frames[3].id, 4);
+  assert.deepEqual(frames[3].result, {});
+});
+
+test("mcp: supports createMcpHandler directly and createMcpServer wrapper", async () => {
+  const handler = createMcpHandler({ version: "0.17.0-direct" });
+  const initRes = await handler({ jsonrpc: "2.0", id: "abc", method: "initialize" });
+  assert.equal(initRes?.id, "abc");
+  assert.equal(initRes?.result.serverInfo.version, "0.17.0-direct");
+
+  const notifRes = await handler.handleMessage({ jsonrpc: "2.0", method: "notifications/cancelled" });
+  assert.equal(notifRes, null);
+
+  const server = createMcpServer({ version: "0.17.0-srv" });
+  assert.equal(server.protocolVersion, MCP_PROTOCOL_VERSION);
+  const pingRes = await server.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" }));
+  assert.deepEqual(pingRes, { jsonrpc: "2.0", id: 7, result: {} });
+});
