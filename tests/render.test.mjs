@@ -9,6 +9,7 @@ import test from "node:test";
 import { bar, plainPalette, ringGlyph, thresholdKey } from "../src/render/theme.js";
 import {
   headlineWindow,
+  isHotPace,
   renderBoxWidget,
   renderProviderLines,
   renderCompact,
@@ -16,7 +17,17 @@ import {
   renderStatusLine,
   visibleLength,
 } from "../src/render/panel.js";
-import { buildWindow, clampPercent, humanDuration, humanReset, parseReset } from "../src/model.js";
+import {
+  buildWindow,
+  clampPercent,
+  computeWindowPace,
+  humanDuration,
+  humanReset,
+  inferWindowSeconds,
+  parseReset,
+  sanitizeQuotaResultForExport,
+  selectPrimaryWindow,
+} from "../src/model.js";
 
 /** @param {Partial<import("../src/model.js").QuotaWindow>} overrides */
 function windowFixture(overrides = {}) {
@@ -562,5 +573,147 @@ test("renderBoxWidget disambiguates Agy Pi label when both agy-cli and pi Antigr
   assert.match(box, /│ Agy:\s+.*18%/);
   assert.match(box, /│ Agy C\/G:\s+.*0%/);
   assert.match(box, /│ Agy Pi:\s+.*0%/);
+});
+
+test("computeWindowPace and inferWindowSeconds cover deficit, reserve, on-pace, exhaustion, noise guard, and clock skew", () => {
+  assert.equal(inferWindowSeconds({ id: "5h", label: "5h window", windowSeconds: null }), 18_000);
+  assert.equal(inferWindowSeconds({ id: "weekly", label: "Weekly window", windowSeconds: null }), 604_800);
+  assert.equal(inferWindowSeconds({ id: "monthly", label: "Monthly window", windowSeconds: null }), 2_592_000);
+  assert.equal(inferWindowSeconds({ id: "daily", label: "Daily window", windowSeconds: null }), 86_400);
+  assert.equal(inferWindowSeconds({ id: "custom", label: "Custom", windowSeconds: 3600 }), 3600);
+  assert.equal(inferWindowSeconds({ id: "credits", label: "Credits", windowSeconds: null }), null);
+
+  // Deficit: 1h elapsed out of 5h (20%), 55% used (+35% ahead) -> runs out in ~2945s (~49m)
+  const hot = buildWindow({
+    id: "5h",
+    label: "5h window",
+    usedPercent: 55,
+    resetsInSec: 4 * 3600,
+    windowSeconds: 5 * 3600,
+    now: 1_800_000_000_000,
+  });
+  assert.deepEqual(hot.pace, {
+    elapsedPercent: 20,
+    deltaPercent: 35,
+    status: "deficit",
+    runsOutInSec: 2945,
+    lastsUntilReset: false,
+  });
+  assert.equal(isHotPace(hot, hot.usedPercent), true);
+
+  // Reserve: 4h elapsed (80%), 20% used (-60%) -> lasts until reset
+  const slow = computeWindowPace({ id: "5h", label: "5h", usedPercent: 20, resetsInSec: 3600, windowSeconds: 18_000 });
+  assert.deepEqual(slow, {
+    elapsedPercent: 80,
+    deltaPercent: -60,
+    status: "reserve",
+    runsOutInSec: null,
+    lastsUntilReset: true,
+  });
+
+  // On-pace: 50% elapsed, 52% used (+2%) -> on-pace
+  const steady = computeWindowPace({ id: "5h", label: "5h", usedPercent: 52, resetsInSec: 9000, windowSeconds: 18_000 });
+  assert.equal(steady?.status, "on-pace");
+  assert.equal(steady?.deltaPercent, 2);
+
+  // Exhausted (100% used)
+  const exhausted = computeWindowPace({ id: "5h", label: "5h", usedPercent: 100, resetsInSec: 3600, windowSeconds: 18_000 });
+  assert.equal(exhausted?.lastsUntilReset, false);
+  assert.equal(exhausted?.runsOutInSec, 0);
+
+  // Early-window noise guards: elapsedPercent < 5 or usedPercent < 5 suppress runsOutInSec
+  const earlyTime = computeWindowPace({ id: "5h", label: "5h", usedPercent: 12, resetsInSec: 17_600, windowSeconds: 18_000 });
+  assert.equal(earlyTime?.lastsUntilReset, true);
+  assert.equal(earlyTime?.runsOutInSec, null);
+
+  const lowUsage = computeWindowPace({ id: "5h", label: "5h", usedPercent: 4, resetsInSec: 9000, windowSeconds: 18_000 });
+  assert.equal(lowUsage?.lastsUntilReset, true);
+  assert.equal(lowUsage?.runsOutInSec, null);
+
+  // Small clock skew (<= 60s) tolerated; large skew (> 60s) or missing data returns null
+  const slightSkew = computeWindowPace({ id: "5h", label: "5h", usedPercent: 10, resetsInSec: 18_045, windowSeconds: 18_000 });
+  assert.ok(slightSkew !== null);
+  assert.equal(slightSkew.elapsedPercent, 0);
+  assert.equal(computeWindowPace({ id: "5h", label: "5h", usedPercent: 10, resetsInSec: 18_061, windowSeconds: 18_000 }), null);
+  assert.equal(computeWindowPace({ id: "5h", label: "5h", usedPercent: null, resetsInSec: 3600, windowSeconds: 18_000 }), null);
+  assert.equal(computeWindowPace({ id: "credits", label: "Credits", usedPercent: 50, resetsInSec: 3600, windowSeconds: null }), null);
+});
+
+test("panel renders pace ETA cue, sticky-cache stale badge, and degraded providerIncident while preserving uniform width", () => {
+  const plainPaint = (_key, text) => text;
+  const hotWin = buildWindow({
+    id: "5h",
+    label: "5h window",
+    usedPercent: 55,
+    resetsInSec: 4 * 3600,
+    windowSeconds: 5 * 3600,
+    now: 1_800_000_000_000,
+  });
+  const stickyProvider = providerFixture({
+    provenance: "sticky-cache",
+    staleAgeSec: 720,
+    windows: [hotWin],
+  });
+  const incidentProvider = providerFixture({
+    family: "claude",
+    label: "Claude (Pi)",
+    ok: false,
+    windows: [],
+    error: "Claude usage request failed: HTTP 503",
+    providerIncident: { indicator: "major", description: "Elevated errors on Claude API" },
+  });
+
+  const stickyLines = renderProviderLines(stickyProvider, plainPaint, 100).join("\n");
+  assert.match(stickyLines, /stale 12m/);
+  assert.match(stickyLines, /runs out in 49m/);
+
+  const incidentLines = renderProviderLines(incidentProvider, plainPaint, 100).join("\n");
+  assert.match(incidentLines, /status \(major\): Elevated errors on Claude API/);
+
+  const panel = renderPanel([stickyProvider, incidentProvider], plainPaint, {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    maxWidth: 80,
+  });
+  const widths = new Set(panel.map(visibleLength));
+  assert.equal(widths.size, 1, "panel must maintain uniform width with pace ETA, stale badge, and incident details");
+});
+
+test("sanitizeQuotaResultForExport preserves provenance, staleAgeSec, spend, extraUsage, and redacts providerIncident", () => {
+  const result = providerFixture({
+    account: "alice@example.com",
+    provenance: "sticky-cache",
+    staleAgeSec: 180,
+    spend: { amount: 12.5, cap: 50, currency: "USD" },
+    extraUsage: { used: 12.5, limit: 50, currency: "USD", utilization: 25 },
+    providerIncident: { indicator: "minor", description: "Contact ops@example.com for token sk-ant-oat01-secret123" },
+  });
+  const sanitized = sanitizeQuotaResultForExport(result);
+  assert.equal(sanitized.account, "<email>");
+  assert.equal(sanitized.provenance, "sticky-cache");
+  assert.equal(sanitized.staleAgeSec, 180);
+  assert.deepEqual(sanitized.spend, { amount: 12.5, cap: 50, currency: "USD" });
+  assert.deepEqual(sanitized.extraUsage, { used: 12.5, limit: 50, currency: "USD", utilization: 25 });
+  assert.equal(sanitized.providerIncident?.description.includes("ops@example.com"), false);
+  assert.equal(sanitized.providerIncident?.description.includes("secret123"), false);
+});
+
+test("selectPrimaryWindow and renderBoxWidget keep primary 5h/weekly selection unaffected by auxiliary windows", () => {
+  const plainPaint = (_key, text) => text;
+  const windows = [
+    windowFixture({ id: "5h", label: "5h window", usedPercent: 15, remainingPercent: 85, windowSeconds: 18_000 }),
+    windowFixture({ id: "weekly", label: "Weekly window", usedPercent: 20, remainingPercent: 80, windowSeconds: 604_800 }),
+    windowFixture({ id: "code-review", label: "Code review", usedPercent: 90, remainingPercent: 10, windowSeconds: 18_000 }),
+    windowFixture({ id: "extra-spark-5h", label: "Spark · 5h", usedPercent: 95, remainingPercent: 5, windowSeconds: 18_000 }),
+  ];
+  assert.equal(selectPrimaryWindow(windows)?.id, "5h");
+
+  const weeklyOnly = [
+    windowFixture({ id: "weekly", label: "Weekly window", usedPercent: 20, remainingPercent: 80, windowSeconds: 604_800 }),
+    windowFixture({ id: "weekly-opus", label: "Opus · weekly", usedPercent: 95, remainingPercent: 5, windowSeconds: 604_800 }),
+    windowFixture({ id: "extra-spark-5h", label: "Spark · 5h", usedPercent: 90, remainingPercent: 10, windowSeconds: 18_000 }),
+  ];
+  assert.equal(selectPrimaryWindow(weeklyOnly)?.id, "weekly");
+  const box = renderBoxWidget([providerFixture({ family: "claude", windows: weeklyOnly })], plainPaint, 0).join("\n");
+  assert.match(box, /Claude:\s+.*20%\s+7d/);
 });
 

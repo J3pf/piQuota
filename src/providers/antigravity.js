@@ -473,6 +473,7 @@ export async function fetchQuota(credential, options = {}) {
       windows,
       error: null,
       ok: true,
+      provenance: "live-api",
       updatedAt: new Date(now).toISOString(),
     };
   }

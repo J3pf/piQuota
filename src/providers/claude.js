@@ -22,6 +22,8 @@ import { degradedResult, buildWindow, clampPercent, displayIdentity, finiteNumbe
 import { requestJson } from "../http.js";
 
 const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+const FIVE_HOURS_SEC = 5 * 3600;
+const SEVEN_DAYS_SEC = 7 * 86_400;
 
 /**
  * @param {unknown} value
@@ -39,9 +41,10 @@ function record(value) {
  * @param {string} label
  * @param {string | null} note
  * @param {number} now
+ * @param {number | null} [windowSeconds]
  * @returns {import("../model.js").QuotaWindow | null}
  */
-function windowFromObject(window, id, label, note, now) {
+function windowFromObject(window, id, label, note, now, windowSeconds = null) {
   const used = clampPercent(window.utilization ?? window.percent ?? window.used_percent);
   if (used === null) return null;
   const resets = parseReset(window.resets_at, now);
@@ -50,6 +53,7 @@ function windowFromObject(window, id, label, note, now) {
     label,
     usedPercent: used,
     resetsAt: resets.resetsAt,
+    windowSeconds,
     note,
     now,
   });
@@ -84,11 +88,60 @@ function windowFromLimits(limits, id, now, extraNote = null) {
       label: id === "5h" ? "5h window" : "Weekly window",
       usedPercent: used,
       resetsAt: resets.resetsAt,
+      windowSeconds: id === "5h" ? FIVE_HOURS_SEC : SEVEN_DAYS_SEC,
       note,
       now,
     });
   }
   return null;
+}
+
+/**
+ * Parse and format the extra-usage (overage) payload using the provider's own
+ * decimal scale, so 2908 credits with decimal_places=2 reads as "29.08 USD"
+ * (or "29.08/50.00 USD (58%)" when a monthly limit or utilization is present).
+ *
+ * @param {Record<string, unknown>} extra
+ * @returns {{
+ *   note: string,
+ *   spend: import("../model.js").QuotaSpend,
+ *   extraUsage: import("../model.js").QuotaExtraUsage,
+ * } | null}
+ */
+function parseExtraUsage(extra) {
+  if (extra.is_enabled !== true) return null;
+  const credits = finiteNumber(extra.used_credits);
+  if (credits === null) return null;
+  const rawDecimals = finiteNumber(extra.decimal_places);
+  const decimals =
+    rawDecimals !== null && Number.isInteger(rawDecimals) && rawDecimals >= 0 && rawDecimals <= 20
+      ? rawDecimals
+      : null;
+  const scale = decimals === null ? 1 : Math.pow(10, decimals);
+  const usedRaw = credits / scale;
+  const rawLimit = finiteNumber(extra.monthly_limit);
+  const limitRaw = rawLimit !== null && rawLimit >= 0 ? rawLimit / scale : null;
+  const currency = stringValue(extra.currency);
+  const explicitUtil = clampPercent(extra.utilization);
+  const rawUtilization =
+    explicitUtil ?? (limitRaw !== null && limitRaw > 0 ? clampPercent((usedRaw / limitRaw) * 100) : null);
+  const utilization = rawUtilization !== null ? Math.round(rawUtilization * 100) / 100 : null;
+
+  const digits = decimals ?? 0;
+  const used = Number(usedRaw.toFixed(digits));
+  const limit = limitRaw !== null ? Number(limitRaw.toFixed(digits)) : null;
+  const amountPart = limitRaw !== null ? `${usedRaw.toFixed(digits)}/${limitRaw.toFixed(digits)}` : usedRaw.toFixed(digits);
+  const currencyPart = currency ? ` ${currency}` : "";
+  const pctPart =
+    utilization !== null && (limitRaw !== null || explicitUtil !== null)
+      ? ` (${Math.round(utilization)}%)`
+      : "";
+
+  return {
+    note: `extra usage ${amountPart}${currencyPart}${pctPart}`,
+    spend: { amount: used, cap: limit, currency: currency ?? "USD" },
+    extraUsage: { used, limit, currency, utilization },
+  };
 }
 
 /**
@@ -99,17 +152,7 @@ function windowFromLimits(limits, id, now, extraNote = null) {
  * @returns {string | null}
  */
 function formatOverage(extra) {
-  if (extra.is_enabled !== true) return null;
-  const credits = finiteNumber(extra.used_credits);
-  if (credits === null) return null;
-  const rawDecimals = finiteNumber(extra.decimal_places);
-  const decimals =
-    rawDecimals !== null && Number.isInteger(rawDecimals) && rawDecimals >= 0 && rawDecimals <= 20
-      ? rawDecimals
-      : null;
-  const amount = decimals === null ? credits : credits / Math.pow(10, decimals);
-  const currency = stringValue(extra.currency);
-  return `extra usage ${amount.toFixed(decimals ?? 0)}${currency ? ` ${currency}` : ""}`;
+  return parseExtraUsage(extra)?.note ?? null;
 }
 
 /**
@@ -162,14 +205,15 @@ export async function fetchQuota(credential, options = {}) {
 
   const body = record(response.body) ?? {};
   const extra = record(body.extra_usage);
-  const overageNote = extra ? formatOverage(extra) : null;
+  const parsedExtra = extra ? parseExtraUsage(extra) : null;
+  const overageNote = parsedExtra?.note ?? (extra ? formatOverage(extra) : null);
 
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
   const fiveHour = record(body.five_hour);
   const sevenDay = record(body.seven_day);
-  const fromFiveHour = fiveHour ? windowFromObject(fiveHour, "5h", "5h window", null, now) : null;
-  const fromSevenDay = sevenDay ? windowFromObject(sevenDay, "weekly", "Weekly window", overageNote, now) : null;
+  const fromFiveHour = fiveHour ? windowFromObject(fiveHour, "5h", "5h window", null, now, FIVE_HOURS_SEC) : null;
+  const fromSevenDay = sevenDay ? windowFromObject(sevenDay, "weekly", "Weekly window", overageNote, now, SEVEN_DAYS_SEC) : null;
   if (fromFiveHour) windows.push(fromFiveHour);
   if (fromSevenDay) windows.push(fromSevenDay);
   if (!fromFiveHour) {
@@ -179,6 +223,17 @@ export async function fetchQuota(credential, options = {}) {
   if (!fromSevenDay) {
     const fallback = windowFromLimits(body.limits, "weekly", now, overageNote);
     if (fallback) windows.push(fallback);
+  }
+
+  for (const [key, id, label] of [
+    ["seven_day_opus", "weekly-opus", "Opus · weekly"],
+    ["seven_day_sonnet", "weekly-sonnet", "Sonnet · weekly"],
+    ["seven_day_oauth_apps", "weekly-oauth", "OAuth · weekly"],
+  ]) {
+    const raw = record(body[key]);
+    if (!raw) continue;
+    const win = windowFromObject(raw, id, label, null, now, SEVEN_DAYS_SEC);
+    if (win) windows.push(win);
   }
 
   if (windows.length === 0) {
@@ -197,6 +252,8 @@ export async function fetchQuota(credential, options = {}) {
     windows,
     error: null,
     ok: true,
+    provenance: "live-api",
+    ...(parsedExtra ? { spend: parsedExtra.spend, extraUsage: parsedExtra.extraUsage } : {}),
     updatedAt: new Date(now).toISOString(),
   };
 }

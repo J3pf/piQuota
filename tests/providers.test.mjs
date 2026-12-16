@@ -1030,6 +1030,150 @@ test("codex & copilot (L-L1): codex skips reset_at:0; copilot rounds fractional 
     },
   );
   assert.equal(copilotRes.ok, true);
+  assert.equal(copilotRes.provenance, "live-api");
   assert.equal(copilotRes.windows[0].note, "0.3/300 requests");
   assert.equal(copilotRes.windows[0].resetsAt, "2030-02-01T15:30:00.000Z");
+});
+
+test("claude (S1): stamps live-api provenance, windowSeconds/pace, per-model weekly windows, and enriched extra_usage spend", async () => {
+  const credential = normalizeCredential("anthropic", { type: "oauth", access: "sk-ant-oat01-FAKE" }, "/tmp/auth.json");
+  assert.ok(credential);
+
+  const result = await fetchClaude(credential, {
+    now: NOW,
+    fetchFn: async () =>
+      jsonResponse({
+        five_hour: { utilization: 55, resets_at: new Date(NOW + 4 * 3600 * 1000).toISOString() },
+        seven_day: { utilization: 30, resets_at: new Date(NOW + 5 * 86_400 * 1000).toISOString() },
+        seven_day_opus: { utilization: 42, resets_at: new Date(NOW + 5 * 86_400 * 1000).toISOString() },
+        seven_day_sonnet: { utilization: 18, resets_at: new Date(NOW + 5 * 86_400 * 1000).toISOString() },
+        seven_day_oauth_apps: { utilization: 5, resets_at: new Date(NOW + 5 * 86_400 * 1000).toISOString() },
+        extra_usage: {
+          is_enabled: true,
+          used_credits: 2908,
+          monthly_limit: 5000,
+          decimal_places: 2,
+          currency: "USD",
+        },
+      }),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.provenance, "live-api");
+  assert.deepEqual(
+    result.windows.map((w) => [w.id, w.label, w.windowSeconds]),
+    [
+      ["5h", "5h window", 18_000],
+      ["weekly", "Weekly window", 604_800],
+      ["weekly-opus", "Opus · weekly", 604_800],
+      ["weekly-sonnet", "Sonnet · weekly", 604_800],
+      ["weekly-oauth", "OAuth · weekly", 604_800],
+    ],
+  );
+  assert.equal(result.windows[0].pace?.status, "deficit");
+  assert.equal(result.windows[0].pace?.lastsUntilReset, false);
+  assert.equal(result.windows[1].note, "extra usage 29.08/50.00 USD (58%)");
+  assert.deepEqual(result.spend, { amount: 29.08, cap: 50, currency: "USD" });
+  assert.deepEqual(result.extraUsage, { used: 29.08, limit: 50, currency: "USD", utilization: 58.16 });
+});
+
+test("codex (S1): stamps live-api provenance and parses code_review_rate_limit and additional_rate_limits", async () => {
+  const credential = normalizeCredential("openai-codex", { type: "oauth", access: "a.b.c", refresh: "rt.1.fake" }, "/tmp/auth.json");
+  assert.ok(credential);
+
+  const result = await fetchCodex(credential, {
+    now: NOW,
+    fetchFn: async () =>
+      jsonResponse({
+        plan_type: "pro",
+        rate_limit: {
+          primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_after_seconds: 10_800 },
+          secondary_window: { used_percent: 12, limit_window_seconds: 604_800, reset_after_seconds: 400_000 },
+        },
+        code_review_rate_limit: {
+          primary_window: { used_percent: 65, limit_window_seconds: 604_800, reset_after_seconds: 300_000 },
+        },
+        additional_rate_limits: [
+          {
+            limit_name: "GPT-5.3-Codex-Spark",
+            rate_limit: {
+              primary_window: { used_percent: 80, limit_window_seconds: 18_000, reset_after_seconds: 7200 },
+              secondary_window: { used_percent: 45, limit_window_seconds: 604_800, reset_after_seconds: 250_000 },
+            },
+          },
+        ],
+      }),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.provenance, "live-api");
+  assert.deepEqual(
+    result.windows.map((w) => [w.id, w.label]),
+    [
+      ["5h", "5h window"],
+      ["weekly", "Weekly window"],
+      ["code-review", "Code review"],
+      ["extra-gpt-5-3-codex-spark-5h", "GPT-5.3-Codex-Spark · 5h"],
+      ["extra-gpt-5-3-codex-spark-weekly", "GPT-5.3-Codex-Spark · weekly"],
+    ],
+  );
+  assert.equal(result.windows[2].usedPercent, 65);
+  assert.equal(result.windows[3].usedPercent, 80);
+});
+
+test("providers (S1): antigravity, openrouter, and opencode-go stamp provenance and openrouter exposes structured spend", async () => {
+  const agyCred = normalizeCredential("antigravity", {
+    type: "oauth",
+    access: "ya29.FAKE",
+    refresh: "1//FAKE",
+    projectId: "fixture-project",
+  }, "/tmp/auth.json");
+  assert.ok(agyCred);
+  const agyRes = await fetchAntigravity(agyCred, {
+    now: NOW,
+    refresh: false,
+    fetchFn: async () => jsonResponse(antigravityUsageBody()),
+  });
+  assert.equal(agyRes.ok, true);
+  assert.equal(agyRes.provenance, "live-api");
+
+  const orCred = {
+    provider: "openrouter",
+    family: "openrouter",
+    label: "OpenRouter (Pi)",
+    source: "/tmp/auth.json",
+    identity: "or-user",
+    key: "sk-or-v1-SPEND_TEST_KEY",
+    kind: "api_key",
+  };
+  const orLimited = await fetchOpenRouter(orCred, {
+    now: NOW,
+    fetchFn: async () => jsonResponse({ data: { label: "prod", limit: 25, limit_remaining: 18.5, is_free_tier: false } }),
+  });
+  assert.equal(orLimited.ok, true);
+  assert.equal(orLimited.provenance, "live-api");
+  assert.deepEqual(orLimited.spend, { amount: 6.5, cap: 25, currency: "USD" });
+
+  const orUncapped = await fetchOpenRouter(orCred, {
+    now: NOW,
+    fetchFn: async (url) => {
+      if (String(url).endsWith("/credits")) return jsonResponse({}, { status: 403 });
+      return jsonResponse({ data: { limit: null, usage_monthly: 14.25, is_free_tier: false } });
+    },
+  });
+  assert.equal(orUncapped.ok, true);
+  assert.equal(orUncapped.provenance, "live-api");
+  assert.deepEqual(orUncapped.spend, { amount: 14.25, cap: null, currency: "USD" });
+
+  const ocCred = normalizeCredential("opencode-go", { type: "api_key", key: "sk-FAKE-zen" }, "/tmp/auth.json");
+  assert.ok(ocCred);
+  const ocRes = await fetchOpenCodeGo(ocCred, {
+    now: NOW,
+    env: {},
+    stores: [],
+    allowBrowser: false,
+    fetchFn: async () => jsonResponse({ usage: { rolling: { usagePercent: 10, resetInSec: 7200 } } }),
+  });
+  assert.equal(ocRes.ok, true);
+  assert.equal(ocRes.provenance, "live-api");
 });

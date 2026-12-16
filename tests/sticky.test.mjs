@@ -102,6 +102,8 @@ test("a throttled family keeps showing its last known real values", () => {
   );
   assert.deepEqual(second.restored, ["claude"]);
   assert.equal(second.report.providers[0].ok, true, "the card must not go blank");
+  assert.equal(second.report.providers[0].provenance, "sticky-cache");
+  assert.equal(second.report.providers[0].staleAgeSec, 12 * 60);
   assert.equal(second.report.providers[0].windows.length, 2);
   assert.match(second.report.providers[0].note ?? "", /last known values, 12 min old/);
   assert.match(second.report.warnings.join(" "), /showing the last known values \(12 min old\)/);
@@ -459,6 +461,61 @@ test("mergeLastGood refuses cross-store snapshot restore and preserves fresh unm
     assert.equal(restoredCc.report.providers[0].ok, true);
     assert.equal(restoredCc.report.providers[0].sourceKind, "claude-code");
     assert.equal(restoredCc.report.providers[0].windows[0].remainingPercent, 90);
+    assert.equal(restoredCc.report.providers[0].provenance, "sticky-cache");
+    assert.equal(restoredCc.report.providers[0].staleAgeSec, 180);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mergeLastGood preserves live provenance on healthy snapshots and updates pace on sticky restore", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-prov-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const resetsAt = new Date(baseNow + 4 * 3600 * 1000).toISOString();
+    const healthy = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      provenance: "live-api",
+      updatedAt: new Date(baseNow).toISOString(),
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 55,
+          remainingPercent: 45,
+          resetsAt,
+          resetsInSec: 4 * 3600,
+          windowSeconds: 5 * 3600,
+          note: null,
+          pace: { elapsedPercent: 20, deltaPercent: 35, status: "deficit", runsOutInSec: 2945, lastsUntilReset: false },
+        },
+      ],
+    });
+    const first = mergeLastGood({ ...report([healthy]), byFamily: { claude: [healthy] } }, { path, now: baseNow });
+    assert.equal(first.report.providers[0].provenance, "live-api");
+    assert.equal(first.report.providers[0].staleAgeSec, undefined);
+
+    // 30 minutes later, upstream returns 503 -> restored snapshot gets sticky-cache, staleAgeSec=1800, updated pace
+    const failing = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      ok: false,
+      windows: [],
+      error: "Claude usage request failed: HTTP 503",
+    });
+    const restored = mergeLastGood(
+      { ...report([failing]), byFamily: { claude: [failing] } },
+      { path, now: baseNow + 1800 * 1000 },
+    );
+    assert.deepEqual(restored.restored, ["claude"]);
+    const p = restored.report.providers[0];
+    assert.equal(p.provenance, "sticky-cache");
+    assert.equal(p.staleAgeSec, 1800);
+    assert.equal(p.windows[0].resetsInSec, 3.5 * 3600);
+    assert.equal(p.windows[0].pace?.elapsedPercent, 30);
+    assert.equal(p.windows[0].pace?.deltaPercent, 25);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

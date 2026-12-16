@@ -285,6 +285,7 @@ export async function fetchQuota(credential, options = {}) {
     windows,
     error: null,
     ok: true,
+    provenance: "cli-usage",
     updatedAt: new Date(now).toISOString(),
   };
 }

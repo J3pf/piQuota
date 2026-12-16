@@ -32,18 +32,21 @@ function record(value) {
  * @param {Record<string, unknown>} window
  * @param {string} fallbackId
  * @param {number} now
+ * @param {{ id?: string, label?: string }} [overrides]
  * @returns {import("../model.js").QuotaWindow | null}
  */
-function windowFromRateLimit(window, fallbackId, now) {
+function windowFromRateLimit(window, fallbackId, now, overrides = {}) {
   const used = clampPercent(window.used_percent ?? window.usedPercent);
   if (used === null) return null;
 
   const windowSeconds = finiteNumber(window.limit_window_seconds);
   const derived = windowFromSeconds(windowSeconds);
-  const id = windowSeconds === null ? fallbackId : derived.id;
-  const label = windowSeconds === null
-    ? (fallbackId === "5h" ? "5h window" : "Weekly window")
-    : derived.label;
+  const id = overrides.id ?? (windowSeconds === null ? fallbackId : derived.id);
+  const label =
+    overrides.label ??
+    (windowSeconds === null
+      ? (fallbackId === "5h" ? "5h window" : "Weekly window")
+      : derived.label);
 
   const rawResetAt = finiteNumber(window.reset_at);
   const explicitReset = rawResetAt === 0
@@ -118,6 +121,53 @@ export async function fetchQuota(credential, options = {}) {
     if (window) windows.push(window);
   }
 
+  const codeReviewRateLimit = record(body.code_review_rate_limit);
+  const codeReviewPrimary = record(codeReviewRateLimit?.primary_window);
+  if (codeReviewPrimary) {
+    const window = windowFromRateLimit(codeReviewPrimary, "code-review", now, {
+      id: "code-review",
+      label: "Code review",
+    });
+    if (window) windows.push(window);
+  }
+
+  if (Array.isArray(body.additional_rate_limits)) {
+    const usedIds = new Set(windows.map((window) => window.id));
+    for (const rawEntry of body.additional_rate_limits) {
+      const entry = record(rawEntry);
+      if (!entry) continue;
+      const rawName = stringValue(entry.limit_name) ?? stringValue(entry.name) ?? stringValue(entry.metered_feature);
+      if (!rawName) continue;
+      const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "limit";
+      const extraRate = record(entry.rate_limit) ?? entry;
+      for (const [slot, fallbackId] of [
+        ["primary_window", "5h"],
+        ["secondary_window", "weekly"],
+      ]) {
+        const rawWin = record(extraRate[slot]);
+        if (!rawWin) continue;
+        const winSec = finiteNumber(rawWin.limit_window_seconds);
+        const derived = winSec !== null ? windowFromSeconds(winSec) : { id: fallbackId, label: fallbackId };
+        const kindTag =
+          derived.id === "5h" || derived.id === "weekly" || derived.id === "monthly" ? derived.id : derived.label;
+        let id = `extra-${slug}-${derived.id}`;
+        if (usedIds.has(id)) {
+          let suffix = 2;
+          while (usedIds.has(`${id}-${suffix}`)) suffix += 1;
+          id = `${id}-${suffix}`;
+        }
+        const window = windowFromRateLimit(rawWin, fallbackId, now, {
+          id,
+          label: `${rawName} · ${kindTag}`,
+        });
+        if (window) {
+          usedIds.add(id);
+          windows.push(window);
+        }
+      }
+    }
+  }
+
   const credits = record(body.credits);
   if (credits && credits.has_credits === true && credits.unlimited !== true) {
     const balance = finiteNumber(credits.balance);
@@ -150,6 +200,7 @@ export async function fetchQuota(credential, options = {}) {
     windows,
     error: null,
     ok: true,
+    provenance: "live-api",
     updatedAt: new Date(now).toISOString(),
   };
 }

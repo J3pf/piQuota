@@ -117,6 +117,7 @@ test("agy: fetch runs the zero-token usage command and returns both windows per 
 
   const result = await fetchAntigravityAgy(credential, { now: NOW, runCommand });
   assert.equal(result.ok, true);
+  assert.equal(result.provenance, "cli-usage");
   assert.equal(result.account, "agy CLI");
   assert.equal(result.sourceKind, "agy-cli");
   assert.equal(result.source, binary);

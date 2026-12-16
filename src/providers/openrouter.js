@@ -178,12 +178,15 @@ export async function fetchQuota(credential, options = {}) {
 
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
+  /** @type {import("../model.js").QuotaSpend | null} */
+  let spend = null;
 
   if (limit !== null && limit > 0) {
     nextMeta.hasLimit = true;
-    const usedAmount = limitRemaining !== null ? Math.max(0, limit - limitRemaining) : (usage ?? 0);
+    const usedAmount = Math.round((limitRemaining !== null ? Math.max(0, limit - limitRemaining) : (usage ?? 0)) * 10000) / 10000;
     const usedPct = clampPercent((usedAmount / limit) * 100);
     const resets = parseLimitReset(limitReset, now);
+    spend = { amount: usedAmount, cap: limit, currency: "USD" };
     windows.push(
       buildWindow({
         id: "limit",
@@ -218,6 +221,7 @@ export async function fetchQuota(credential, options = {}) {
 
     if (totalCredits !== null && totalCredits > 0 && totalUsage !== null) {
       const usedPct = clampPercent((totalUsage / totalCredits) * 100);
+      spend = { amount: totalUsage, cap: totalCredits, currency: "USD" };
       windows.push(
         buildWindow({
           id: "credits",
@@ -228,6 +232,7 @@ export async function fetchQuota(credential, options = {}) {
         }),
       );
     } else if (totalCredits !== null && totalCredits === 0 && totalUsage !== null) {
+      spend = { amount: totalUsage, cap: 0, currency: "USD" };
       windows.push(
         buildWindow({
           id: "credits",
@@ -244,6 +249,10 @@ export async function fetchQuota(credential, options = {}) {
       if (usageWeekly !== null) parts.push(`7d ${usd(usageWeekly)}`);
       if (usageMonthly !== null) parts.push(`30d ${usd(usageMonthly)}`);
       else if (usage !== null) parts.push(`total ${usd(usage)}`);
+      const spendAmount = usageMonthly ?? usage ?? usageWeekly ?? usageDaily;
+      if (spendAmount !== null) {
+        spend = { amount: spendAmount, cap: null, currency: "USD" };
+      }
       windows.push(
         buildWindow({
           id: "spend",
@@ -278,6 +287,8 @@ export async function fetchQuota(credential, options = {}) {
     windows,
     error: null,
     ok: true,
+    provenance: "live-api",
+    ...(spend ? { spend } : {}),
     updatedAt: new Date(now).toISOString(),
   };
 }

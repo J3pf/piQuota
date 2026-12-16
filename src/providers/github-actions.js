@@ -380,11 +380,13 @@ export async function fetchQuota(credential, options = {}) {
           remainingPercent: res.remainingPercent,
           resetsAt: res.reset.at,
           resetsInSec: res.reset.inSeconds,
+          windowSeconds: MONTHLY_WINDOW_SECONDS,
           note: res.note,
           now,
         })],
         error: null,
         ok: true,
+        provenance: "cli-usage",
         updatedAt: new Date(now).toISOString(),
       };
     }
@@ -413,6 +415,7 @@ export async function fetchQuota(credential, options = {}) {
         remainingPercent: res.remainingPercent,
         resetsAt: res.reset.at,
         resetsInSec: res.reset.inSeconds,
+        windowSeconds: MONTHLY_WINDOW_SECONDS,
         note: `${org}: ${res.note}`,
         now,
       }));
@@ -435,6 +438,7 @@ export async function fetchQuota(credential, options = {}) {
       windows,
       error: null,
       ok: true,
+      provenance: "cli-usage",
       updatedAt: new Date(now).toISOString(),
     };
     if (errors.length > 0) {

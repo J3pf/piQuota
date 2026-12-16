@@ -743,6 +743,7 @@ test("opencode-go reads API key from XDG_DATA_HOME/opencode/auth.json", async ()
     },
   );
   assert.equal(result.ok, true);
+  assert.equal(result.provenance, "live-api");
   assert.equal(authHeader, "Bearer sk-from-xdg-data");
   assert.equal(result.windows[0].usedPercent, 12);
 });

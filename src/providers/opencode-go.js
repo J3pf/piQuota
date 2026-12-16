@@ -264,6 +264,7 @@ export async function fetchQuota(credential, options = {}) {
           windows: direct.windows,
           error: null,
           ok: true,
+          provenance: "live-api",
           updatedAt: new Date(now).toISOString(),
         };
       }
@@ -310,6 +311,7 @@ export async function fetchQuota(credential, options = {}) {
       windows: plan.windows,
       error: null,
       ok: true,
+      provenance: "live-api",
       updatedAt: new Date(now).toISOString(),
     };
   }

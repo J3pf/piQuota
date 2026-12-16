@@ -64,7 +64,9 @@ test("GitHub Actions: derives org minutes, monthly reset and repo attribution fr
   });
 
   assert.equal(result.ok, true);
+  assert.equal(result.provenance, "cli-usage");
   assert.equal(result.family, "github-actions");
+  assert.equal(result.windows[0].windowSeconds, 30 * 24 * 60 * 60);
   assert.equal(result.windows[0].usedPercent, 82.6);
   assert.equal(result.windows[0].remainingPercent, 17.4);
   assert.equal(result.windows[0].id, "monthly");
@@ -367,6 +369,7 @@ test("GitHub Actions: supports multiple comma-separated organizations in PI_QUOT
   });
 
   assert.equal(result.ok, true);
+  assert.equal(result.provenance, "cli-usage");
   assert.equal(result.account, "KoralisFut, J3pf");
   assert.equal(result.windows.length, 2);
   assert.equal(result.windows[0].id, "monthly");

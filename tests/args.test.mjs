@@ -23,7 +23,7 @@ import test from "node:test";
 import { parseArgs } from "../src/cli/args.js";
 import { authOpenCode } from "../src/cli/commands/auth.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
-import { explainLines, resolveFamilies } from "../src/cli/explain.js";
+import { explainData, explainLines, resolveFamilies } from "../src/cli/explain.js";
 import {
   FAMILIES as CORE_FAMILIES,
   FAMILY_ALIASES as CORE_FAMILY_ALIASES,
@@ -382,6 +382,38 @@ test("explainLines surfaces active backoff pauses, stale Claude refresh lock, an
       stores: [],
     }).join("\n");
     assert.match(pinnedPiOutput, /credentials: .*claude=0/);
+
+    // explainData returns structured, strictly redacted JSON-serializable diagnostics
+    const data = explainData(["claude", "codex", "antigravity", "opencode-go"], {
+      home,
+      now,
+      paths: [],
+      usersRoot: join(home, "no-win"),
+      env: {
+        PI_QUOTA_CODEX_SOURCE: "codex-cli",
+        PI_QUOTA_ANTIGRAVITY_SOURCE: "agy",
+        OPENCODE_API_KEY: "sk-FAKE-opencode-env-secret",
+      },
+      allowBrowser: false,
+      stores: [],
+    });
+    const serialized = JSON.stringify(data);
+    assert.equal(serialized.includes("sk-ant-oat01-FAKE-explain"), false, "explainData must never leak Claude access tokens");
+    assert.equal(serialized.includes("sk-FAKE-opencode-env-secret"), false, "explainData must never leak OpenCode API keys");
+    assert.equal(data.credentials.claude, 1);
+    assert.equal(data.credentials["opencode-go"], 1);
+    assert.equal(data.sources.codex.preference, "codex-cli");
+    assert.equal(data.sources.antigravity.preference, "agy");
+    assert.equal(data.claudeCode.hasAccessToken, true);
+    assert.equal(data.claudeCode.hasStaleLock, true);
+    assert.equal(data.claudeCode.lockAgeSec, 300);
+    assert.equal(data.backoff.active.length, 1);
+    assert.equal(data.backoff.active[0].family, "claude");
+    assert.equal(data.backoff.active[0].remainingSec, 420);
+    assert.equal(typeof data.sqliteAvailable, "boolean");
+    assert.deepEqual(data.families, ["claude", "codex", "antigravity", "opencode-go"]);
+    assert.ok(Array.isArray(data.stores));
+    assert.ok(Array.isArray(data.warnings));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

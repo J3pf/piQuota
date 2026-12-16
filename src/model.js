@@ -9,6 +9,15 @@
 import { redact } from "./http.js";
 
 /**
+ * @typedef {Object} WindowPace
+ * @property {number} elapsedPercent       Percent of the window elapsed (0-100, 1 decimal).
+ * @property {number} deltaPercent         usedPercent - elapsedPercent (positive = burning ahead).
+ * @property {"reserve" | "on-pace" | "deficit"} status
+ * @property {number | null} runsOutInSec  Projected seconds until 100% exhaustion before reset, or null.
+ * @property {boolean} lastsUntilReset     True when current burn rate is projected to last until reset.
+ */
+
+/**
  * @typedef {Object} QuotaWindow
  * @property {string} id                   Stable id, e.g. "5h", "weekly", "monthly".
  * @property {string} label                Human label, e.g. "5h window".
@@ -18,6 +27,28 @@ import { redact } from "./http.js";
  * @property {number | null} resetsInSec   Seconds until reset.
  * @property {number | null} windowSeconds Length of the window when known.
  * @property {string | null} note          Provider-specific extra context.
+ * @property {WindowPace | null} [pace]    Computed burn-rate pace metadata, when derivable.
+ */
+
+/**
+ * @typedef {Object} QuotaSpend
+ * @property {number} amount
+ * @property {number | null} cap
+ * @property {string} currency
+ */
+
+/**
+ * @typedef {Object} QuotaExtraUsage
+ * @property {number} used
+ * @property {number | null} limit
+ * @property {string | null} currency
+ * @property {number | null} utilization
+ */
+
+/**
+ * @typedef {Object} ProviderIncident
+ * @property {string} indicator
+ * @property {string} description
  */
 
 /**
@@ -32,6 +63,11 @@ import { redact } from "./http.js";
  * @property {string} updatedAt            ISO timestamp.
  * @property {string} source               Credential source description.
  * @property {"pi" | "claude-code" | "codex-cli" | "agy-cli"} [sourceKind]  Which kind of store produced it.
+ * @property {"live-api" | "cli-usage" | "statusline" | "sticky-cache"} [provenance]  How the snapshot was obtained.
+ * @property {number | null} [staleAgeSec] Age in seconds when served from sticky cache.
+ * @property {QuotaSpend | null} [spend]   Structured pay-as-you-go / overage spend summary.
+ * @property {QuotaExtraUsage | null} [extraUsage]  Provider overage detail (e.g. Claude extra usage).
+ * @property {ProviderIncident | null} [providerIncident]  Upstream statuspage incident when degraded.
  * @property {boolean} [notConfigured]     True when no credential exists for the family.
  * @property {string | null} [primaryWindowId]  Canonical window id representing this provider.
  * @property {string | null} [note]        Optional status note (e.g. sticky snapshot age).
@@ -126,6 +162,84 @@ export function parseResetSeconds(seconds, now = Date.now()) {
 }
 
 /**
+ * Estimate total window duration in seconds for pace (burn-rate) comparison.
+ *
+ * @param {QuotaWindow | null | undefined} window
+ * @returns {number | null}
+ */
+export function inferWindowSeconds(window) {
+  if (!window || typeof window !== "object") return null;
+  const explicit = finiteNumber(window.windowSeconds);
+  if (explicit !== null && explicit > 0) return explicit;
+  const text = `${window.id ?? ""} ${window.label ?? ""}`;
+  if (window.id === "5h" || /5h|session|hour/i.test(text)) return 5 * 3600;
+  if (window.id === "weekly" || /week|7d|7-day|seven/i.test(text)) return 7 * 86_400;
+  if (window.id === "monthly" || /month|30d|30-day|thirty/i.test(text)) return 30 * 86_400;
+  if (window.id === "daily" || /\bdaily\b|\b24h\b|\b1-?day\b/i.test(text)) return 86_400;
+  return null;
+}
+
+/**
+ * Compute linear burn-rate pace and exhaustion ETA for one quota window.
+ *
+ * Suppresses noisy early-window exhaustion projections until at least 5% of
+ * both the window duration and quota allowance have elapsed/been consumed.
+ *
+ * @param {QuotaWindow | null | undefined} window
+ * @param {number} [now]
+ * @returns {WindowPace | null}
+ */
+export function computeWindowPace(window, now = Date.now()) {
+  if (!window || typeof window !== "object") return null;
+  const rawUsed = clampPercent(window.usedPercent);
+  const rawRemaining = clampPercent(window.remainingPercent);
+  const usedPercent = rawUsed ?? (rawRemaining !== null ? 100 - rawRemaining : null);
+  const totalSec = inferWindowSeconds(window);
+
+  let resetsInSec = finiteNumber(window.resetsInSec);
+  if (resetsInSec === null && window.resetsAt !== undefined && window.resetsAt !== null) {
+    resetsInSec = parseReset(window.resetsAt, now).resetsInSec;
+  }
+  if (
+    usedPercent === null ||
+    totalSec === null ||
+    totalSec <= 0 ||
+    resetsInSec === null ||
+    resetsInSec < 0 ||
+    resetsInSec > totalSec + 60
+  ) {
+    return null;
+  }
+
+  const elapsedSec = Math.max(0, totalSec - resetsInSec);
+  const elapsedPercent = Math.round((elapsedSec / totalSec) * 1000) / 10;
+  const deltaPercent = Math.round((usedPercent - elapsedPercent) * 10) / 10;
+  const status = deltaPercent >= 5 ? "deficit" : deltaPercent <= -5 ? "reserve" : "on-pace";
+
+  let lastsUntilReset = true;
+  /** @type {number | null} */
+  let runsOutInSec = null;
+
+  if (usedPercent >= 100) {
+    lastsUntilReset = false;
+    runsOutInSec = 0;
+  } else if (usedPercent >= 5 && elapsedPercent >= 5 && elapsedSec > 0) {
+    const burnRatePerSec = usedPercent / elapsedSec;
+    const projectedRemainingSec = Math.round((100 - usedPercent) / burnRatePerSec);
+    lastsUntilReset = projectedRemainingSec >= resetsInSec;
+    runsOutInSec = lastsUntilReset ? null : Math.max(1, projectedRemainingSec);
+  }
+
+  return {
+    elapsedPercent,
+    deltaPercent,
+    status,
+    runsOutInSec,
+    lastsUntilReset,
+  };
+}
+
+/**
  * Build a window from a used-percent value.
  *
  * @param {{
@@ -159,7 +273,7 @@ export function buildWindow(input) {
     resets = parseResetSeconds(input.resetsInSec, now);
   }
 
-  return {
+  const win = {
     id: input.id,
     label: input.label,
     usedPercent: used,
@@ -168,6 +282,10 @@ export function buildWindow(input) {
     resetsInSec: resets.resetsInSec,
     windowSeconds: finiteNumber(input.windowSeconds),
     note: input.note ?? null,
+  };
+  return {
+    ...win,
+    pace: computeWindowPace(win, now),
   };
 }
 
@@ -313,12 +431,27 @@ export function windowRank(window) {
 }
 
 /**
+ * Whether a window represents a secondary/auxiliary sub-limit (e.g. per-model
+ * Claude buckets, Codex code review, or Codex additional rate limits) rather
+ * than a provider's main 5h/weekly quota window.
+ *
+ * @param {QuotaWindow | null | undefined} window
+ * @returns {boolean}
+ */
+export function isAuxiliaryWindow(window) {
+  const id = String(window?.id ?? "");
+  return id === "code-review" || id.startsWith("extra-") || /^weekly-(?:opus|sonnet|oauth)$/.test(id);
+}
+
+/**
  * The window that represents a provider at a glance.
  *
  * Shortest first, because that is the limit you hit first: a 5h window at 3%
  * used tells you far more about "can I keep working" than a weekly window at
  * 69%. Ties inside the same rank go to the tightest one, so Antigravity's two
- * 5h groups resolve to whichever is more consumed.
+ * 5h groups resolve to whichever is more consumed. Auxiliary sub-limits (such as
+ * Codex code-review or per-model Claude caps) only win when no primary window
+ * is present.
  *
  * @param {QuotaWindow[]} windows
  * @returns {QuotaWindow | null}
@@ -327,7 +460,9 @@ export function selectPrimaryWindow(windows) {
   const list = Array.isArray(windows) ? windows : [];
   const scored = list.filter((window) => window?.remainingPercent !== null && window?.remainingPercent !== undefined);
   if (scored.length === 0) return list[0] ?? null;
-  return scored.reduce((best, window) => {
+  const primaryPool = scored.filter((window) => !isAuxiliaryWindow(window));
+  const candidates = primaryPool.length > 0 ? primaryPool : scored;
+  return candidates.reduce((best, window) => {
     const bestRank = windowRank(best);
     const rank = windowRank(window);
     if (rank !== bestRank) return rank < bestRank ? window : best;
@@ -352,13 +487,36 @@ export function sanitizeQuotaResultForExport(result) {
     windows: Array.isArray(result.windows)
       ? result.windows.map((win) =>
           win && typeof win === "object"
-            ? { ...win, note: typeof win.note === "string" ? redact(win.note) : win.note }
+            ? {
+                ...win,
+                note: typeof win.note === "string" ? redact(win.note) : win.note,
+                ...(win.pace && typeof win.pace === "object" ? { pace: { ...win.pace } } : {}),
+              }
             : win,
         )
       : result.windows,
   };
   if ("note" in result) {
     sanitized.note = typeof result.note === "string" ? redact(result.note) : result.note;
+  }
+  if (result.spend && typeof result.spend === "object") {
+    sanitized.spend = { ...result.spend };
+  }
+  if (result.extraUsage && typeof result.extraUsage === "object") {
+    sanitized.extraUsage = { ...result.extraUsage };
+  }
+  if (result.providerIncident && typeof result.providerIncident === "object") {
+    sanitized.providerIncident = {
+      ...result.providerIncident,
+      indicator:
+        typeof result.providerIncident.indicator === "string"
+          ? redact(result.providerIncident.indicator)
+          : result.providerIncident.indicator,
+      description:
+        typeof result.providerIncident.description === "string"
+          ? redact(result.providerIncident.description)
+          : result.providerIncident.description,
+    };
   }
   return sanitized;
 }

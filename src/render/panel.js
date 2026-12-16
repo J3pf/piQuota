@@ -9,7 +9,7 @@
 import { LABEL_BY_FAMILY } from "../auth/pi-auth.js";
 import { bar, percentText, ringGlyph, thresholdKey } from "./theme.js";
 import { errorCaption, errorGlyph, errorKind } from "../providers/error-kind.js";
-import { humanDuration, humanReset, selectPrimaryWindow } from "../model.js";
+import { humanDuration, humanReset, inferWindowSeconds, isAuxiliaryWindow, selectPrimaryWindow } from "../model.js";
 
 const FAMILY_SHORT = {
   claude: "C",
@@ -168,12 +168,28 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
   if (provider.expiresInMin !== null && provider.expiresInMin <= 120) {
     meta.push(provider.expiresInMin < 0 ? "token EXPIRED" : `token ${provider.expiresInMin}m`);
   }
+  if (
+    provider.provenance === "sticky-cache" &&
+    typeof provider.staleAgeSec === "number" &&
+    Number.isFinite(provider.staleAgeSec)
+  ) {
+    meta.push(`stale ${humanDuration(provider.staleAgeSec)}`);
+  }
   lines.push(clip(`${paint("bold", title)} ${paint("dim", `· ${meta.join(" · ")}`)}`, contentWidth));
 
   if (!provider.ok) {
     const wrapped = wrapPlain(provider.error ?? "unavailable", Math.max(1, contentWidth - 4));
     lines.push(`  ${paint("danger", "!")} ${paint("warn", wrapped[0])}`);
     for (const extra of wrapped.slice(1)) lines.push(`    ${paint("warn", extra)}`);
+    if (provider.providerIncident?.description) {
+      const incidentHeader =
+        provider.providerIncident.indicator && provider.providerIncident.indicator !== "none"
+          ? `status (${provider.providerIncident.indicator}): ${provider.providerIncident.description}`
+          : `status: ${provider.providerIncident.description}`;
+      for (const piece of wrapPlain(incidentHeader, Math.max(1, contentWidth - 4))) {
+        lines.push(`    ${paint("dim", piece)}`);
+      }
+    }
     for (const window of provider.windows ?? []) {
       const windowBudget = Math.max(1, contentWidth - window.label.length - 3);
       lines.push(`  ${paint("dim", window.label)} ${renderWindow(window, paint, windowBudget)}`);
@@ -214,26 +230,18 @@ function renderWindow(window, paint, contentWidth) {
   if (window.resetsInSec !== null) {
     parts.push(paint("dim", `· ${humanReset(window.resetsInSec)}`));
   }
+  if (
+    window.pace &&
+    typeof window.pace.runsOutInSec === "number" &&
+    window.pace.runsOutInSec > 0 &&
+    window.pace.deltaPercent >= 10
+  ) {
+    parts.push(paint("warn", `· runs out in ${humanDuration(window.pace.runsOutInSec)}`));
+  }
   if (window.note) {
     parts.push(paint("dim", `· ${clip(window.note, NOTE_MAX)}`));
   }
   return clip(parts.join(" "), contentWidth);
-}
-
-/**
- * Estimate total window duration in seconds for pace (burn-rate) comparison.
- *
- * @param {import("../model.js").QuotaWindow | null} window
- * @returns {number | null}
- */
-function inferWindowSeconds(window) {
-  if (!window) return null;
-  if (typeof window.windowSeconds === "number" && window.windowSeconds > 0) return window.windowSeconds;
-  const text = `${window.id ?? ""} ${window.label ?? ""}`;
-  if (window.id === "5h" || /5h|session|hour/i.test(text)) return 5 * 3600;
-  if (window.id === "weekly" || /week|7d|7-day|seven/i.test(text)) return 7 * 86_400;
-  if (window.id === "monthly" || /month|30d|30-day/i.test(text)) return 30 * 86_400;
-  return null;
 }
 
 /**
@@ -246,6 +254,11 @@ function inferWindowSeconds(window) {
  */
 export function isHotPace(window, usedPercent) {
   if (!window || usedPercent === null || usedPercent < 25 || usedPercent >= 100) return false;
+  if (window.pace && typeof window.pace.deltaPercent === "number" && Number.isFinite(window.pace.deltaPercent)) {
+    const resetsInSec = window.resetsInSec;
+    if (typeof resetsInSec === "number" && resetsInSec <= 0) return false;
+    return window.pace.deltaPercent >= 20 && window.pace.elapsedPercent > 0;
+  }
   const totalSec = inferWindowSeconds(window);
   const resetsInSec = window.resetsInSec;
   if (!totalSec || typeof resetsInSec !== "number" || resetsInSec <= 0 || resetsInSec >= totalSec) return false;
@@ -264,11 +277,13 @@ export function isHotPace(window, usedPercent) {
 export function renderBoxWidget(providers, paint, totalWidth = typeof process?.stdout?.columns === "number" ? process.stdout.columns : 80) {
   const WEEKLY_ALERT_PERCENT = 60;
   const isFiveHour = (window) =>
-    window?.id === "5h" || /5h|session|hour/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
-    (typeof window?.windowSeconds === "number" && window.windowSeconds <= 6 * 3600);
+    !isAuxiliaryWindow(window) &&
+    (window?.id === "5h" || /5h|session|hour/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
+    (typeof window?.windowSeconds === "number" && window.windowSeconds <= 6 * 3600));
   const isWeekly = (window) =>
-    window?.id === "weekly" || /week|7d|7-day|seven/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
-    (typeof window?.windowSeconds === "number" && window.windowSeconds >= 5 * 86_400 && window.windowSeconds <= 8 * 86_400);
+    !isAuxiliaryWindow(window) &&
+    (window?.id === "weekly" || /week|7d|7-day|seven/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
+    (typeof window?.windowSeconds === "number" && window.windowSeconds >= 5 * 86_400 && window.windowSeconds <= 8 * 86_400));
   const providersFor = (family) => providers.filter((provider) => provider.family === family);
   const usedOf = (win) => {
     if (!win) return null;

@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 import { writeFileAtomically } from "./fs-utils.js";
 import { redact } from "./http.js";
-import { sanitizeQuotaResultForExport } from "./model.js";
+import { computeWindowPace, sanitizeQuotaResultForExport } from "./model.js";
 import { isAuthFailure } from "./providers/backoff.js";
 
 /** Maximum age for a sticky / last-good snapshot before it is considered stale (4 hours). */
@@ -361,16 +361,20 @@ export function mergeLastGood(report, options = {}) {
         continue;
       }
 
+      const staleAgeSec = Math.max(0, Math.round((now - storedEntry.savedAt) / 1000));
       const ageMinutes = Math.max(0, Math.round(ageMs / 60000));
       const carried = {
         ...storedEntry.result,
         error: null,
+        provenance: /** @type {const} */ ("sticky-cache"),
+        staleAgeSec,
         note: `last known values, ${ageMinutes} min old (upstream temporarily unavailable)`,
         windows: (storedEntry.result.windows ?? []).map((win) => {
           if (!win.resetsAt) return win;
           const parsedMs = Date.parse(win.resetsAt);
           if (Number.isNaN(parsedMs)) return win;
-          return { ...win, resetsInSec: Math.max(0, Math.round((parsedMs - now) / 1000)) };
+          const updated = { ...win, resetsInSec: Math.max(0, Math.round((parsedMs - now) / 1000)) };
+          return "pace" in win ? { ...updated, pace: computeWindowPace(updated, now) } : updated;
         }),
       };
       restoredAges.push(ageMinutes);
