@@ -18,8 +18,62 @@ import { err, out } from "../output.js";
 export const DEFAULT_MAX_NATIVE_AGE_MS = 30 * 60_000;
 
 /**
- * Inspect Omarchy's usage directory once for native `claude.json` and `codex.json`
- * files and whether each carries fresh, ready, non-placeholder rate-limit windows.
+ * Omarchy 4 native usage record filenames keyed by piQuota family.
+ * These files are owned by Omarchy's own collectors and are only ever opened
+ * strictly read-only here.
+ */
+export const NATIVE_BY_FAMILY = Object.freeze({
+  claude: "claude.json",
+  codex: "codex.json",
+  antigravity: "agy.json",
+  copilot: "copilot.json",
+  "opencode-go": "opencode.json",
+  openrouter: "openrouter.json",
+});
+
+/**
+ * @param {string | undefined} value
+ * @returns {boolean}
+ */
+function isTruthyFlag(value) {
+  return typeof value === "string" && /^(1|true|yes|on)$/i.test(value.trim());
+}
+
+/**
+ * @param {Record<string, string | undefined> | undefined} env
+ * @param {{ includeNative?: boolean } | undefined} options
+ * @returns {boolean}
+ */
+function includeNativeEnabled(env, options) {
+  return options?.includeNative === true || isTruthyFlag(env?.PI_QUOTA_OMARCHY_ALL);
+}
+
+/**
+ * Return true when an array contains at least one limit object with a finite
+ * non-negative `percent` (placeholder error limits use `percent: -1`).
+ *
+ * @param {unknown} limits
+ * @returns {boolean}
+ */
+function hasValidLimitsArray(limits) {
+  return (
+    Array.isArray(limits) &&
+    limits.some(
+      (limit) =>
+        limit &&
+        typeof limit === "object" &&
+        typeof limit.percent === "number" &&
+        Number.isFinite(limit.percent) &&
+        limit.percent >= 0,
+    )
+  );
+}
+
+/**
+ * Inspect Omarchy's usage directory once for all native Omarchy 4 provider
+ * records (`claude.json`, `codex.json`, `agy.json`, `copilot.json`,
+ * `opencode.json`, `openrouter.json`) and whether each carries fresh, ready,
+ * usable quota data (`limits`, `balance`, `spend`, or multi-account limits).
  *
  * @param {string} [targetDir]
  * @param {{ env?: Record<string, string | undefined>, now?: number, maxNativeAgeMs?: number }} [options]
@@ -34,8 +88,8 @@ export function inspectNativeRecords(targetDir, options = {}) {
   const hasLimits = new Set();
   const emptyLimits = new Set();
   try {
-    for (const family of ["claude", "codex"]) {
-      const filePath = join(dir, `${family}.json`);
+    for (const [family, filename] of Object.entries(NATIVE_BY_FAMILY)) {
+      const filePath = join(dir, filename);
       let raw;
       try {
         raw = readFileSync(filePath, { encoding: "utf-8", flag: "r" });
@@ -51,16 +105,29 @@ export function inspectNativeRecords(targetDir, options = {}) {
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
         const readyOk = parsed.ready === undefined ? true : parsed.ready === true;
         const hasLimitsArray = Array.isArray(parsed.limits);
-        const hasValidLimit =
-          hasLimitsArray &&
-          parsed.limits.some(
-            (limit) =>
-              limit &&
-              typeof limit === "object" &&
-              typeof limit.percent === "number" &&
-              Number.isFinite(limit.percent) &&
-              limit.percent >= 0,
+        const hasValidLimit = hasValidLimitsArray(parsed.limits);
+        const hasValidBalance = Boolean(
+          parsed.balance &&
+            typeof parsed.balance === "object" &&
+            !Array.isArray(parsed.balance) &&
+            typeof parsed.balance.remaining === "number" &&
+            Number.isFinite(parsed.balance.remaining) &&
+            parsed.balance.remaining >= 0,
+        );
+        const hasValidSpend = Boolean(
+          parsed.spend &&
+            typeof parsed.spend === "object" &&
+            !Array.isArray(parsed.spend) &&
+            typeof parsed.spend.amount === "number" &&
+            Number.isFinite(parsed.spend.amount) &&
+            parsed.spend.amount >= 0,
+        );
+        const hasValidAccountLimits =
+          Array.isArray(parsed.accounts) &&
+          parsed.accounts.some(
+            (account) => account && typeof account === "object" && hasValidLimitsArray(account.limits),
           );
+        const hasUsableData = hasValidLimit || hasValidBalance || hasValidSpend || hasValidAccountLimits;
         let freshOk = true;
         if (parsed.updatedAt !== undefined) {
           const ts =
@@ -73,9 +140,15 @@ export function inspectNativeRecords(targetDir, options = {}) {
                 : NaN;
           freshOk = Number.isFinite(ts) && now - ts <= maxNativeAgeMs;
         }
-        if (readyOk && hasValidLimit && freshOk) {
+        if (readyOk && hasUsableData && freshOk) {
           hasLimits.add(family);
-        } else if (hasLimitsArray || parsed.ready === false || !freshOk) {
+        } else if (
+          hasLimitsArray ||
+          parsed.ready === false ||
+          !freshOk ||
+          parsed.balance !== undefined ||
+          parsed.spend !== undefined
+        ) {
           emptyLimits.add(family);
         }
       } catch {}
@@ -123,9 +196,8 @@ function parseExplicitSkip(env) {
 }
 
 /**
- * Detect which families (`claude`, `codex`) already have a native `<family>.json`
- * record in Omarchy's usage directory so any coexisting `pi-<family>.json` tab
- * can be disambiguated with a `(Pi)` suffix (`Codex (Pi)`, `Claude (Pi)`).
+ * Detect which families already have a native Omarchy record in the usage
+ * directory so any coexisting `pi-<family>.json` tab can be disambiguated.
  *
  * @param {string} [dir]
  * @param {Record<string, string | undefined>} [env]
@@ -142,12 +214,21 @@ export function nativeFamilies(dir, env = process.env) {
  *
  * @param {Record<string, string | undefined>} [env]
  * @param {string} [dir]
- * @param {{ native?: Set<string>, hasLimits?: Set<string>, emptyLimits?: Set<string>, inspected?: { native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> }, now?: number, maxNativeAgeMs?: number }} [inspectedOrOptions]
+ * @param {{
+ *   native?: Set<string>,
+ *   hasLimits?: Set<string>,
+ *   emptyLimits?: Set<string>,
+ *   inspected?: { native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> },
+ *   now?: number,
+ *   maxNativeAgeMs?: number,
+ *   includeNative?: boolean,
+ * }} [inspectedOrOptions]
  * @returns {Set<string>}
  */
 export function preSkippedFamilies(env = process.env, dir, inspectedOrOptions) {
   const explicit = parseExplicitSkip(env);
   if (explicit) return explicit;
+  if (includeNativeEnabled(env, inspectedOrOptions)) return new Set();
   const targetDir = dir ?? resolveOmarchyDir({ env });
   const preInspected =
     inspectedOrOptions && inspectedOrOptions.native instanceof Set
@@ -161,12 +242,15 @@ export function preSkippedFamilies(env = process.env, dir, inspectedOrOptions) {
       maxNativeAgeMs: inspectedOrOptions?.maxNativeAgeMs,
     });
   const skip = new Set();
-  if (hasLimits.has("codex")) {
-    skip.add("codex");
-  }
-  if (native.has("claude")) {
-    if (!emptyLimits.has("claude") || !hasPiAnthropicCredential(env)) {
-      skip.add("claude");
+  for (const family of Object.keys(NATIVE_BY_FAMILY)) {
+    if (family === "claude") {
+      if (native.has("claude") && (!emptyLimits.has("claude") || !hasPiAnthropicCredential(env))) {
+        skip.add("claude");
+      }
+      continue;
+    }
+    if (hasLimits.has(family)) {
+      skip.add(family);
     }
   }
   return skip;
@@ -178,33 +262,42 @@ export function preSkippedFamilies(env = process.env, dir, inspectedOrOptions) {
  *
  * Defaults to skipping `claude` when Omarchy's native `claude.json` exists in
  * the destination directory (unless `claude.json` has an empty, unready, or stale
- * `limits` payload and Pi's `claude` provider has live quota windows), and skipping
- * `codex` when native `codex.json` already carries fresh, ready, valid `limits`.
+ * payload and Pi's `claude` provider has live quota windows), and skipping any
+ * other native Omarchy 4 family (`codex`, `antigravity`, `copilot`, `opencode-go`,
+ * `openrouter`) whose native record carries fresh, ready, usable data. Set
+ * `PI_QUOTA_OMARCHY_ALL=1` or pass `options.includeNative: true` to bypass
+ * native deduplication.
  *
  * @param {Record<string, string | undefined>} env
  * @param {string} [dir]
  * @param {import("../../model.js").QuotaResult[]} [providers]
  * @param {{ native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> }} [inspected]
- * @param {{ now?: number, maxNativeAgeMs?: number }} [options]
+ * @param {{ now?: number, maxNativeAgeMs?: number, includeNative?: boolean }} [options]
  * @returns {Set<string>}
  */
 export function skippedFamilies(env, dir, providers, inspected, options = {}) {
   const explicit = parseExplicitSkip(env);
   if (explicit) return explicit;
+  if (includeNativeEnabled(env, options)) return new Set();
   const skip = new Set();
   const targetDir = dir ?? resolveOmarchyDir({ env });
   const { native, hasLimits, emptyLimits } =
     inspected ?? inspectNativeRecords(targetDir, { env, now: options.now, maxNativeAgeMs: options.maxNativeAgeMs });
-  if (native.has("claude")) {
-    const piClaudeHealthy =
-      Array.isArray(providers) &&
-      providers.some((p) => p?.family === "claude" && p.ok && Array.isArray(p.windows) && p.windows.length > 0);
-    if (!emptyLimits.has("claude") || !piClaudeHealthy) {
-      skip.add("claude");
+  for (const family of Object.keys(NATIVE_BY_FAMILY)) {
+    if (family === "claude") {
+      if (native.has("claude")) {
+        const piClaudeHealthy =
+          Array.isArray(providers) &&
+          providers.some((p) => p?.family === "claude" && p.ok && Array.isArray(p.windows) && p.windows.length > 0);
+        if (!emptyLimits.has("claude") || !piClaudeHealthy) {
+          skip.add("claude");
+        }
+      }
+      continue;
     }
-  }
-  if (hasLimits.has("codex")) {
-    skip.add("codex");
+    if (hasLimits.has(family)) {
+      skip.add(family);
+    }
   }
   return skip;
 }
@@ -217,6 +310,7 @@ export function skippedFamilies(env, dir, providers, inspected, options = {}) {
  *   inspected?: { native: Set<string>, hasLimits: Set<string>, emptyLimits: Set<string> },
  *   now?: number,
  *   maxNativeAgeMs?: number,
+ *   includeNative?: boolean,
  *   quiet?: boolean,
  *   notify?: boolean,
  *   prune?: boolean,
@@ -240,6 +334,7 @@ export async function runOmarchyCommand(options) {
   const skip = skippedFamilies(env, options.dir, report.providers, inspected, {
     now: options.now,
     maxNativeAgeMs: options.maxNativeAgeMs,
+    includeNative: options.includeNative,
   });
   const records = buildRecords(
     skip.size > 0 ? { ...report, providers: (report.providers ?? []).filter((p) => !skip.has(p?.family)) } : report,

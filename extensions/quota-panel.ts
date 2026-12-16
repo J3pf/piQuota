@@ -42,6 +42,19 @@ const REFRESH_MS = Number(process.env.PI_QUOTA_REFRESH_MS) || 300_000;
 const AGENT_END_DEBOUNCE_MS = 1_500;
 const EXEC_TIMEOUT_MS = 30_000;
 
+type WindowPace = {
+  elapsedPercent: number;
+  deltaPercent: number;
+  status: "reserve" | "on-pace" | "deficit";
+  runsOutInSec: number | null;
+  lastsUntilReset: boolean;
+};
+
+type ProviderIncident = {
+  indicator: string;
+  description: string;
+};
+
 type QuotaWindow = {
   id: string;
   label: string;
@@ -51,6 +64,7 @@ type QuotaWindow = {
   resetsInSec: number | null;
   windowSeconds?: number | null;
   note: string | null;
+  pace?: WindowPace | null;
 };
 
 type QuotaProvider = {
@@ -65,6 +79,9 @@ type QuotaProvider = {
   ok: boolean;
   notConfigured?: boolean;
   sourceKind?: "pi" | "claude-code" | "codex-cli" | "agy-cli";
+  provenance?: "live-api" | "cli-usage" | "statusline" | "sticky-cache";
+  staleAgeSec?: number | null;
+  providerIncident?: ProviderIncident | null;
   updatedAt: string;
   expiresInMin: number | null;
 };
@@ -400,8 +417,9 @@ export function renderLine(
 
     const band = bandFor(used);
     const pace = isHotPace(window, used) ? paint(PACE_ARROW_COLOR, "↑") : "";
+    const stale = provider.provenance === "sticky-cache" ? theme.fg("warning", "~") : "";
     const tag = windowTag ? ` ${theme.fg("dim", `(${windowTag})`)}` : "";
-    return `${name}${paint(band.color, band.glyph)} ${paint(band.color, `${Math.round(used)}%`)}${pace}${tag}`;
+    return `${name}${paint(band.color, band.glyph)} ${paint(band.color, `${Math.round(used)}%`)}${pace}${stale}${tag}`;
   };
   const tokens = ordered.flatMap((provider) => {
     if (provider.family !== "antigravity") {
@@ -506,8 +524,20 @@ function inferWindowSeconds(window: QuotaWindow | null): number | null {
   return null;
 }
 
+function isStaleProvider(provider: QuotaProvider | undefined): boolean {
+  return Boolean(
+    provider &&
+      (provider.provenance === "sticky-cache" || (provider.note && /last known values/i.test(provider.note))),
+  );
+}
+
 export function isHotPace(window: QuotaWindow | null, usedPercent: number | null): boolean {
   if (!window || usedPercent === null || usedPercent < HOT_PACE_MIN_USED || usedPercent >= 100) return false;
+  if (window.pace && typeof window.pace.deltaPercent === "number" && Number.isFinite(window.pace.deltaPercent)) {
+    const resetsInSec = window.resetsInSec;
+    if (typeof resetsInSec === "number" && resetsInSec <= 0) return false;
+    return window.pace.deltaPercent >= HOT_PACE_DELTA && window.pace.elapsedPercent > 0;
+  }
   const totalSec = inferWindowSeconds(window);
   const resetsInSec = window.resetsInSec;
   if (!totalSec || typeof resetsInSec !== "number" || resetsInSec <= 0 || resetsInSec >= totalSec) return false;
@@ -578,7 +608,7 @@ function buildCompactQuotaRows(report: QuotaReport | null): CompactQuotaRow[] {
     { label: "Codex:  ", color: BRAND.codex, ...selectActiveWindow(providerFor("codex")) },
   ];
   if (agyProvider) {
-    const showingLastKnown = Boolean(agyProvider.note && /last known values/i.test(agyProvider.note));
+    const showingLastKnown = isStaleProvider(agyProvider);
     if (!agyProvider.ok && !showingLastKnown) {
       allRows.push({ label: "Agy:    ", color: BRAND.antigravity, provider: agyProvider, window: null, windowTag: null });
     } else {
@@ -633,7 +663,7 @@ function formatCompactRow(
 ): { left: string; right: string } {
   const { label, color, provider, window, windowTag } = row;
   const name = paint(color, label);
-  const showingLastKnownValues = Boolean(provider?.note && /last known values/i.test(provider.note));
+  const showingLastKnownValues = isStaleProvider(provider);
   if (!provider || (!provider.ok && !showingLastKnownValues)) {
     const kind = provider ? errorKind(provider.error) : "missing";
     const glyph = provider ? errorGlyph(provider.error) : "·";
@@ -750,6 +780,13 @@ function renderPanel(report: QuotaReport, theme: Theme): string[] {
           : theme.fg("dim", `token ${provider.expiresInMin}m`),
       );
     }
+    if (
+      provider.provenance === "sticky-cache" &&
+      typeof provider.staleAgeSec === "number" &&
+      Number.isFinite(provider.staleAgeSec)
+    ) {
+      meta.push(theme.fg("warning", `stale ${humanDuration(provider.staleAgeSec)}`));
+    }
     lines.push(`${name} ${theme.fg("dim", `· ${meta.join(" · ")}`)}`);
 
     if (!provider.ok) {
@@ -761,9 +798,23 @@ function renderPanel(report: QuotaReport, theme: Theme): string[] {
         : (provider.note ?? errorCaption(provider.error));
       lines.push(`  ${theme.fg(color, glyph)} ${theme.fg("warning", headlineText)}`);
       if (isRecoverableError(provider.error) && provider.note) lines.push(`  ${theme.fg("warning", provider.note)}`);
+      if (provider.providerIncident?.description) {
+        const indicator =
+          provider.providerIncident.indicator && provider.providerIncident.indicator !== "none"
+            ? ` (${provider.providerIncident.indicator})`
+            : "";
+        lines.push(`  ${theme.fg("dim", `status${indicator}: ${provider.providerIncident.description}`)}`);
+      }
       continue;
     }
     if (provider.note) lines.push(`  ${theme.fg("warning", `~ ${provider.note}`)}`);
+    if (provider.providerIncident?.description) {
+      const indicator =
+        provider.providerIncident.indicator && provider.providerIncident.indicator !== "none"
+          ? ` (${provider.providerIncident.indicator})`
+          : "";
+      lines.push(`  ${theme.fg("dim", `status${indicator}: ${provider.providerIncident.description}`)}`);
+    }
     if (provider.windows.length === 0) {
       lines.push(`  ${theme.fg("dim", "no rate-limit windows reported")}`);
       continue;
@@ -779,10 +830,17 @@ function renderPanel(report: QuotaReport, theme: Theme): string[] {
       }
       const band = bandFor(used);
       const reset = window.resetsInSec === null ? "" : theme.fg("dim", ` · reset in ${humanDuration(window.resetsInSec)}`);
+      const paceEta =
+        window.pace &&
+        typeof window.pace.runsOutInSec === "number" &&
+        window.pace.runsOutInSec > 0 &&
+        window.pace.deltaPercent >= 10
+          ? theme.fg("warning", ` · runs out in ${humanDuration(window.pace.runsOutInSec)}`)
+          : "";
       lines.push(
         `  ${label}  ${paint(band.color, band.glyph)} ${paint(band.color, bar(used))} ` +
           `${paint(band.color, `${used.toFixed(used < 10 ? 1 : 0)}%`.padStart(5))} ` +
-          `${theme.fg("dim", "used")}${reset}`,
+          `${theme.fg("dim", "used")}${reset}${paceEta}`,
       );
     }
   }

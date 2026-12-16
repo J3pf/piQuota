@@ -1460,3 +1460,93 @@ test("JD2-I05: bypassCache takes precedence over ttlSec when coalescing pending 
   );
 });
 
+test("isHotPace prefers window.pace metadata, and renderLine/renderPanel surface stale provenance, pace ETA, and incidents", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const theme = { fg: (key, text) => `[${key}:${text}]`, bold: (text) => text };
+
+  // 1. isHotPace uses window.pace when provided (even without windowSeconds).
+  const hotWithPace = {
+    id: "custom",
+    label: "Custom",
+    usedPercent: 45,
+    remainingPercent: 55,
+    resetsAt: null,
+    resetsInSec: 1800,
+    note: null,
+    pace: { elapsedPercent: 15, deltaPercent: 30, status: "deficit", runsOutInSec: 1200, lastsUntilReset: false },
+  };
+  assert.equal(module.isHotPace(hotWithPace, 45), true);
+  assert.equal(
+    module.isHotPace(
+      { ...hotWithPace, pace: { elapsedPercent: 40, deltaPercent: 5, status: "on-pace", runsOutInSec: null, lastsUntilReset: true } },
+      45,
+    ),
+    false,
+  );
+  // Fallback when pace is absent still works.
+  assert.equal(
+    module.isHotPace({ id: "5h", label: "5h", usedPercent: 55, remainingPercent: 45, resetsAt: null, resetsInSec: 4 * 3600, note: null }, 55),
+    true,
+  );
+
+  // 2. renderLine shows subtle ~ stale indicator for sticky-cache provenance.
+  const staleAndIncidentReport = {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    sources: [],
+    warnings: [],
+    providers: [
+      {
+        family: "claude",
+        label: "Claude (Pi)",
+        primaryWindowId: "5h",
+        account: "fixture@example.com",
+        plan: "pro",
+        provenance: "sticky-cache",
+        staleAgeSec: 240,
+        windows: [
+          {
+            id: "5h",
+            label: "5h window",
+            usedPercent: 45,
+            remainingPercent: 55,
+            resetsAt: null,
+            resetsInSec: 7200,
+            note: null,
+            pace: { elapsedPercent: 20, deltaPercent: 25, status: "deficit", runsOutInSec: 3600, lastsUntilReset: false },
+          },
+        ],
+        error: null,
+        ok: true,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+      },
+      {
+        family: "codex",
+        label: "Codex (Pi)",
+        primaryWindowId: null,
+        account: "fixture@example.com",
+        plan: "plus",
+        providerIncident: { indicator: "major", description: "Elevated API errors" },
+        windows: [],
+        error: "HTTP 503 upstream",
+        ok: false,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+      },
+    ],
+  };
+
+  const line = plain(module.renderLine(staleAndIncidentReport, theme));
+  assert.match(line, /Claude:◔ 45%↑\[warning:~\]/);
+
+  // 3. renderPanel surfaces stale age, pace ETA, and providerIncident.
+  const harness = makeHarness({ report: staleAndIncidentReport });
+  module.default(harness.pi);
+  const quota = harness.commands.find((command) => command.name === "quota");
+  await quota.definition.handler("panel", harness.ctx);
+  const panel = plain(harness.widgets.at(-1).join("\n"));
+  assert.match(panel, /stale 4m/);
+  assert.match(panel, /runs out in 1h 0m/);
+  assert.match(panel, /status \(major\): Elevated API errors/);
+});
+

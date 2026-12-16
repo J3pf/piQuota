@@ -226,6 +226,55 @@ function extractBalance(provider) {
 }
 
 /**
+ * Extract an Omarchy 4 pay-as-you-go `spend` summary matching
+ * `/usr/share/omarchy/shell/plugins/agents/Main.qml:spendValue`:
+ *   `{ amount, cap, currency, days: [], through, utc: true, estimated: false }`
+ *
+ * Reads structured `provider.spend` (e.g. OpenRouter or Claude extra usage) and
+ * falls back to `provider.extraUsage` when `provider.spend` is not set.
+ *
+ * @param {import("../model.js").QuotaResult} provider
+ * @param {number} updatedAtMs
+ * @returns {{ amount: number, cap: number, currency: string, days: number[], through: string, utc: boolean, estimated: boolean } | undefined}
+ */
+function extractSpend(provider, updatedAtMs) {
+  if (!provider?.ok) return undefined;
+  let amount = null;
+  let rawCap = null;
+  let rawCurrency = null;
+
+  if (provider.spend && typeof provider.spend === "object") {
+    amount = provider.spend.amount;
+    rawCap = provider.spend.cap;
+    rawCurrency = provider.spend.currency;
+  } else if (provider.extraUsage && typeof provider.extraUsage === "object") {
+    amount = provider.extraUsage.used;
+    rawCap = provider.extraUsage.limit;
+    rawCurrency = provider.extraUsage.currency;
+  }
+
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
+    return undefined;
+  }
+  const cap = typeof rawCap === "number" && Number.isFinite(rawCap) && rawCap > 0 ? rawCap : 0;
+  const currency =
+    typeof rawCurrency === "string" && rawCurrency.trim() !== ""
+      ? redact(rawCurrency.trim())
+      : "USD";
+  const through = new Date(updatedAtMs).toISOString().slice(0, 10);
+
+  return {
+    amount,
+    cap,
+    currency,
+    days: [],
+    through,
+    utc: true,
+    estimated: false,
+  };
+}
+
+/**
  * @param {import("../model.js").QuotaResult} provider
  * @returns {string}
  */
@@ -250,8 +299,17 @@ function recordTierLabel(provider) {
  */
 export function buildRecord(provider, options = {}) {
   const now = options.now ?? Date.now();
+  const updatedAt =
+    typeof provider.updatedAt === "string" && provider.updatedAt
+      ? provider.updatedAt
+      : new Date(now).toISOString();
+  const parsedUpdatedAt = Date.parse(updatedAt);
+  const updatedAtMs = Number.isFinite(parsedUpdatedAt) ? parsedUpdatedAt : now;
+
   const limits = mapLimits(provider.windows, provider);
-  const failed = !provider.ok || limits.length === 0;
+  const balance = extractBalance(provider);
+  const spend = extractSpend(provider, updatedAtMs);
+  const failed = !provider.ok || (limits.length === 0 && !balance && !spend);
 
   if (failed && (provider.notConfigured === true || errorKind(provider.error) === "missing")) return null;
 
@@ -259,8 +317,14 @@ export function buildRecord(provider, options = {}) {
     ? describeError(provider.family, provider.error ?? "no usage windows", provider.sourceKind)
     : { usageStatusText: "", authHelpText: "" };
 
+  const staleAgeSec =
+    typeof provider.staleAgeSec === "number" && Number.isFinite(provider.staleAgeSec) && provider.staleAgeSec > 0
+      ? provider.staleAgeSec
+      : 0;
+  const limitsStale = provider.provenance === "sticky-cache";
+  const limitsFetchedAt = failed ? 0 : Math.max(0, Math.round(updatedAtMs - staleAgeSec * 1000));
+
   const id = recordId(provider.family);
-  const balance = extractBalance(provider);
   /** @type {Record<string, unknown>} */
   const record = {
     schemaVersion: SCHEMA_VERSION,
@@ -269,17 +333,19 @@ export function buildRecord(provider, options = {}) {
     ready: !failed,
     tierLabel: recordTierLabel(provider),
     limits: failed && limits.length === 0 ? [{ ...PLACEHOLDER_LIMIT }] : limits,
+    limitsStale,
+    limitsFetchedAt,
     usageStatusText: status.usageStatusText,
     authHelpText: status.authHelpText,
     hasLocalStats: false,
     hasPromptStats: false,
-    updatedAt:
-      typeof provider.updatedAt === "string" && provider.updatedAt
-        ? provider.updatedAt
-        : new Date(now).toISOString(),
+    updatedAt,
   };
   if (balance) {
     record.balance = balance;
+  }
+  if (spend) {
+    record.spend = spend;
   }
   return {
     id,
@@ -288,9 +354,48 @@ export function buildRecord(provider, options = {}) {
 }
 
 /**
+ * Map a built provider entry onto Omarchy 4's `accounts[]` item schema
+ * (see `/usr/share/omarchy/shell/plugins/agents/Main.qml:accountLines`).
+ * Never copies emails, tokens, or credential paths.
+ *
+ * @param {import("../model.js").QuotaResult} provider
+ * @param {Record<string, unknown>} rec
+ * @param {number} index
+ * @param {boolean} uniqueSourceKinds
+ * @returns {Record<string, unknown>}
+ */
+function buildAccountEntry(provider, rec, index, uniqueSourceKinds) {
+  const sourceTag = typeof provider.sourceKind === "string" && provider.sourceKind ? provider.sourceKind : provider.family;
+  const id = uniqueSourceKinds ? sourceTag : `${sourceTag}-${index + 1}`;
+  const tierLabel = String(rec.tierLabel || "");
+  /** @type {Record<string, unknown>} */
+  const entry = {
+    id,
+    name: redact(String(provider.label || rec.name || provider.family)),
+    plan: tierLabel,
+    tierLabel,
+    limits: Array.isArray(rec.limits) ? rec.limits : [],
+    stale: rec.limitsStale === true,
+    fetchedAt: typeof rec.limitsFetchedAt === "number" && Number.isFinite(rec.limitsFetchedAt) ? rec.limitsFetchedAt : 0,
+    usageStatusText: String(rec.usageStatusText || ""),
+    authHelpText: String(rec.authHelpText || ""),
+  };
+  if (rec.balance) {
+    entry.balance = rec.balance;
+  }
+  if (rec.spend) {
+    entry.spend = rec.spend;
+  }
+  return entry;
+}
+
+/**
  * One record per family, preferring healthy (`ok: true`) entries over degraded
- * ones while preserving first-seen family order. Never throws: a malformed or
- * unconfigured provider entry is skipped without blocking sibling entries.
+ * ones while preserving first-seen family order. When 2+ usable entries exist
+ * for the same family (e.g. `PI_QUOTA_ANTIGRAVITY_SOURCE=both` or multi-account
+ * Codex), attaches Omarchy 4's `accounts[]` array onto the primary record
+ * instead of discarding secondary entries. Never throws: malformed or
+ * unconfigured provider entries are skipped without blocking sibling entries.
  *
  * @param {import("../engine.js").PiQuotaReport} report
  * @param {{ now?: number, nativeFamilies?: Set<string> }} [options]
@@ -318,18 +423,29 @@ export function buildRecords(report, options = {}) {
       ...entries.filter((entry) => entry.ok === true),
       ...entries.filter((entry) => entry.ok !== true),
     ];
+    /** @type {Array<{ provider: import("../model.js").QuotaResult, built: { id: string, record: Record<string, unknown> } }>} */
+    const usable = [];
     for (const provider of ordered) {
       try {
         const built = buildRecord(provider, options);
         if (built) {
-          seen.add(family);
-          records.push(built);
-          break;
+          usable.push({ provider, built });
         }
       } catch {
         // A broken entry must not take the other providers' records down with it.
       }
     }
+    if (usable.length === 0) continue;
+    seen.add(family);
+    const primary = usable[0].built;
+    if (usable.length >= 2) {
+      const kinds = usable.map(({ provider }) => provider.sourceKind || "");
+      const uniqueSourceKinds = kinds.every((kind) => kind !== "") && new Set(kinds).size === kinds.length;
+      primary.record.accounts = usable.map(({ provider, built }, index) =>
+        buildAccountEntry(provider, built.record, index, uniqueSourceKinds),
+      );
+    }
+    records.push(primary);
   }
   return records;
 }

@@ -5,9 +5,11 @@ Instructions, architecture rules, and testing guidelines for AI coding agents wo
 ## Project Overview
 
 `piQuota` is a standalone, zero-dependency quota monitor for AI providers configured in the [Pi Coding Agent](https://github.com/earendil-works/pi) ecosystem. It aggregates real-time quota, reset countdowns, and subscription tiers across multiple AI providers (Claude, OpenAI Codex, Antigravity, OpenCode Go, GitHub Copilot, OpenRouter, and GitHub Actions) across multiple surfaces:
-- **Terminal CLI**: `piquota` (boxed widget, compact line, status, JSON).
+- **Terminal CLI**: `piquota` (boxed widget, compact line, status, `--watch`, `--notify`, `--incidents`, `--explain --json`, JSON).
+- **Waybar Module**: `piquota --waybar` emitting Pango-escaped `{ text, tooltip, class, percentage }` JSON.
+- **Passive Statusline Ingestion**: `piquota ingest <claude-statusline|agy-statusline>` capturing stdin rate-limit snapshots without touching credential stores.
 - **Pi TUI Extension**: `/quota`, custom editor rail widget, and gentle-pi sidebar integration.
-- **Omarchy Bar Panel**: `piquota omarchy` (and single-process `--sync-omarchy`) publishing `pi-*.json` usage records and provider SVG icons for Omarchy's desktop Agents bar.
+- **Omarchy Bar Panel**: `piquota omarchy` (and single-process `--sync-omarchy`) publishing Omarchy 4 `pi-*.json` usage records and provider SVG icons for Omarchy's desktop Agents bar.
 - **JSON & External Integrations**: `piquota --json` structured quota feed for `rp-host` and automation tools.
 
 ### Core Philosophy
@@ -76,9 +78,9 @@ Any modification to this codebase MUST uphold these non-negotiable guarantees:
    - Never print, log, cache, or transmit tokens, refresh tokens, session keys, or API keys.
    - Redact email addresses and identity markers in exported JSON artifacts via `src/http.js:redact`.
 4. **Filesystem Boundaries**:
-   - Caches and state files are restricted to `~/.cache/pi-quota/` and `~/.local/state/pi-quota/`.
+   - Caches and state files are restricted to `~/.cache/pi-quota/` (`usage.json`, `last-good.json`, `backoff.json`, `fetch.lock`, `incidents.json`) and `~/.local/state/pi-quota/` (`antigravity-projects.json`, `omarchy-assets-sync.json`, `statusline/{claude,antigravity}.json`, `notify-state.json`).
    - File writes must be atomic (exclusive temp file with `flag: "wx"` and random nonce, cleaned up on error, then `renameSync`).
-   - Explicit opt-in exception (Omarchy): `piquota omarchy` (and `--sync-omarchy`) may write (and remove stale) `pi-*.json` records in Omarchy's agents usage directory (`${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/` or `PI_QUOTA_OMARCHY_DIR`), atomically, and additively install missing non-prefixed provider SVG icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) into `omarchy-bar` agent plugins (never overwriting existing SVGs, and skipped when `PI_QUOTA_OMARCHY_DIR` redirects output without an explicit `home`). Records contain plan names, percentages, window labels, reset times, and prepaid USD balances (`balance`), never tokens or account identifiers. Omarchy's own records (`claude.json`, `codex.json`) are never touched.
+   - Explicit opt-in exception (Omarchy): `piquota omarchy` (and `--sync-omarchy`) may write (and remove stale) `pi-*.json` records in Omarchy's agents usage directory (`${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/` or `PI_QUOTA_OMARCHY_DIR`), atomically, and additively install missing non-prefixed provider SVG icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) into `omarchy-bar` agent plugins (never overwriting existing SVGs, and skipped when `PI_QUOTA_OMARCHY_DIR` redirects output without an explicit `home`). Records contain plan names, percentages, window labels, reset times, staleness metadata (`limitsStale`, `limitsFetchedAt`), prepaid USD balances (`balance`), pay-as-you-go `spend`, and redacted multi-account `accounts[]`, never tokens or raw email/account identifiers. Omarchy 4's native records (`claude.json`, `codex.json`, `agy.json`, `copilot.json`, `opencode.json`, `openrouter.json`) are never modified and are automatically deduplicated unless `PI_QUOTA_OMARCHY_ALL=1` or `--all` is set.
    - Explicit opt-in exception (stale lock recovery): abandoned Claude Code `.oauth_refresh.lock` directories are never removed during default read-only runs; removal requires explicit opt-in via `PI_QUOTA_RECOVER_STALE_LOCK=1`.
 5. **Graceful Degradation**:
    - Provider failures (network timeouts, 401s, 429 rate limits, malformed payloads) must degrade gracefully into typed error states (`isTransient`, `isAuthFailure`, `isThrottled`, `notConfigured`), never throwing unhandled exceptions that crash the CLI or the Pi TUI.

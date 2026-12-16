@@ -103,6 +103,10 @@ Codex JWT **payload** only (signature never verified, token never disclosed):
 | `OPENCODE_API_KEY` | supply the OpenCode Go API key directly (`GET /zen/go/v1/usage`) |
 | `OPENCODE_GO_AUTH_COOKIE`, `OPENCODE_GO_WORKSPACE_ID` | supply the opencode.ai session directly (fallback) |
 | `PI_QUOTA_COPILOT`, `PI_QUOTA_OPENROUTER` | force-enable GitHub Copilot or OpenRouter even when absent from `auth.json` |
+| `PI_QUOTA_STATUSLINE_TTL_SEC` | freshness TTL in seconds for passive statusline snapshots under `~/.local/state/pi-quota/statusline/` (default `180`) |
+| `PI_QUOTA_NOTIFY_THRESHOLDS` | comma-separated percentage thresholds (`1..100`) for `--notify` desktop alerts (default `80,95,100`) |
+| `PI_QUOTA_OMARCHY_ALL` | opt-in (`1`/`true`/`yes`/`on`) to bypass Omarchy 4 6-provider native deduplication (equivalent to `piquota omarchy --all`) |
+| `PI_QUOTA_OMARCHY_SKIP` | explicit comma-separated family skip list for `piquota omarchy` |
 | `ANTIGRAVITY_CLIENT_ID`, `ANTIGRAVITY_CLIENT_SECRET` | override the public Google client |
 | `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | relocate cache, state, cookie/workspace files (`pi-quota` subdirs), and the OpenCode CLI credential store (`${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json`) |
 | `NO_COLOR`, `TERM=dumb` | drop ANSI colour from every surface |
@@ -154,10 +158,18 @@ for `opencode.ai`.
 ## What leaves the machine
 
 Only read-only quota queries to the upstream provider APIs leave this machine
-(using the respective provider's own credential). Local outputs (`piquota --json`,
-`~/.cache/pi-quota/usage.json`, `~/.cache/pi-quota/last-good.json`, and
-`piquota omarchy`) emit percentages, window labels, reset timestamps, and
-plan names; no token, refresh token, cookie, session key, or raw e-mail address
-is ever written to exported JSON, cache files, or external records (e-mail
-addresses are redacted in `--json`, `usage.json`, and `last-good.json`, and
-hashed with SHA-256 when keying `antigravity-projects.json`).
+(using the respective provider's own credential). When `--incidents` is enabled
+and a provider suffers a transient failure, piQuota also checks public
+Statuspage.io JSON endpoints (`status.anthropic.com`, `status.openai.com`,
+`www.githubstatus.com`) with zero credentials or headers sent and caches the
+status for 5 minutes at `~/.cache/pi-quota/incidents.json`. Passive statusline
+snapshots (`piquota ingest`) read stdin locally without opening any credential
+file and persist sanitized windows under `~/.local/state/pi-quota/statusline/`.
+Local outputs (`piquota --json`, `piquota --waybar`, `piquota --explain --json`,
+`~/.cache/pi-quota/usage.json`, `~/.cache/pi-quota/last-good.json`,
+`~/.local/state/pi-quota/notify-state.json`, and `piquota omarchy`) emit
+percentages, window labels, reset timestamps, plan names, and optional spend/balance
+summaries; no token, refresh token, cookie, session key, or raw e-mail address
+is ever written to exported JSON, cache files, desktop notifications, or external
+records (e-mail addresses are redacted in `--json`, `usage.json`, and
+`last-good.json`, and hashed with SHA-256 when keying `antigravity-projects.json`).

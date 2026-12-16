@@ -9,6 +9,7 @@
  * @typedef {Object} ParsedArgs
  * @property {string[]} positionals
  * @property {boolean} json
+ * @property {boolean} waybar
  * @property {boolean} compact
  * @property {boolean | undefined} color
  * @property {boolean} noCache
@@ -20,6 +21,11 @@
  * @property {boolean} box
  * @property {boolean} syncOmarchy
  * @property {boolean} clearCache
+ * @property {boolean} notify
+ * @property {boolean} incidents
+ * @property {boolean} all
+ * @property {boolean} watch
+ * @property {number | null} watchIntervalSec
  * @property {number} ttlMs
  * @property {number} timeoutMs
  * @property {string[]} unknown          Flags this parser does not own.
@@ -35,7 +41,26 @@ const VALUE_FLAGS = new Set(["--ttl", "--timeout"]);
 const SUBCOMMAND_VALUE_FLAGS = new Set(["--wait"]);
 
 /** Boolean flags owned by a subcommand. */
-const SUBCOMMAND_FLAGS = new Set(["--paste", "--no-browser", "--no-refresh"]);
+const SUBCOMMAND_FLAGS = new Set(["--paste", "--no-browser", "--no-refresh", "--quiet", "-q"]);
+
+/**
+ * True when a token looks like an explicit numeric argument to `--watch`
+ * (including invalid numeric tokens such as `0`, `-5`, `Infinity`, or `NaN`),
+ * while leaving non-numeric positional family names (e.g. `claude`) and flags
+ * (e.g. `--compact`, `-c`) untouched.
+ *
+ * @param {string | undefined} value
+ * @returns {boolean}
+ */
+function isNumericWatchToken(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (trimmed === "") return false;
+  return (
+    /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(trimmed) ||
+    /^[+-]?(?:infinity|nan)$/i.test(trimmed)
+  );
+}
 
 /**
  * What to name in an "unknown flag" report.
@@ -54,7 +79,7 @@ function flagWithValue(flag, value) {
 
 /**
  * @param {string[]} argv
- * @param {{ defaultTtlMs?: number, defaultTimeoutMs?: number }} [defaults]
+ * @param {{ defaultTtlMs?: number, defaultTimeoutMs?: number, defaultWatchIntervalSec?: number }} [defaults]
  * @returns {ParsedArgs}
  */
 export function parseArgs(argv, defaults = {}) {
@@ -62,6 +87,7 @@ export function parseArgs(argv, defaults = {}) {
   const parsed = {
     positionals: [],
     json: false,
+    waybar: false,
     compact: false,
     color: undefined,
     noCache: false,
@@ -73,6 +99,11 @@ export function parseArgs(argv, defaults = {}) {
     box: false,
     syncOmarchy: false,
     clearCache: false,
+    notify: false,
+    incidents: false,
+    all: false,
+    watch: false,
+    watchIntervalSec: null,
     ttlMs: defaults.defaultTtlMs ?? 60_000,
     timeoutMs: defaults.defaultTimeoutMs ?? 15_000,
     unknown: [],
@@ -116,9 +147,35 @@ export function parseArgs(argv, defaults = {}) {
       continue;
     }
 
+    if (arg === "--watch") {
+      const next = argv[index + 1];
+      if (next !== undefined && next.trim() === "") {
+        index += 1;
+        parsed.unknown.push(arg);
+        continue;
+      }
+      if (isNumericWatchToken(next)) {
+        index += 1;
+        const number = Number(next.trim());
+        if (!Number.isFinite(number) || number <= 0) {
+          parsed.unknown.push(arg, next);
+          continue;
+        }
+        parsed.watch = true;
+        parsed.watchIntervalSec = number;
+        continue;
+      }
+      parsed.watch = true;
+      parsed.watchIntervalSec = defaults.defaultWatchIntervalSec ?? 30;
+      continue;
+    }
+
     switch (arg) {
       case "--json":
         parsed.json = true;
+        break;
+      case "--waybar":
+        parsed.waybar = true;
         break;
       case "--compact":
       case "-c":
@@ -156,6 +213,15 @@ export function parseArgs(argv, defaults = {}) {
         break;
       case "--clear-cache":
         parsed.clearCache = true;
+        break;
+      case "--notify":
+        parsed.notify = true;
+        break;
+      case "--incidents":
+        parsed.incidents = true;
+        break;
+      case "--all":
+        parsed.all = true;
         break;
       default:
         // Owned by a subcommand, which reads it from `raw` itself.

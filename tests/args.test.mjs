@@ -13,13 +13,14 @@
  */
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
+import { runWatchLoop } from "../bin/piquota.js";
 import { parseArgs } from "../src/cli/args.js";
 import { authOpenCode } from "../src/cli/commands/auth.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
@@ -507,6 +508,243 @@ test("warm healthy cache hit in CLI skips mergeLastGood without touching last-go
       { code: "ENOENT" },
       "warm healthy cache hit must skip mergeLastGood and never write last-good.json",
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("v0.16 flags parse cleanly and --watch never swallows positional families or accepts invalid numbers", () => {
+  const flags = parseArgs(["--waybar", "--notify", "--incidents", "--all"]);
+  assert.equal(flags.waybar, true);
+  assert.equal(flags.notify, true);
+  assert.equal(flags.incidents, true);
+  assert.equal(flags.all, true);
+  assert.deepEqual(flags.unknown, []);
+
+  // Subcommand --quiet and -q are accepted for `piquota ingest`.
+  assert.deepEqual(parseArgs(["ingest", "claude-statusline", "--quiet"]).unknown, []);
+  assert.deepEqual(parseArgs(["ingest", "claude-statusline", "-q"]).unknown, []);
+
+  // --watch bare and followed by a family name (does NOT swallow `claude`).
+  const watchBare = parseArgs(["--watch"]);
+  assert.equal(watchBare.watch, true);
+  assert.equal(watchBare.watchIntervalSec, 30);
+  assert.deepEqual(watchBare.unknown, []);
+
+  const watchFamily = parseArgs(["--watch", "claude"]);
+  assert.equal(watchFamily.watch, true);
+  assert.equal(watchFamily.watchIntervalSec, 30);
+  assert.deepEqual(watchFamily.positionals, ["claude"]);
+  assert.deepEqual(watchFamily.unknown, []);
+
+  const watchNumeric = parseArgs(["--watch", "15", "codex"]);
+  assert.equal(watchNumeric.watch, true);
+  assert.equal(watchNumeric.watchIntervalSec, 15);
+  assert.deepEqual(watchNumeric.positionals, ["codex"]);
+  assert.deepEqual(watchNumeric.unknown, []);
+
+  const watchThenShortFlag = parseArgs(["--watch", "-c"]);
+  assert.equal(watchThenShortFlag.watch, true);
+  assert.equal(watchThenShortFlag.compact, true);
+  assert.deepEqual(watchThenShortFlag.unknown, []);
+
+  // Invalid numeric values for --watch are rejected with exit 2.
+  for (const bad of ["0", "-5", "Infinity", "-Infinity", "NaN"]) {
+    const parsed = parseArgs(["--watch", bad]);
+    assert.equal(parsed.watch, false, `bad --watch value ${bad} must not enable watch`);
+    assert.deepEqual(parsed.positionals, [], `bad --watch value ${bad} must not leak into positionals`);
+    assert.deepEqual(parsed.unknown, ["--watch", bad]);
+  }
+  const badCli = runCli(["--watch", "0"]);
+  assert.equal(badCli.status, 2);
+  assert.match(badCli.stderr, /unknown flag: --watch 0/);
+});
+
+test("CLI supports --explain --json offline, piquota ingest, and --waybar from warm cache", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-v16-"));
+  try {
+    // 1. --explain --json runs completely offline and exits 0.
+    const explainRes = runCli(["claude", "--explain", "--json"], { home });
+    assert.equal(explainRes.status, 0, `stderr was: ${explainRes.stderr}`);
+    const explainJson = JSON.parse(explainRes.stdout);
+    assert.deepEqual(explainJson.families, ["claude"]);
+    assert.equal(typeof explainJson.sqliteAvailable, "boolean");
+    assert.ok(Array.isArray(explainJson.stores));
+
+    // 2. `piquota ingest claude-statusline --quiet` writes statusline snapshot atomically.
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_CACHE_HOME: join(home, ".cache"),
+      XDG_STATE_HOME: join(home, ".local", "state"),
+    };
+    const ingestRes = spawnSync(process.execPath, [CLI, "ingest", "claude-statusline", "--quiet"], {
+      encoding: "utf-8",
+      env,
+      input: JSON.stringify({
+        rate_limits: {
+          five_hour: { used_percentage: 27, resets_at: Math.floor((Date.now() + 7200_000) / 1000) },
+          seven_day: { used_percentage: 42, resets_at: Math.floor((Date.now() + 300_000_000) / 1000) },
+        },
+      }),
+    });
+    assert.equal(ingestRes.status, 0, `ingest stderr: ${ingestRes.stderr}`);
+    const snapshotPath = join(home, ".local", "state", "pi-quota", "statusline", "claude.json");
+    assert.equal(existsSync(snapshotPath), true, "ingest must persist claude statusline snapshot");
+
+    // 3. --waybar emits valid Waybar JSON from warm cache.
+    const cacheDir = join(home, ".cache", "pi-quota");
+    mkdirSync(cacheDir, { recursive: true });
+    const now = Date.now();
+    const codex = {
+      family: "codex",
+      label: "Codex (Pi)",
+      account: "alice@example.com",
+      plan: "plus",
+      primaryWindowId: "5h",
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 75,
+          remainingPercent: 25,
+          resetsAt: new Date(now + 3600_000).toISOString(),
+          resetsInSec: 3600,
+          windowSeconds: 18000,
+          note: null,
+        },
+      ],
+      error: null,
+      ok: true,
+      updatedAt: new Date(now).toISOString(),
+      source: "/tmp/auth.json",
+      expiresInMin: 60,
+    };
+    writeFileSync(
+      join(cacheDir, "usage.json"),
+      JSON.stringify({
+        savedAt: now,
+        partial: false,
+        familySavedAt: { codex: now },
+        report: {
+          engine: "pi-quota",
+          schemaVersion: 1,
+          readOnly: true,
+          generatedAt: new Date(now).toISOString(),
+          sources: [],
+          warnings: [],
+          providers: [codex],
+          byFamily: { codex: [codex] },
+        },
+      }),
+    );
+
+    const waybarRes = runCli(["codex", "--waybar"], { home });
+    assert.equal(waybarRes.status, 0, `waybar stderr: ${waybarRes.stderr}`);
+    const waybarJson = JSON.parse(waybarRes.stdout);
+    assert.equal(waybarJson.text, "X 75%");
+    assert.equal(waybarJson.class, "warning");
+    assert.equal(waybarJson.percentage, 75);
+    assert.equal(waybarJson.tooltip.includes("alice@example.com"), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("runWatchLoop respects maxTicks and CLI --watch exits 0 cleanly on SIGINT", async () => {
+  const frames = [];
+  let cycles = 0;
+  const code = await runWatchLoop({
+    intervalSec: 0.02,
+    maxTicks: 2,
+    isTty: false,
+    handleSignals: false,
+    write: (chunk) => frames.push(chunk),
+    fetchCycle: async (tick) => {
+      cycles += 1;
+      return { report: { tick }, cached: false, ageMs: 0 };
+    },
+    renderFrame: (report) => `frame:${report.tick}`,
+  });
+  assert.equal(code, 0);
+  assert.equal(cycles, 2);
+  assert.deepEqual(frames, ["frame:0\n", "frame:1\n"]);
+
+  // Spawn real CLI with --watch 60 --waybar on warm cache and send SIGINT after first frame.
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-cli-watch-"));
+  try {
+    const cacheDir = join(home, ".cache", "pi-quota");
+    mkdirSync(cacheDir, { recursive: true });
+    const now = Date.now();
+    const codex = {
+      family: "codex",
+      label: "Codex (Pi)",
+      account: "acct_1",
+      plan: "plus",
+      primaryWindowId: "5h",
+      windows: [{ id: "5h", label: "5h window", usedPercent: 20, remainingPercent: 80, resetsAt: null, resetsInSec: 3600, windowSeconds: 18000, note: null }],
+      error: null,
+      ok: true,
+      updatedAt: new Date(now).toISOString(),
+      source: "/tmp/auth.json",
+      expiresInMin: 60,
+    };
+    writeFileSync(
+      join(cacheDir, "usage.json"),
+      JSON.stringify({
+        savedAt: now,
+        partial: false,
+        familySavedAt: { codex: now },
+        report: {
+          engine: "pi-quota",
+          schemaVersion: 1,
+          readOnly: true,
+          generatedAt: new Date(now).toISOString(),
+          sources: [],
+          warnings: [],
+          providers: [codex],
+          byFamily: { codex: [codex] },
+        },
+      }),
+    );
+
+    const exitCode = await new Promise((resolveExit, rejectExit) => {
+      const child = spawn(process.execPath, [CLI, "codex", "--watch", "60", "--waybar"], {
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          XDG_CONFIG_HOME: join(home, ".config"),
+          XDG_CACHE_HOME: join(home, ".cache"),
+          XDG_STATE_HOME: join(home, ".local", "state"),
+          PI_AUTH_PATH: join(home, ".pi", "agent", "auth.json"),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let signaled = false;
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectExit(new Error("watch CLI did not exit after SIGINT"));
+      }, 10_000);
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk.toString("utf-8");
+        if (!signaled && stdout.includes("\n")) {
+          signaled = true;
+          assert.equal(JSON.parse(stdout.trim()).text, "X 20%");
+          child.kill("SIGINT");
+        }
+      });
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolveExit(status);
+      });
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        rejectExit(error);
+      });
+    });
+    assert.equal(exitCode, 0, "--watch must exit 0 cleanly on SIGINT");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

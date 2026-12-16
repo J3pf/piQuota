@@ -10,10 +10,12 @@ shuvquota, and it never writes to a credential file.
 
 | Surface | Command |
 | --- | --- |
-| Terminal | `piquota` · `piquota --json` · `piquota --status` · `piquota --compact` |
+| Terminal | `piquota` · `piquota --json` · `piquota --status` · `piquota --compact` · `piquota --watch [sec]` |
+| Waybar | `piquota --waybar` (native `{ text, tooltip, class, percentage }` JSON with Pango escaping) |
 | Pi TUI | `/quota` · `/usage` |
-| External / `rp-host` / automation | `piquota --json` (structured JSON feed with `primaryWindowId` and countdowns) |
-| Omarchy Bar Panel | `piquota omarchy` (or systemd user timer via `--omarchy-timer`) |
+| Passive statusline ingestion | `piquota ingest <claude-statusline\|agy-statusline>` (zero credential reads) |
+| External / `rp-host` / automation | `piquota --json` (structured JSON feed with `primaryWindowId`, pace ETA, and countdowns) |
+| Omarchy Bar Panel | `piquota omarchy [--all]` (or systemd user timer via `--omarchy-timer`) |
 
 > [!NOTE]
 > **Moshi Integration Removed in v0.11.0**: Previous versions included an integration with the Moshi mobile app and `moshi-hook`. Starting with v0.11.0, Moshi-specific commands and approval mirroring are removed in favor of direct local integrations such as `piquota --json` for `rp-host` / Rp-app and `piquota omarchy` for Omarchy.
@@ -48,8 +50,11 @@ shuvquota, and it never writes to a credential file.
   | Path | What |
   | --- | --- |
   | `~/.cache/pi-quota/usage.json` | the report cache |
+  | `~/.cache/pi-quota/fetch.lock`, `incidents.json` | cross-process single-flight fetch lock and 5-minute Statuspage incident cache |
   | `~/.cache/pi-quota/last-good.json`, `backoff.json` | sticky snapshots and throttle state |
   | `~/.local/state/pi-quota/antigravity-projects.json` | cached Cloud Code project IDs and preferred endpoints |
+  | `~/.local/state/pi-quota/statusline/{claude,antigravity}.json` | opt-in passive statusline snapshots written by `piquota ingest` |
+  | `~/.local/state/pi-quota/notify-state.json` | opt-in desktop notification threshold/reset hysteresis state (`--notify`) |
   | `${XDG_CONFIG_HOME:-~/.config}/pi-quota/opencode-cookie` | only after `piquota auth opencode`, mode `600` |
   | `${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/pi-*.json` | only when `piquota omarchy` or `--sync-omarchy` runs |
   | `~/.pi/agent/extensions/*.ts` | only by `install.sh` |
@@ -189,13 +194,18 @@ is reachable again.
 ## Commands
 
 ```bash
-piquota                 # boxed panel: ring, bar, % left, "reset in 3h 12m"
+piquota                 # boxed panel: ring, bar, % left, "reset in 3h 12m", pace ETA
 piquota claude codex    # only these families
 piquota github-actions  # GitHub Actions minutes (explicit opt-in; aliases: gh, actions)
 piquota --json          # normalized report (for rp-host, scripts, and automations)
+piquota --waybar        # Waybar custom-module JSON ({ text, tooltip, class, percentage })
+piquota --watch [sec]   # live in-process refresh loop with ticking countdowns (default 30s)
+piquota --notify        # send desktop alerts on threshold crossings & reset recovery
+piquota --incidents     # check public vendor Statuspage endpoints on transient failures
 piquota --compact       # one line per provider
 piquota --status        # single line with rings, for status bars
 piquota --explain       # which stores and fields are read (names only)
+piquota --explain --json # offline redacted diagnostic JSON (zero network requests)
 piquota --clear-cache   # delete the cache and exit
 piquota --no-color      # plain output
 piquota --ttl 300       # cache TTL in seconds (default 60)
@@ -211,7 +221,11 @@ piquota auth opencode --paste   # read the cookie from stdin instead
 piquota auth opencode --no-browser
 piquota auth opencode --wait 300
 
+piquota ingest claude-statusline # passive Claude Code v2.1.80+ statusLine JSON collector (stdin)
+piquota ingest agy-statusline    # passive Antigravity CLI statusLine JSON collector (stdin)
+
 piquota omarchy                 # write pi-*.json records for Omarchy's Agents panel
+piquota omarchy --all           # bypass Omarchy 4 native deduplication for all families
 piquota --json --sync-omarchy   # print JSON and sync Omarchy pi-*.json records in one pass
 ```
 
@@ -431,19 +445,23 @@ piquota --json --sync-omarchy    # emit JSON and sync pi-*.json in a single pass
 ./install.sh --omarchy-timer     # also run it every 5 minutes (systemd user timer)
 ```
 
-- Records are named `pi-<family>.json`, so they never overwrite Omarchy's own
-  `claude.json` / `codex.json`. They hold plan names, used percentages, window
-  labels and reset times only; no tokens, accounts or e-mail addresses. Missing
-  provider SVG icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) are
-  installed additively and never overwritten.
+- Records are named `pi-<family>.json`, so they never overwrite Omarchy 4's native
+  `claude.json`, `codex.json`, `agy.json`, `copilot.json`, `opencode.json`, or
+  `openrouter.json`. Records emit full Omarchy 4 `schemaVersion: 1` fields
+  (`limits`, `limitsStale`, `limitsFetchedAt`, prepaid `balance`, pay-as-you-go
+  `spend`, and multi-account `accounts[]` when 2+ usable accounts exist for a
+  family) with zero tokens, raw emails, or credential paths. Missing provider SVG
+  icons (`opencode-go.svg`, `copilot.svg`, `openrouter.svg`) are installed
+  additively and never overwritten.
 - A provider with a failing sign-in shows a status and a help line instead of
   limits. A provider that is not configured gets no record, and a stale
   `pi-*.json` is removed on the next run.
-- Omarchy's native collectors already track Claude and Codex with local token statistics, so
-  `piquota omarchy` skips `claude` / `codex` when their native `<family>.json` already carries
-  rate-limit windows. When a native record only has local stats (`"limits": []`) and Pi has live
-  quota windows, `pi-<family>.json` is published as `Codex (Pi)` / `Claude (Pi)` so both tabs
-  remain distinguishable (override with `PI_QUOTA_OMARCHY_SKIP`).
+- Omarchy 4's native collectors cover Claude, Codex, Antigravity, Copilot, OpenCode,
+  and OpenRouter, so `piquota omarchy` automatically skips any of those 6 families
+  whose native `<file>.json` already carries fresh, ready, usable `limits`,
+  `balance`, or `spend` data (while still covering missing, stale, or failed natives
+  and `github-actions`). Set `PI_QUOTA_OMARCHY_ALL=1` or pass `piquota omarchy --all`
+  to bypass native deduplication, or `PI_QUOTA_OMARCHY_SKIP` to pin skipped families.
 - `PI_QUOTA_OMARCHY_DIR` overrides the output directory. `./install.sh --uninstall`
   removes the timer and the `pi-*.json` records.
 
@@ -463,14 +481,18 @@ src/providers/github-actions.js  plan-derived org Actions minutes via authentica
 src/providers/antigravity-oauth.js  in-memory refresh with Google's public client
 src/providers/antigravity-agy.js    `agy --print /usage` quota for bridge/ACP installs
 src/providers/backoff.js       per-family throttle state
+src/providers/incidents.js     lazy public Statuspage.io incident lookup (5 min cache)
+src/statusline/ingest.js       passive Claude Code & agy statusLine snapshot reader/writer
 src/sticky.js                  last-good snapshots and transient/throttle recovery
 src/engine.js                  collectQuota() -> one normalized report
-src/model.js                   window normalization, percent and reset parsing
-src/render/{theme,panel}.js    colors, thresholds, rings, bars, boxed panel
-src/cache.js                   report cache at ~/.cache/pi-quota/usage.json
-src/omarchy/record.js          pure mapping from the report to Omarchy usage records
+src/model.js                   window normalization, pace ETA, percent and reset parsing
+src/render/{theme,panel,waybar}.js  colors, rings, bars, boxed panel, and Waybar JSON
+src/notify.js                  opt-in desktop threshold & reset recovery alerts
+src/cache.js                   report cache + cross-process single-flight fetch.lock
+src/omarchy/record.js          pure mapping from the report to Omarchy 4 usage records
 src/omarchy/publish.js         atomic writer for pi-*.json, and stale-record cleanup
 src/cli/args.js                argument parsing, and the flag/positional split
+src/cli/commands/ingest.js     `piquota ingest <claude-statusline|agy-statusline>` handler
 src/exec.js                    the one place that spawns foreign binaries (gh, agy)
 src/http.js                    fetch wrapper: timeouts, JSON, redaction
 contrib/systemd/               user service and timer behind `install.sh --omarchy-timer`
@@ -499,7 +521,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 414 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 429 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store

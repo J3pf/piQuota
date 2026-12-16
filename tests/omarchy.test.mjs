@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
+  NATIVE_BY_FAMILY,
   inspectNativeRecords,
   nativeFamilies,
   preSkippedFamilies,
@@ -57,6 +58,8 @@ test("a healthy provider maps to a ready record with fractional used percent", (
       { label: "5h window", title: "Session", percent: 0.25, resetsAt: "2026-10-04T10:00:00.000Z" },
       { label: "Weekly window", title: "Weekly", percent: 0.405, resetsAt: "" },
     ],
+    limitsStale: false,
+    limitsFetchedAt: NOW,
     usageStatusText: "",
     authHelpText: "",
     hasLocalStats: false,
@@ -149,10 +152,10 @@ test("publishRecords writes valid JSON atomically and leaves no temp files", () 
     assert.equal(JSON.parse(readFileSync(join(dir, "pi-claude.json"), "utf-8")).id, "pi-claude");
     assert.deepEqual(readdirSync(dir), ["pi-claude.json"]);
 
-    // A second run with identical data but a later timestamp does not rewrite the file on disk.
+    // A second run with identical data and same limitsFetchedAt but a later updatedAt does not rewrite the file on disk.
     const unchangedContentBefore = readFileSync(join(dir, "pi-claude.json"), "utf-8");
     publishRecords(
-      buildRecords(/** @type {any} */ ({ providers: [provider({ updatedAt: "2026-10-04T06:00:00.000Z" })] }), { now: NOW + 3600_000 }),
+      [{ id: records[0].id, record: { ...records[0].record, updatedAt: "2026-10-04T06:00:00.000Z" } }],
       { dir },
     );
     assert.equal(readFileSync(join(dir, "pi-claude.json"), "utf-8"), unchangedContentBefore);
@@ -1069,5 +1072,189 @@ test("JD2-I06: inspectNativeRecords normalizes numeric Unix-second updatedAt epo
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Omarchy 4 native deduplication covers all 6 providers, balance/spend liveness, and PI_QUOTA_OMARCHY_ALL override", async () => {
+  assert.deepEqual(NATIVE_BY_FAMILY, {
+    claude: "claude.json",
+    codex: "codex.json",
+    antigravity: "agy.json",
+    copilot: "copilot.json",
+    "opencode-go": "opencode.json",
+    openrouter: "openrouter.json",
+  });
+
+  const dir = tempDir();
+  try {
+    const freshIso = new Date(NOW - 5 * 60_000).toISOString();
+    const staleIso = new Date(NOW - 45 * 60_000).toISOString();
+
+    writeFileSync(join(dir, "claude.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.2 }], updatedAt: freshIso }));
+    writeFileSync(join(dir, "codex.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.3 }], updatedAt: freshIso }));
+    writeFileSync(join(dir, "agy.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.4 }], updatedAt: freshIso }));
+    writeFileSync(join(dir, "copilot.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.5 }], updatedAt: freshIso }));
+    writeFileSync(join(dir, "opencode.json"), JSON.stringify({ ready: true, balance: { remaining: 12.5 }, updatedAt: freshIso }));
+    writeFileSync(join(dir, "openrouter.json"), JSON.stringify({ ready: true, spend: { amount: 4.25, cap: 0 }, updatedAt: freshIso }));
+
+    const inspected = inspectNativeRecords(dir, { now: NOW });
+    assert.deepEqual(
+      [...inspected.hasLimits].sort(),
+      ["antigravity", "claude", "codex", "copilot", "opencode-go", "openrouter"],
+    );
+    assert.deepEqual(
+      [...preSkippedFamilies({}, dir, { inspected })].sort(),
+      ["antigravity", "claude", "codex", "copilot", "opencode-go", "openrouter"],
+    );
+
+    // Stale agy.json does not suppress antigravity, and unready openrouter.json does not suppress openrouter.
+    writeFileSync(join(dir, "agy.json"), JSON.stringify({ ready: true, limits: [{ percent: 0.4 }], updatedAt: staleIso }));
+    writeFileSync(join(dir, "openrouter.json"), JSON.stringify({ ready: false, spend: { amount: 4.25 }, updatedAt: freshIso }));
+    const partial = inspectNativeRecords(dir, { now: NOW });
+    assert.equal(partial.hasLimits.has("antigravity"), false);
+    assert.equal(partial.hasLimits.has("openrouter"), false);
+    assert.deepEqual(
+      [...skippedFamilies({}, dir, [], partial)].sort(),
+      ["claude", "codex", "copilot", "opencode-go"],
+    );
+
+    // PI_QUOTA_OMARCHY_ALL=1 and options.includeNative bypass native deduplication.
+    assert.deepEqual([...preSkippedFamilies({ PI_QUOTA_OMARCHY_ALL: "1" }, dir, { inspected })], []);
+    assert.deepEqual([...preSkippedFamilies({}, dir, { inspected, includeNative: true })], []);
+    assert.deepEqual([...skippedFamilies({ PI_QUOTA_OMARCHY_ALL: "true" }, dir, [], inspected)], []);
+    assert.deepEqual([...skippedFamilies({}, dir, [], inspected, { includeNative: true })], []);
+
+    const report = {
+      providers: [
+        provider({ family: "claude" }),
+        provider({ family: "antigravity", label: "Antigravity (Pi)" }),
+        provider({ family: "openrouter", label: "OpenRouter (Pi)" }),
+      ],
+    };
+    const code = await runOmarchyCommand({
+      load: async () => /** @type {any} */ (report),
+      dir,
+      env: {},
+      inspected,
+      includeNative: true,
+      quiet: true,
+    });
+    assert.equal(code, 0);
+    assert.equal(existsSync(join(dir, "pi-claude.json")), true);
+    assert.equal(existsSync(join(dir, "pi-antigravity.json")), true);
+    assert.equal(existsSync(join(dir, "pi-openrouter.json")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Omarchy 4 record emits limitsStale, limitsFetchedAt, spend, and supports spend-only healthy records", () => {
+  const sticky = buildRecord(
+    provider({
+      provenance: "sticky-cache",
+      staleAgeSec: 300,
+      updatedAt: "2026-10-04T05:00:00.000Z",
+    }),
+    { now: NOW },
+  );
+  assert.equal(sticky.record.limitsStale, true);
+  assert.equal(sticky.record.limitsFetchedAt, NOW - 300_000);
+
+  const failed = buildRecord(
+    provider({ ok: false, windows: [], error: "HTTP 503" }),
+    { now: NOW },
+  );
+  assert.equal(failed.record.limitsStale, false);
+  assert.equal(failed.record.limitsFetchedAt, 0);
+
+  // Healthy spend-only provider (0 limits) is ready: true with Omarchy 4 spend payload.
+  const spendOnly = buildRecord(
+    provider({
+      family: "openrouter",
+      label: "OpenRouter (Pi)",
+      windows: [],
+      spend: { amount: 14.75, cap: 50, currency: "USD" },
+    }),
+    { now: NOW },
+  );
+  assert.equal(spendOnly.record.ready, true);
+  assert.deepEqual(spendOnly.record.limits, []);
+  assert.deepEqual(spendOnly.record.spend, {
+    amount: 14.75,
+    cap: 50,
+    currency: "USD",
+    days: [],
+    through: "2026-10-04",
+    utc: true,
+    estimated: false,
+  });
+
+  // Uncapped spend emits cap: 0.
+  const uncapped = buildRecord(
+    provider({
+      family: "openrouter",
+      label: "OpenRouter (Pi)",
+      windows: [],
+      spend: { amount: 3.5, cap: null, currency: "USD" },
+    }),
+    { now: NOW },
+  );
+  assert.equal(uncapped.record.ready, true);
+  assert.equal(uncapped.record.spend.cap, 0);
+});
+
+test("buildRecords emits Omarchy 4 accounts[] for multi-account families without leaking emails or tokens", () => {
+  const report = {
+    providers: [
+      provider({
+        family: "antigravity",
+        label: "Antigravity (agy CLI)",
+        account: "alice@example.com",
+        plan: "pro",
+        sourceKind: "agy-cli",
+        provenance: "cli-usage",
+        windows: [{ id: "5h", label: "5h window", usedPercent: 15, remainingPercent: 85, resetsAt: "2026-10-04T10:00:00.000Z" }],
+      }),
+      provider({
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        account: "bob@example.com",
+        plan: "free",
+        sourceKind: "pi",
+        provenance: "sticky-cache",
+        staleAgeSec: 120,
+        windows: [{ id: "5h", label: "5h window", usedPercent: 60, remainingPercent: 40, resetsAt: "2026-10-04T10:00:00.000Z" }],
+      }),
+    ],
+  };
+
+  const records = buildRecords(/** @type {any} */ (report), { now: NOW });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].id, "pi-antigravity");
+  assert.equal(records[0].record.ready, true);
+  assert.ok(Array.isArray(records[0].record.accounts));
+  assert.equal(records[0].record.accounts.length, 2);
+
+  const [first, second] = records[0].record.accounts;
+  assert.equal(first.id, "agy-cli");
+  assert.equal(first.name, "Antigravity (agy CLI)");
+  assert.equal(first.plan, "pro");
+  assert.equal(first.tierLabel, "pro");
+  assert.equal(first.stale, false);
+  assert.equal(first.fetchedAt, NOW);
+  assert.equal(first.limits[0].percent, 0.15);
+  assert.equal(first.usageStatusText, "");
+  assert.equal(first.authHelpText, "");
+
+  assert.equal(second.id, "pi");
+  assert.equal(second.name, "Antigravity (Pi)");
+  assert.equal(second.plan, "free");
+  assert.equal(second.tierLabel, "free");
+  assert.equal(second.stale, true);
+  assert.equal(second.fetchedAt, NOW - 120_000);
+  assert.equal(second.limits[0].percent, 0.6);
+
+  const serialized = JSON.stringify(records);
+  assert.equal(serialized.includes("alice@example.com"), false);
+  assert.equal(serialized.includes("bob@example.com"), false);
 });
 
