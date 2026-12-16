@@ -499,7 +499,12 @@ function clipVisible(text: string, width: number): string {
 
 const WEEKLY_ALERT_PERCENT = 60;
 
+function isAuxiliaryWindow(window: QuotaWindow): boolean {
+  return /^(?:weekly-(?:opus|sonnet|oauth)|code-review|extra-)/i.test(window.id);
+}
+
 function isFiveHour(window: QuotaWindow): boolean {
+  if (isAuxiliaryWindow(window)) return false;
   return (
     window.id === "5h" ||
     /5h|session|hour/i.test(`${window.id} ${window.label}`) ||
@@ -508,6 +513,7 @@ function isFiveHour(window: QuotaWindow): boolean {
 }
 
 function isWeekly(window: QuotaWindow): boolean {
+  if (isAuxiliaryWindow(window)) return false;
   return (
     window.id === "weekly" ||
     /week|7d|7-day|seven/i.test(`${window.id} ${window.label}`) ||

@@ -11,6 +11,7 @@
  * notification daemons or unwritable state directories.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -276,13 +277,36 @@ export async function notifyReport(report, options = {}) {
   const events = [];
   let stateChanged = false;
 
+  /** @type {Map<string, number>} */
+  const groupCounts = new Map();
+  for (const provider of providers) {
+    if (!provider || provider.ok !== true || provider.notConfigured === true) continue;
+    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
+    groupCounts.set(groupKey, (groupCounts.get(groupKey) ?? 0) + 1);
+  }
+  /** @type {Map<string, number>} */
+  const groupSeen = new Map();
+  /** @type {Set<string>} */
+  const usedKeys = new Set();
+
   for (const provider of providers) {
     if (!provider || provider.ok !== true || provider.notConfigured === true) continue;
     const window = pickNotifyWindow(provider);
     if (!window || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
 
     const used = Math.min(100, Math.max(0, window.usedPercent));
-    const key = `${provider.family}:${provider.sourceKind ?? "pi"}:${window.id}`;
+    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
+    const groupIdx = groupSeen.get(groupKey) ?? 0;
+    groupSeen.set(groupKey, groupIdx + 1);
+    let key = `${groupKey}:${window.id}`;
+    if ((groupCounts.get(groupKey) ?? 0) > 1) {
+      const acct = typeof provider.account === "string" && provider.account.trim() !== "" && provider.account !== "unknown"
+        ? createHash("sha256").update(provider.account.trim()).digest("hex").slice(0, 8)
+        : `idx${groupIdx}`;
+      key = `${key}:${acct}`;
+      if (usedKeys.has(key)) key = `${key}#${groupIdx}`;
+    }
+    usedKeys.add(key);
     const prev = state.windows[key] ?? { lastThreshold: 0, resetsAt: null, updatedAt: 0 };
     const nextResetsAt = typeof window.resetsAt === "string" && window.resetsAt.trim() !== "" ? window.resetsAt : null;
 

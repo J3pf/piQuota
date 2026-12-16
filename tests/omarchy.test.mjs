@@ -1159,6 +1159,19 @@ test("Omarchy 4 record emits limitsStale, limitsFetchedAt, spend, and supports s
   assert.equal(sticky.record.limitsStale, true);
   assert.equal(sticky.record.limitsFetchedAt, NOW - 300_000);
 
+  // Real mergeLastGood output preserves original updatedAt (T0) alongside staleAgeSec = (now - T0) / 1000;
+  // buildRecord must not double-subtract staleAgeSec from updatedAt.
+  const stickyReal = buildRecord(
+    provider({
+      provenance: "sticky-cache",
+      staleAgeSec: 1800,
+      updatedAt: new Date(NOW - 1_800_000).toISOString(),
+    }),
+    { now: NOW },
+  );
+  assert.equal(stickyReal.record.limitsStale, true);
+  assert.equal(stickyReal.record.limitsFetchedAt, NOW - 1_800_000);
+
   const failed = buildRecord(
     provider({ ok: false, windows: [], error: "HTTP 503" }),
     { now: NOW },

@@ -322,7 +322,11 @@ export function buildRecord(provider, options = {}) {
       ? provider.staleAgeSec
       : 0;
   const limitsStale = provider.provenance === "sticky-cache";
-  const limitsFetchedAt = failed ? 0 : Math.max(0, Math.round(updatedAtMs - staleAgeSec * 1000));
+  const limitsFetchedAt = failed
+    ? 0
+    : limitsStale && staleAgeSec > 0
+      ? Math.max(0, Math.round(now - staleAgeSec * 1000))
+      : Math.max(0, Math.round(updatedAtMs));
 
   const id = recordId(provider.family);
   /** @type {Record<string, unknown>} */

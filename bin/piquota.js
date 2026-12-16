@@ -524,7 +524,7 @@ async function main() {
 
   if (args.watch) {
     const intervalSec = args.watchIntervalSec ?? 30;
-    const watchTtlMs = Math.min(args.ttlMs, Math.max(1_000, Math.floor(intervalSec * 1000)));
+    const watchTtlMs = Math.min(args.ttlMs, Math.max(500, Math.floor(intervalSec * 1000) - 500));
     return runWatchLoop({
       intervalSec,
       fetchCycle: (tickIndex) =>

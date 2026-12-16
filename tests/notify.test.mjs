@@ -190,3 +190,51 @@ test("dispatchDesktopNotification uses safe argv passing on Linux and macOS and 
   const failed = await dispatchDesktopNotification(trickyEvent, { platform: "linux", runCommand: failingRun });
   assert.equal(failed, false);
 });
+
+test("notifyReport disambiguates multi-account providers sharing family+sourceKind without colliding or leaking emails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-notify-multi-"));
+  try {
+    const statePath = join(dir, "notify-state.json");
+    const dispatched = [];
+    const runCommand = async (cmd, args) => {
+      dispatched.push({ cmd, args });
+      return { status: 0, stdout: "", stderr: "", error: null, timedOut: false };
+    };
+    const report = {
+      providers: [
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "alice@example.com",
+          sourceKind: "pi",
+          ok: true,
+          windows: [{ id: "5h", label: "5h window", usedPercent: 85, remainingPercent: 15, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "bob@example.com",
+          sourceKind: "pi",
+          ok: true,
+          windows: [{ id: "5h", label: "5h window", usedPercent: 5, remainingPercent: 95, resetsAt: "2030-01-01T05:00:00.000Z" }],
+        },
+      ],
+    };
+
+    const first = await notifyReport(report, { statePath, platform: "linux", runCommand, now: 1_900_000_000_000 });
+    assert.equal(first.events.length, 1, "account 2 at 5% must not emit a false reset for account 1 at 85%");
+    assert.equal(first.events[0].type, "threshold");
+    assert.equal(first.events[0].threshold, 80);
+
+    // Repeat run with identical state emits zero duplicate alerts.
+    const second = await notifyReport(report, { statePath, platform: "linux", runCommand, now: 1_900_000_060_000 });
+    assert.equal(second.events.length, 0);
+
+    // Persisted state must not leak raw email addresses.
+    const rawState = readFileSync(statePath, "utf8");
+    assert.equal(rawState.includes("alice@example.com"), false);
+    assert.equal(rawState.includes("bob@example.com"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
