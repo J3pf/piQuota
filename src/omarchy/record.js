@@ -274,6 +274,37 @@ function extractSpend(provider, updatedAtMs) {
 }
 
 /**
+ * Extract sanitized Omarchy 4 `resetCredits` (`{ available, nextExpiresAt, expirations }`)
+ * matching `/usr/share/omarchy/shell/plugins/agents/Main.qml:513` and `:359`.
+ *
+ * @param {import("../model.js").QuotaResult} provider
+ * @returns {import("../model.js").ResetCredits | undefined}
+ */
+function extractResetCredits(provider) {
+  if (!provider?.ok || !provider.resetCredits || typeof provider.resetCredits !== "object") {
+    return undefined;
+  }
+  const rawAvailable = Number(provider.resetCredits.available);
+  if (!Number.isFinite(rawAvailable) || rawAvailable <= 0) {
+    return undefined;
+  }
+  const parseIso = (value) => {
+    if (typeof value !== "string" || value.trim() === "") return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  };
+  const expirations = Array.isArray(provider.resetCredits.expirations)
+    ? provider.resetCredits.expirations.map(parseIso).filter((ts) => ts !== null)
+    : [];
+  const nextExpiresAt = parseIso(provider.resetCredits.nextExpiresAt) ?? expirations[0] ?? null;
+  return {
+    available: Math.floor(rawAvailable),
+    nextExpiresAt,
+    expirations,
+  };
+}
+
+/**
  * @param {import("../model.js").QuotaResult} provider
  * @returns {string}
  */
@@ -308,6 +339,7 @@ export function buildRecord(provider, options = {}) {
   const limits = mapLimits(provider.windows, provider);
   const balance = extractBalance(provider);
   const spend = extractSpend(provider, updatedAtMs);
+  const resetCredits = extractResetCredits(provider);
   const failed = !provider.ok || (limits.length === 0 && !balance && !spend);
 
   if (failed && (provider.notConfigured === true || errorKind(provider.error) === "missing")) return null;
@@ -354,6 +386,9 @@ export function buildRecord(provider, options = {}) {
   if (spend) {
     record.spend = spend;
   }
+  if (resetCredits) {
+    record.resetCredits = resetCredits;
+  }
   return {
     id,
     record,
@@ -392,6 +427,9 @@ function buildAccountEntry(provider, rec, index, uniqueSourceKinds) {
   }
   if (rec.spend) {
     entry.spend = rec.spend;
+  }
+  if (rec.resetCredits) {
+    entry.resetCredits = rec.resetCredits;
   }
   return entry;
 }

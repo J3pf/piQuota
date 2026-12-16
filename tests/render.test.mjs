@@ -29,6 +29,7 @@ import {
   parseReset,
   sanitizeQuotaResultForExport,
   selectPrimaryWindow,
+  workingSecondsBetween,
 } from "../src/model.js";
 
 /** @param {Partial<import("../src/model.js").QuotaWindow>} overrides */
@@ -807,5 +808,147 @@ test("JD3-I01: sanitizeQuotaResultForExport redacts label, plan, and currency; C
   assert.equal(extraWin.label.includes(secretEmail), false, "Codex additional_rate_limits label must redact emails");
   assert.equal(extraWin.label.includes("CODEXSECRET98765"), false, "Codex additional_rate_limits label must redact tokens");
   assert.equal(extraWin.id.includes("ops"), false, "Codex additional_rate_limits id must not leak email username");
+});
+
+test("work-days pacing counts Mon-Fri UTC seconds for weekly windows and preserves calendar mode otherwise", () => {
+  // Monday 2026-10-05T00:00:00Z -> Monday 2026-10-12T00:00:00Z (7 full days = 5 working days)
+  const monStart = Date.parse("2026-10-05T00:00:00.000Z");
+  const nextMon = Date.parse("2026-10-12T00:00:00.000Z");
+  const wedNoon = Date.parse("2026-10-07T12:00:00.000Z");
+  const tueNoon = Date.parse("2026-10-06T12:00:00.000Z");
+  const satNoon = Date.parse("2026-10-10T12:00:00.000Z");
+
+  assert.equal(workingSecondsBetween(monStart, nextMon), 5 * 86_400);
+  assert.equal(workingSecondsBetween(Date.parse("2026-10-10T06:00:00.000Z"), Date.parse("2026-10-11T18:00:00.000Z")), 0);
+  assert.equal(
+    workingSecondsBetween(Date.parse("2026-10-09T12:00:00.000Z"), Date.parse("2026-10-12T12:00:00.000Z")),
+    86_400,
+  );
+
+  const weeklyWin = {
+    id: "weekly",
+    label: "Weekly window",
+    usedPercent: 50,
+    remainingPercent: 50,
+    resetsAt: new Date(nextMon).toISOString(),
+    resetsInSec: Math.round((nextMon - wedNoon) / 1000),
+    windowSeconds: 7 * 86_400,
+    note: null,
+  };
+
+  // Calendar mode (default): 2.5 / 7 = 35.7% elapsed -> +14.3% deficit, no mode field
+  const calPace = computeWindowPace(weeklyWin, wedNoon, { env: {} });
+  assert.equal(calPace?.elapsedPercent, 35.7);
+  assert.equal(calPace?.status, "deficit");
+  assert.equal("mode" in (calPace ?? {}), false);
+
+  // Workdays mode: 2.5 / 5 = 50.0% elapsed -> 0% delta, on-pace, mode: "workdays"
+  const workPace = computeWindowPace(weeklyWin, wedNoon, { workdays: true });
+  assert.deepEqual(workPace, {
+    elapsedPercent: 50,
+    deltaPercent: 0,
+    status: "on-pace",
+    runsOutInSec: null,
+    lastsUntilReset: true,
+    mode: "workdays",
+  });
+
+  // Env flag activates workdays mode
+  const envPace = computeWindowPace(weeklyWin, wedNoon, { env: { PI_QUOTA_PACE_WORKDAYS: "1" } });
+  assert.equal(envPace?.mode, "workdays");
+  assert.equal(envPace?.elapsedPercent, 50);
+
+  // Workdays deficit projects runsOutInSec onto remaining working seconds
+  const hotWeekly = { ...weeklyWin, usedPercent: 60, remainingPercent: 40, resetsInSec: Math.round((nextMon - tueNoon) / 1000) };
+  const hotWorkPace = computeWindowPace(hotWeekly, tueNoon, { workdays: true });
+  assert.equal(hotWorkPace?.elapsedPercent, 30);
+  assert.equal(hotWorkPace?.deltaPercent, 30);
+  assert.equal(hotWorkPace?.status, "deficit");
+  assert.equal(hotWorkPace?.lastsUntilReset, false);
+  assert.equal(hotWorkPace?.runsOutInSec, 86_400);
+  assert.equal(hotWorkPace?.mode, "workdays");
+
+  // Weekend after 5 full workdays -> 100% elapsed, lasts until reset
+  const weekendWin = { ...weeklyWin, usedPercent: 80, remainingPercent: 20, resetsInSec: Math.round((nextMon - satNoon) / 1000) };
+  const weekendPace = computeWindowPace(weekendWin, satNoon, { workdays: true });
+  assert.equal(weekendPace?.elapsedPercent, 100);
+  assert.equal(weekendPace?.lastsUntilReset, true);
+  assert.equal(weekendPace?.runsOutInSec, null);
+
+  // 5h intraday windows ignore workdays mode and preserve exact calendar shape
+  const fiveHour = computeWindowPace(
+    { id: "5h", label: "5h window", usedPercent: 50, resetsInSec: 9000, windowSeconds: 18_000 },
+    wedNoon,
+    { workdays: true },
+  );
+  assert.equal("mode" in (fiveHour ?? {}), false);
+});
+
+test("sanitizeQuotaResultForExport sanitizes resetCredits, sparkline, recentBurnPctPerHour, and history", () => {
+  const dirty = providerFixture({
+    resetCredits: /** @type {any} */ ({
+      available: 2.9,
+      nextExpiresAt: "2030-01-10T00:00:00Z",
+      expirations: ["2030-01-10T00:00:00Z", "alice@example.com sk-secret"],
+      secretEmail: "leak@example.com",
+    }),
+    windows: [
+      windowFixture({
+        sparkline: "▁▂▄▆",
+        recentBurnPctPerHour: 12.34,
+        history: /** @type {any} */ ([
+          { ts: 1_800_000_000_000, used: 10.25, extra: "leak@example.com" },
+          { ts: "bad", used: 20 },
+        ]),
+      }),
+      windowFixture({
+        id: "weekly",
+        sparkline: "leak@example.com",
+        recentBurnPctPerHour: -5,
+      }),
+    ],
+  });
+
+  const clean = sanitizeQuotaResultForExport(dirty);
+  assert.deepEqual(clean.resetCredits, {
+    available: 2,
+    nextExpiresAt: "2030-01-10T00:00:00.000Z",
+    expirations: ["2030-01-10T00:00:00.000Z"],
+  });
+  assert.equal(clean.windows[0].sparkline, "▁▂▄▆");
+  assert.equal(clean.windows[0].recentBurnPctPerHour, 12.3);
+  assert.deepEqual(clean.windows[0].history, [{ ts: 1_800_000_000_000, used: 10.3 }]);
+  assert.equal(clean.windows[1].sparkline, null);
+  assert.equal(clean.windows[1].recentBurnPctPerHour, null);
+  const serialized = JSON.stringify(clean);
+  assert.equal(serialized.includes("leak@example.com"), false);
+  assert.equal(serialized.includes("sk-secret"), false);
+});
+
+test("renderProviderLines and renderPanel display sparklines and reset credits while keeping uniform box width", () => {
+  const plainPaint = (_key, text) => text;
+  const singleCredit = providerFixture({
+    resetCredits: { available: 1, nextExpiresAt: "2030-01-10T00:00:00.000Z", expirations: ["2030-01-10T00:00:00.000Z"] },
+    windows: [windowFixture({ sparkline: "▁▂▃▄▅▆" })],
+  });
+  const multiCredits = providerFixture({
+    resetCredits: { available: 3, nextExpiresAt: null, expirations: [] },
+    windows: [windowFixture({ sparkline: "▄▅▆▇" })],
+  });
+
+  const singleLines = renderProviderLines(singleCredit, plainPaint, 100).join("\n");
+  assert.match(singleLines, /1 reset credit(?!s)/);
+  assert.match(singleLines, /▁▂▃▄▅▆/);
+
+  const multiLines = renderProviderLines(multiCredits, plainPaint, 100).join("\n");
+  assert.match(multiLines, /3 reset credits/);
+  assert.match(multiLines, /▄▅▆▇/);
+
+  const panel = renderPanel([singleCredit, multiCredits], plainPaint, {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    maxWidth: 72,
+  });
+  const widths = new Set(panel.map(visibleLength));
+  assert.equal(widths.size, 1, "panel must maintain uniform box width with sparkline and reset credits");
 });
 

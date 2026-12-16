@@ -15,6 +15,13 @@ import { redact } from "./http.js";
  * @property {"reserve" | "on-pace" | "deficit"} status
  * @property {number | null} runsOutInSec  Projected seconds until 100% exhaustion before reset, or null.
  * @property {boolean} lastsUntilReset     True when current burn rate is projected to last until reset.
+ * @property {"workdays"} [mode]           Present when Mon-Fri work-days pacing was applied.
+ */
+
+/**
+ * @typedef {Object} QuotaHistorySample
+ * @property {number} ts                   Unix epoch milliseconds.
+ * @property {number} used                 Consumed percentage (0-100).
  */
 
 /**
@@ -28,6 +35,16 @@ import { redact } from "./http.js";
  * @property {number | null} windowSeconds Length of the window when known.
  * @property {string | null} note          Provider-specific extra context.
  * @property {WindowPace | null} [pace]    Computed burn-rate pace metadata, when derivable.
+ * @property {string | null} [sparkline]   Compact Unicode sparkline of recent usage samples.
+ * @property {number | null} [recentBurnPctPerHour]  Recent burn velocity in % per hour.
+ * @property {QuotaHistorySample[]} [history]        Optional bounded numeric usage samples.
+ */
+
+/**
+ * @typedef {Object} ResetCredits
+ * @property {number} available            Count of available rate-limit reset credits.
+ * @property {string | null} nextExpiresAt Earliest ISO expiration timestamp, if known.
+ * @property {string[]} expirations        Sorted ISO expiration timestamps.
  */
 
 /**
@@ -67,6 +84,7 @@ import { redact } from "./http.js";
  * @property {number | null} [staleAgeSec] Age in seconds when served from sticky cache.
  * @property {QuotaSpend | null} [spend]   Structured pay-as-you-go / overage spend summary.
  * @property {QuotaExtraUsage | null} [extraUsage]  Provider overage detail (e.g. Claude extra usage).
+ * @property {ResetCredits | null} [resetCredits]   Available free rate-limit reset credits (e.g. Codex).
  * @property {ProviderIncident | null} [providerIncident]  Upstream statuspage incident when degraded.
  * @property {boolean} [notConfigured]     True when no credential exists for the family.
  * @property {string | null} [primaryWindowId]  Canonical window id representing this provider.
@@ -179,17 +197,74 @@ export function inferWindowSeconds(window) {
   return null;
 }
 
+const MS_PER_DAY = 86_400_000;
+const WORKDAYS_MIN_WINDOW_SEC = 5 * 86_400;
+const SPARKLINE_RE = /^[▁▂▃▄▅▆▇█]{1,64}$/;
+const MAX_EXPORT_HISTORY_SAMPLES = 48;
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isTruthyFlag(value) {
+  return typeof value === "string" && /^(1|true|yes|on)$/i.test(value.trim());
+}
+
+/**
+ * Validate and normalize an ISO timestamp string, rejecting arbitrary text.
+ *
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function sanitizeIsoTimestamp(value) {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+/**
+ * Count UTC Monday-Friday (`getUTCDay() >= 1 && <= 5`) seconds inside
+ * `[startMs, endMs]`.
+ *
+ * @param {number} startMs
+ * @param {number} endMs
+ * @returns {number}
+ */
+export function workingSecondsBetween(startMs, endMs) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 0;
+  const weekMs = 7 * MS_PER_DAY;
+  const fullWeeks = Math.floor((endMs - startMs) / weekMs);
+  let totalMs = fullWeeks * 5 * MS_PER_DAY;
+  let cursor = startMs + fullWeeks * weekMs;
+  while (cursor < endMs) {
+    const dayStart = Math.floor(cursor / MS_PER_DAY) * MS_PER_DAY;
+    const nextMidnight = dayStart + MS_PER_DAY;
+    const segmentEnd = Math.min(endMs, nextMidnight);
+    const utcDay = new Date(dayStart).getUTCDay();
+    if (utcDay >= 1 && utcDay <= 5) {
+      totalMs += segmentEnd - cursor;
+    }
+    cursor = segmentEnd;
+  }
+  return totalMs / 1000;
+}
+
 /**
  * Compute linear burn-rate pace and exhaustion ETA for one quota window.
  *
  * Suppresses noisy early-window exhaustion projections until at least 5% of
  * both the window duration and quota allowance have elapsed/been consumed.
  *
+ * When `options.workdays` (or `PI_QUOTA_PACE_WORKDAYS`) is enabled for
+ * multi-day windows (`>= 5 days`), elapsed and remaining fractions are
+ * measured in UTC Monday-Friday working seconds instead of 7-day calendar time.
+ *
  * @param {QuotaWindow | null | undefined} window
  * @param {number} [now]
+ * @param {{ workdays?: boolean, env?: Record<string, string | undefined> }} [options]
  * @returns {WindowPace | null}
  */
-export function computeWindowPace(window, now = Date.now()) {
+export function computeWindowPace(window, now = Date.now(), options = {}) {
   if (!window || typeof window !== "object") return null;
   const rawUsed = clampPercent(window.usedPercent);
   const rawRemaining = clampPercent(window.remainingPercent);
@@ -209,6 +284,55 @@ export function computeWindowPace(window, now = Date.now()) {
     resetsInSec > totalSec + 60
   ) {
     return null;
+  }
+
+  const env = options?.env ?? process.env;
+  const workdays =
+    typeof options?.workdays === "boolean"
+      ? options.workdays
+      : isTruthyFlag(env?.PI_QUOTA_PACE_WORKDAYS);
+
+  if (workdays && totalSec >= WORKDAYS_MIN_WINDOW_SEC) {
+    let resetsAtMs = null;
+    if (window.resetsAt !== undefined && window.resetsAt !== null) {
+      const parsed = Date.parse(String(window.resetsAt));
+      if (Number.isFinite(parsed)) resetsAtMs = parsed;
+    }
+    if (resetsAtMs === null) {
+      resetsAtMs = now + resetsInSec * 1000;
+    }
+    const startMs = resetsAtMs - totalSec * 1000;
+    const totalWorkSec = workingSecondsBetween(startMs, resetsAtMs);
+    if (totalWorkSec > 0) {
+      const elapsedWorkSec = workingSecondsBetween(startMs, Math.min(now, resetsAtMs));
+      const remainingWorkSec = Math.max(0, totalWorkSec - elapsedWorkSec);
+      const elapsedPercent = Math.round((elapsedWorkSec / totalWorkSec) * 1000) / 10;
+      const deltaPercent = Math.round((usedPercent - elapsedPercent) * 10) / 10;
+      const status = deltaPercent >= 5 ? "deficit" : deltaPercent <= -5 ? "reserve" : "on-pace";
+
+      let lastsUntilReset = true;
+      /** @type {number | null} */
+      let runsOutInSec = null;
+
+      if (usedPercent >= 100) {
+        lastsUntilReset = false;
+        runsOutInSec = 0;
+      } else if (usedPercent >= 5 && elapsedPercent >= 5 && elapsedWorkSec > 0) {
+        const burnRatePerWorkSec = usedPercent / elapsedWorkSec;
+        const projectedRemainingWorkSec = Math.round((100 - usedPercent) / burnRatePerWorkSec);
+        lastsUntilReset = projectedRemainingWorkSec >= remainingWorkSec;
+        runsOutInSec = lastsUntilReset ? null : Math.max(1, projectedRemainingWorkSec);
+      }
+
+      return {
+        elapsedPercent,
+        deltaPercent,
+        status,
+        runsOutInSec,
+        lastsUntilReset,
+        mode: "workdays",
+      };
+    }
   }
 
   const elapsedSec = Math.max(0, totalSec - resetsInSec);
@@ -252,6 +376,8 @@ export function computeWindowPace(window, now = Date.now()) {
  *   windowSeconds?: unknown,
  *   note?: string | null,
  *   now?: number,
+ *   workdays?: boolean,
+ *   env?: Record<string, string | undefined>,
  * }} input
  * @returns {QuotaWindow}
  */
@@ -285,7 +411,7 @@ export function buildWindow(input) {
   };
   return {
     ...win,
-    pace: computeWindowPace(win, now),
+    pace: computeWindowPace(win, now, { workdays: input.workdays, env: input.env }),
   };
 }
 
@@ -486,16 +612,40 @@ export function sanitizeQuotaResultForExport(result) {
     ...(typeof result.plan === "string" ? { plan: redact(result.plan) } : {}),
     error: typeof result.error === "string" ? redact(result.error) : result.error,
     windows: Array.isArray(result.windows)
-      ? result.windows.map((win) =>
-          win && typeof win === "object"
-            ? {
-                ...win,
-                ...(typeof win.label === "string" ? { label: redact(win.label) } : {}),
-                note: typeof win.note === "string" ? redact(win.note) : win.note,
-                ...(win.pace && typeof win.pace === "object" ? { pace: { ...win.pace } } : {}),
-              }
-            : win,
-        )
+      ? result.windows.map((win) => {
+          if (!win || typeof win !== "object") return win;
+          const cleanWin = {
+            ...win,
+            ...(typeof win.label === "string" ? { label: redact(win.label) } : {}),
+            note: typeof win.note === "string" ? redact(win.note) : win.note,
+            ...(win.pace && typeof win.pace === "object" ? { pace: { ...win.pace } } : {}),
+          };
+          if ("sparkline" in win) {
+            cleanWin.sparkline =
+              typeof win.sparkline === "string" && SPARKLINE_RE.test(win.sparkline)
+                ? win.sparkline
+                : null;
+          }
+          if ("recentBurnPctPerHour" in win) {
+            const burn = finiteNumber(win.recentBurnPctPerHour);
+            cleanWin.recentBurnPctPerHour = burn !== null && burn >= 0 ? Math.round(burn * 10) / 10 : null;
+          }
+          if ("history" in win) {
+            cleanWin.history = Array.isArray(win.history)
+              ? win.history
+                  .map((sample) => {
+                    if (!sample || typeof sample !== "object") return null;
+                    const ts = finiteNumber(sample.ts);
+                    const used = clampPercent(sample.used);
+                    if (ts === null || used === null) return null;
+                    return { ts: Math.round(ts), used: Math.round(used * 10) / 10 };
+                  })
+                  .filter((sample) => sample !== null)
+                  .slice(-MAX_EXPORT_HISTORY_SAMPLES)
+              : [];
+          }
+          return cleanWin;
+        })
       : result.windows,
   };
   if ("note" in result) {
@@ -514,6 +664,27 @@ export function sanitizeQuotaResultForExport(result) {
         ? { currency: redact(result.extraUsage.currency) }
         : {}),
     };
+  }
+  if ("resetCredits" in result) {
+    if (result.resetCredits && typeof result.resetCredits === "object") {
+      const available = finiteNumber(result.resetCredits.available);
+      const expirations = Array.isArray(result.resetCredits.expirations)
+        ? result.resetCredits.expirations
+            .map(sanitizeIsoTimestamp)
+            .filter((ts) => ts !== null)
+        : [];
+      const nextExpiresAt = sanitizeIsoTimestamp(result.resetCredits.nextExpiresAt) ?? expirations[0] ?? null;
+      sanitized.resetCredits =
+        available !== null && available > 0
+          ? {
+              available: Math.floor(available),
+              nextExpiresAt,
+              expirations,
+            }
+          : null;
+    } else {
+      sanitized.resetCredits = null;
+    }
   }
   if (result.providerIncident && typeof result.providerIncident === "object") {
     sanitized.providerIncident = {

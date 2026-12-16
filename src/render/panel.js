@@ -195,6 +195,15 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
   ) {
     meta.push(`stale ${humanDuration(provider.staleAgeSec)}`);
   }
+  if (
+    provider.resetCredits &&
+    typeof provider.resetCredits.available === "number" &&
+    Number.isFinite(provider.resetCredits.available) &&
+    provider.resetCredits.available > 0
+  ) {
+    const count = Math.floor(provider.resetCredits.available);
+    meta.push(`${count} reset ${count === 1 ? "credit" : "credits"}`);
+  }
   lines.push(clip(`${paint("bold", title)} ${paint("dim", `· ${meta.join(" · ")}`)}`, contentWidth));
 
   if (!provider.ok) {
@@ -241,6 +250,9 @@ function renderWindow(window, paint, contentWidth) {
     paint(key, percentText(window.remainingPercent)),
     paint("dim", "left"),
   ];
+  if (typeof window.sparkline === "string" && window.sparkline.length > 0) {
+    parts.push(paint("dim", window.sparkline));
+  }
   if (window.resetsInSec !== null) {
     parts.push(paint("dim", `· ${humanReset(window.resetsInSec)}`));
   }

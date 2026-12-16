@@ -1336,3 +1336,57 @@ test("JD3-I08: recordName applies (Pi) disambiguation to all 6 native Omarchy 4 
   }
 });
 
+test("buildRecord and buildRecords pass sanitized resetCredits through to Omarchy 4 records and accounts[]", () => {
+  const withCredits = buildRecord(
+    provider({
+      family: "codex",
+      label: "Codex (Pi)",
+      resetCredits: {
+        available: 2,
+        nextExpiresAt: "2026-10-20T00:00:00Z",
+        expirations: ["2026-10-20T00:00:00Z", "invalid-secret-alice@example.com"],
+        leaked: "sk-secret",
+      },
+    }),
+    { now: NOW },
+  );
+  assert.deepEqual(withCredits.record.resetCredits, {
+    available: 2,
+    nextExpiresAt: "2026-10-20T00:00:00.000Z",
+    expirations: ["2026-10-20T00:00:00.000Z"],
+  });
+  assert.equal(JSON.stringify(withCredits.record).includes("alice@example.com"), false);
+
+  const zeroCredits = buildRecord(
+    provider({
+      family: "codex",
+      label: "Codex (Pi)",
+      resetCredits: { available: 0, nextExpiresAt: null, expirations: [] },
+    }),
+    { now: NOW },
+  );
+  assert.equal("resetCredits" in zeroCredits.record, false);
+
+  const multi = buildRecords(
+    /** @type {any} */ ({
+      providers: [
+        provider({
+          family: "codex",
+          label: "Codex (CLI)",
+          sourceKind: "codex-cli",
+          resetCredits: { available: 1, nextExpiresAt: "2026-10-15T00:00:00.000Z", expirations: ["2026-10-15T00:00:00.000Z"] },
+        }),
+        provider({
+          family: "codex",
+          label: "Codex (Pi)",
+          sourceKind: "pi",
+        }),
+      ],
+    }),
+    { now: NOW },
+  );
+  assert.equal(multi[0].record.resetCredits.available, 1);
+  assert.equal(multi[0].record.accounts[0].resetCredits.available, 1);
+  assert.equal("resetCredits" in multi[0].record.accounts[1], false);
+});
+

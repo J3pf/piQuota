@@ -163,3 +163,53 @@ test("JD3-I05: CLI --waybar exits 0 with valid JSON even when no provider is con
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("renderWaybarJson includes window sparklines and provider resetCredits in Pango-escaped tooltip", () => {
+  const payload = renderWaybarJson([
+    {
+      family: "codex",
+      label: "Codex (Pi)",
+      plan: "pro",
+      primaryWindowId: "5h",
+      ok: true,
+      provenance: "live-api",
+      resetCredits: { available: 2, nextExpiresAt: "2030-01-10T00:00:00.000Z", expirations: ["2030-01-10T00:00:00.000Z"] },
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 40,
+          remainingPercent: 60,
+          resetsInSec: 7200,
+          sparkline: "▁▂▃▄",
+          pace: null,
+          note: null,
+        },
+      ],
+    },
+    {
+      family: "claude",
+      label: "Claude (Pi)",
+      plan: "max",
+      primaryWindowId: "5h",
+      ok: true,
+      provenance: "live-api",
+      resetCredits: { available: 1, nextExpiresAt: null, expirations: [] },
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 10,
+          remainingPercent: 90,
+          resetsInSec: 3600,
+          pace: null,
+          note: null,
+        },
+      ],
+    },
+  ]);
+
+  assert.match(payload.tooltip, /<b>Codex \(Pi\)<\/b> · pro · 2 reset credits/);
+  assert.match(payload.tooltip, /5h window: .* 40% ▁▂▃▄ · reset in 2h 0m/);
+  assert.match(payload.tooltip, /<b>Claude \(Pi\)<\/b> · max · 1 reset credit(?!s)/);
+});

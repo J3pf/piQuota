@@ -121,6 +121,15 @@ export function renderWaybarJson(providers, meta = {}) {
           : "stale";
       headerParts.push(escapePango(age));
     }
+    if (
+      provider.resetCredits &&
+      typeof provider.resetCredits.available === "number" &&
+      Number.isFinite(provider.resetCredits.available) &&
+      provider.resetCredits.available > 0
+    ) {
+      const count = Math.floor(provider.resetCredits.available);
+      headerParts.push(escapePango(`${count} reset ${count === 1 ? "credit" : "credits"}`));
+    }
     tooltipLines.push(headerParts.join(" · "));
 
     if (!provider.ok) {
@@ -149,7 +158,11 @@ export function renderWaybarJson(providers, meta = {}) {
             tooltipLines.push(`  ${label}: ${escapePango(redact(win.note || "n/a"))}`);
             continue;
           }
-          const pieces = [`  ${label}: ${bar(wUsed, 8)} ${Math.round(wUsed)}%`];
+          const spark =
+            typeof win.sparkline === "string" && win.sparkline.length > 0
+              ? ` ${escapePango(redact(win.sparkline))}`
+              : "";
+          const pieces = [`  ${label}: ${bar(wUsed, 8)} ${Math.round(wUsed)}%${spark}`];
           if (typeof win.resetsInSec === "number" && Number.isFinite(win.resetsInSec)) {
             pieces.push(`reset in ${escapePango(humanDuration(win.resetsInSec))}`);
           }

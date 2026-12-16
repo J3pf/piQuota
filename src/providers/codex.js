@@ -17,6 +17,134 @@ import { redact, requestJson } from "../http.js";
 import { extractChatGptAccountId } from "../auth/jwt.js";
 
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+const RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const RESET_CREDITS_MAX_TIMEOUT_MS = 4_000;
+const SECONDS_EPOCH_CEILING = 1e11;
+
+/**
+ * Normalize an ISO timestamp string or Unix epoch (seconds/ms) into an ISO
+ * timestamp string. Rejects small relative numbers and arbitrary text.
+ *
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function parseExpirationTimestamp(value) {
+  const numeric = finiteNumber(value);
+  if (numeric !== null) {
+    if (numeric > 1e9) {
+      const ms = numeric > SECONDS_EPOCH_CEILING ? numeric : numeric * 1000;
+      const date = new Date(ms);
+      return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+    }
+    return null;
+  }
+  const text = stringValue(value);
+  if (!text) return null;
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+/**
+ * Parse a Codex `/backend-api/wham/rate-limit-reset-credits` response into a
+ * canonical `{ available, nextExpiresAt, expirations }` object, or `null` when
+ * no credits are available or the body is unrecognized.
+ *
+ * @param {unknown} raw
+ * @returns {import("../model.js").ResetCredits | null}
+ */
+export function parseResetCredits(raw) {
+  if (!raw || typeof raw !== "object") return null;
+
+  const obj = Array.isArray(raw) ? null : record(raw);
+  const rawItems = Array.isArray(raw)
+    ? raw
+    : Array.isArray(obj?.items)
+      ? obj.items
+      : Array.isArray(obj?.credits)
+        ? obj.credits
+        : Array.isArray(obj?.reset_credits)
+          ? obj.reset_credits
+          : null;
+
+  /** @type {Set<string>} */
+  const expirationSet = new Set();
+  let activeItemsCount = /** @type {number | null} */ (null);
+
+  if (rawItems) {
+    let activeCount = 0;
+    for (const entry of rawItems) {
+      if (typeof entry === "string" || typeof entry === "number") {
+        const ts = parseExpirationTimestamp(entry);
+        if (ts) expirationSet.add(ts);
+        activeCount += 1;
+        continue;
+      }
+      const item = record(entry);
+      if (!item) continue;
+      const status = (stringValue(item.status) ?? "").toLowerCase();
+      const consumed =
+        item.used === true ||
+        item.consumed === true ||
+        item.available === false ||
+        status === "used" ||
+        status === "expired" ||
+        status === "redeemed" ||
+        status === "consumed";
+      if (consumed) continue;
+      activeCount += 1;
+      const ts = parseExpirationTimestamp(item.expires_at ?? item.expiresAt ?? item.expiration);
+      if (ts) expirationSet.add(ts);
+    }
+    activeItemsCount = activeCount;
+  }
+
+  if (obj && Array.isArray(obj.expirations)) {
+    for (const entry of obj.expirations) {
+      const ts =
+        entry && typeof entry === "object" && !Array.isArray(entry)
+          ? parseExpirationTimestamp(
+              /** @type {Record<string, unknown>} */ (entry).expires_at ??
+                /** @type {Record<string, unknown>} */ (entry).expiresAt ??
+                /** @type {Record<string, unknown>} */ (entry).expiration,
+            )
+          : parseExpirationTimestamp(entry);
+      if (ts) expirationSet.add(ts);
+    }
+  }
+
+  const explicitCount = obj
+    ? finiteNumber(
+        obj.available ??
+          obj.available_credits ??
+          obj.availableCredits ??
+          obj.count ??
+          (!Array.isArray(obj.credits) ? obj.credits : undefined),
+      )
+    : null;
+
+  const available =
+    explicitCount !== null
+      ? Math.floor(explicitCount)
+      : activeItemsCount !== null
+        ? activeItemsCount
+        : obj && Array.isArray(obj.expirations)
+          ? expirationSet.size
+          : 0;
+
+  if (!Number.isFinite(available) || available <= 0) return null;
+
+  const expirations = [...expirationSet].sort((a, b) => Date.parse(a) - Date.parse(b));
+  const explicitNext = obj
+    ? parseExpirationTimestamp(obj.next_expires_at ?? obj.nextExpiresAt ?? obj.expires_at ?? obj.expiresAt)
+    : null;
+  const nextExpiresAt = explicitNext ?? expirations[0] ?? null;
+
+  return {
+    available,
+    nextExpiresAt,
+    expirations,
+  };
+}
 
 /**
  * @param {unknown} value
@@ -68,7 +196,7 @@ function windowFromRateLimit(window, fallbackId, now, overrides = {}) {
 
 /**
  * @param {import("../auth/pi-auth.js").PiCredential} credential
- * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, expiresInMin?: number | null }} [options]
+ * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, expiresInMin?: number | null, fetchResetCredits?: boolean }} [options]
  * @returns {Promise<import("../model.js").QuotaResult>}
  */
 export async function fetchQuota(credential, options = {}) {
@@ -195,10 +323,27 @@ export async function fetchQuota(credential, options = {}) {
     });
   }
 
+  let resetCredits = parseResetCredits(body.reset_credits ?? body.resetCredits);
+  if (!resetCredits && options.fetchResetCredits !== false) {
+    try {
+      const creditsResponse = await requestJson(RESET_CREDITS_URL, {
+        headers,
+        fetchFn: options.fetchFn,
+        timeoutMs: Math.min(options.timeoutMs ?? 15_000, RESET_CREDITS_MAX_TIMEOUT_MS),
+      });
+      if (creditsResponse.ok) {
+        resetCredits = parseResetCredits(creditsResponse.body);
+      }
+    } catch {
+      // Non-fatal: missing/404/403/5xx/timeout/unmocked reset-credits must never degrade healthy quota.
+    }
+  }
+
   return {
     ...base,
     plan,
     windows,
+    ...(resetCredits ? { resetCredits } : {}),
     error: null,
     ok: true,
     provenance: "live-api",

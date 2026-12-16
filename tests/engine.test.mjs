@@ -678,8 +678,9 @@ test("codex auto mode prefers a fresh Codex CLI token over an expired Pi token",
     allowBrowser: false,
   });
 
-  assert.equal(calls.length, 1, "expired Pi token is skipped when Codex CLI token is fresh");
-  assert.equal(calls[0].init.headers.Authorization, `Bearer ${cliToken}`);
+  const usageCalls = calls.filter((c) => c.url.includes("/wham/usage"));
+  assert.equal(usageCalls.length, 1, "expired Pi token is skipped when Codex CLI token is fresh");
+  assert.ok(calls.every((c) => c.init.headers.Authorization === `Bearer ${cliToken}`));
   const codex = report.byFamily.codex[0];
   assert.equal(codex.ok, true);
   assert.equal(codex.sourceKind, "codex-cli");

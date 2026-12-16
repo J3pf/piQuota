@@ -1177,3 +1177,87 @@ test("providers (S1): antigravity, openrouter, and opencode-go stamp provenance 
   assert.equal(ocRes.ok, true);
   assert.equal(ocRes.provenance, "live-api");
 });
+
+test("codex (v0.17 S1): fetches resetCredits non-fatally across shapes, omits on 0/404/error, and honors fetchResetCredits: false", async () => {
+  const access = makeFakeJwt({
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_rc", chatgpt_plan_type: "pro" },
+    exp: 1_900_000_000,
+  });
+  const credential = normalizeCredential("openai-codex", { type: "oauth", access, refresh: "rt.1.fake" }, "/tmp/auth.json");
+  assert.ok(credential);
+
+  // 1. Happy path with { available, next_expires_at, expirations }
+  const { fetchFn: okFetch, calls: okCalls } = routedFetch([
+    [
+      "rate-limit-reset-credits",
+      () =>
+        jsonResponse({
+          available: 2,
+          next_expires_at: "2030-01-10T00:00:00.000Z",
+          expirations: ["2030-01-20T00:00:00.000Z", "2030-01-10T00:00:00.000Z"],
+        }),
+    ],
+    ["wham/usage", () => jsonResponse(codexUsageBody({ planType: "pro" }))],
+  ]);
+  const withCredits = await fetchCodex(credential, { now: NOW, fetchFn: okFetch });
+  assert.equal(withCredits.ok, true);
+  assert.deepEqual(withCredits.resetCredits, {
+    available: 2,
+    nextExpiresAt: "2030-01-10T00:00:00.000Z",
+    expirations: ["2030-01-10T00:00:00.000Z", "2030-01-20T00:00:00.000Z"],
+  });
+  assert.equal(okCalls.length, 2);
+  assert.equal(okCalls[1].init.headers["chatgpt-account-id"], "acct_rc");
+  assert.equal(okCalls[1].init.headers.originator, "codex_cli_rs");
+
+  // 2. Items list filters consumed/expired credits
+  const { fetchFn: itemsFetch } = routedFetch([
+    [
+      "rate-limit-reset-credits",
+      () =>
+        jsonResponse({
+          items: [
+            { expires_at: "2030-01-05T00:00:00.000Z", used: true },
+            { expires_at: "2030-01-15T00:00:00.000Z", used: false },
+            { expires_at: "2030-01-12T00:00:00.000Z", status: "available" },
+          ],
+        }),
+    ],
+    ["wham/usage", () => jsonResponse(codexUsageBody())],
+  ]);
+  const fromItems = await fetchCodex(credential, { now: NOW, fetchFn: itemsFetch });
+  assert.deepEqual(fromItems.resetCredits, {
+    available: 2,
+    nextExpiresAt: "2030-01-12T00:00:00.000Z",
+    expirations: ["2030-01-12T00:00:00.000Z", "2030-01-15T00:00:00.000Z"],
+  });
+
+  // 3. Zero credits omits resetCredits
+  const { fetchFn: zeroFetch } = routedFetch([
+    ["rate-limit-reset-credits", () => jsonResponse({ available: 0, expirations: [] })],
+    ["wham/usage", () => jsonResponse(codexUsageBody())],
+  ]);
+  const zeroRes = await fetchCodex(credential, { now: NOW, fetchFn: zeroFetch });
+  assert.equal(zeroRes.ok, true);
+  assert.equal("resetCredits" in zeroRes, false);
+
+  // 4. 404 or thrown error on reset-credits is silently ignored without degrading quota
+  const strictThrowFetch = /** @type {typeof fetch} */ (async (url) => {
+    if (String(url).includes("rate-limit-reset-credits")) {
+      throw new Error("unmocked endpoint");
+    }
+    return jsonResponse(codexUsageBody());
+  });
+  const surviving = await fetchCodex(credential, { now: NOW, fetchFn: strictThrowFetch });
+  assert.equal(surviving.ok, true);
+  assert.equal(surviving.windows.length, 2);
+  assert.equal("resetCredits" in surviving, false);
+
+  // 5. fetchResetCredits: false skips the secondary request completely
+  const { fetchFn: skipFetch, calls: skipCalls } = routedFetch([
+    ["chatgpt.com", () => jsonResponse(codexUsageBody())],
+  ]);
+  const skipped = await fetchCodex(credential, { now: NOW, fetchFn: skipFetch, fetchResetCredits: false });
+  assert.equal(skipped.ok, true);
+  assert.equal(skipCalls.length, 1);
+});
