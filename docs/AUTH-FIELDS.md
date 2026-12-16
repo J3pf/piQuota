@@ -103,11 +103,22 @@ Codex JWT **payload** only (signature never verified, token never disclosed):
 | `OPENCODE_API_KEY` | supply the OpenCode Go API key directly (`GET /zen/go/v1/usage`) |
 | `OPENCODE_GO_AUTH_COOKIE`, `OPENCODE_GO_WORKSPACE_ID` | supply the opencode.ai session directly (fallback) |
 | `PI_QUOTA_COPILOT`, `PI_QUOTA_OPENROUTER` | force-enable GitHub Copilot or OpenRouter even when absent from `auth.json` |
+| `PI_QUOTA_GITHUB_ACTIONS` | opt-in (`1`/`true`/`yes`/`on`) to include GitHub Actions org minutes in default runs |
+| `PI_QUOTA_GITHUB_ORG` | GitHub organization queried for Actions billing usage (default `KoralisSoft`) |
+| `PI_QUOTA_GITHUB_ACTIONS_MINUTES` | positive integer monthly Actions allowance override (required for unsupported plans) |
+| `PI_QUOTA_GITHUB_ACTIONS_REPOS` | optional comma-separated repository names used only to filter attribution |
 | `PI_QUOTA_STATUSLINE_TTL_SEC` | freshness TTL in seconds for passive statusline snapshots under `~/.local/state/pi-quota/statusline/` (default `180`) |
 | `PI_QUOTA_PACE_WORKDAYS` | opt-in (`1`/`true`/`yes`/`on`) to compute burn-rate pace for weekly (`>= 5d`) windows against UTC Monday–Friday working time instead of 7-day calendar time |
 | `PI_QUOTA_NOTIFY_THRESHOLDS` | comma-separated percentage thresholds (`1..100`) for `--notify` desktop alerts (default `80,95,100`) |
+| `PI_QUOTA_OMARCHY_DIR` | override Omarchy Agents usage output directory (default `${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage`) |
+| `PI_QUOTA_OMARCHY_SYNC` | set to `0`/`false`/`no`/`off` to disable automatic `--sync-omarchy` refreshes from the Pi TUI extension on Omarchy desktops |
 | `PI_QUOTA_OMARCHY_ALL` | opt-in (`1`/`true`/`yes`/`on`) to bypass Omarchy 4 6-provider native deduplication (equivalent to `piquota omarchy --all`) |
 | `PI_QUOTA_OMARCHY_SKIP` | explicit comma-separated family skip list for `piquota omarchy` |
+| `PI_QUOTA_GENTLE_PI_DIR` | override the `gentle-pi` package root inspected/patched by `piquota gentle-pi` |
+| `PI_QUOTA_STATE_DIR` | override the state directory used by `antigravity-projects.json` (default `${XDG_STATE_HOME:-~/.local/state}/pi-quota`) |
+| `PI_QUOTA_BIN` | explicit path to the `piquota` CLI executable invoked by the Pi TUI extension |
+| `PI_QUOTA_REFRESH_MS` | Pi TUI background poll interval in milliseconds (default `300000`, clamped to `10000..86400000`) |
+| `PI_QUOTA_EVENT_DEBOUNCE_MS` | Pi TUI post-turn `agent_end` refresh debounce in milliseconds (default `1500`, clamped to `0..60000`) |
 | `ANTIGRAVITY_CLIENT_ID`, `ANTIGRAVITY_CLIENT_SECRET` | override the public Google client |
 | `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | relocate cache, state, cookie/workspace files (`pi-quota` subdirs), and the OpenCode CLI credential store (`${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json`) |
 | `NO_COLOR`, `TERM=dumb` | drop ANSI colour from every surface |
@@ -154,7 +165,7 @@ for `opencode.ai`.
 | How the browser store is read | the database (plus `-wal`/`-shm`) is copied to a private temp dir and opened read-only; the browser's own file is never opened by us |
 | Which browsers work | Firefox anywhere (plaintext). Chromium, Google Chrome, Microsoft Edge, and Brave on **Linux** (decrypted in memory via Secret Service / libsecret or v10 peanuts fallback). Chromium on **Windows** encrypts values with DPAPI, which WSL cannot use, so those stores are reported as `ENCRYPTED` |
 | Logged? | never; the cookie is not printed, cached, or written anywhere except that 0600 file when explicitly pasted |
-| Workspace id | discovered from the authenticated workspace page and cached in `${XDG_CONFIG_HOME:-~/.config}/pi-quota/opencode-workspace` (not a secret) |
+| Workspace id | discovered from the authenticated workspace page and cached in `${XDG_STATE_HOME:-~/.local/state}/pi-quota/opencode-workspace` (not a secret; read-only legacy fallback from `${XDG_CONFIG_HOME:-~/.config}/pi-quota/opencode-workspace`) |
 
 ## What leaves the machine
 

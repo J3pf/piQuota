@@ -50,20 +50,6 @@ function isTableRow(line) {
   return line.trimStart().startsWith("|");
 }
 
-/** @returns {Array<{ path: string, line: number, text: string, inFence: boolean }>} */
-function eachLine() {
-  const out = [];
-  for (const path of DOCS) {
-    let inFence = false;
-    linesOf(path).forEach((text, index) => {
-      const opensFence = text.trim().startsWith("```");
-      out.push({ path, line: index + 1, text, inFence: inFence && !opensFence });
-      if (opensFence) inFence = !inFence;
-    });
-  }
-  return out;
-}
-
 test("every table row keeps the indentation of the table it belongs to", () => {
   const offenders = [];
   for (const path of DOCS) {

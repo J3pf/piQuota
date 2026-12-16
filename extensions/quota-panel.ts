@@ -16,7 +16,7 @@
  *   - the footer status is off by default: gentle-pi already owns that line and
  *     truncates it from the end.
  *
- * Commands: /quota, /usage, /quota refresh | line | panel | hide | status |
+ * Commands: /quota, /usage, /quota refresh | line | box | panel | hide | status |
  * nostatus | json.
  */
 
@@ -38,9 +38,43 @@ const RAIL_KEY = "quota";
 // Symbol shared with gentle-pi's runtime sidebar state registry.
 const SIDEBAR_STATE_KEY = Symbol.for("gentle-pi.experimental-sidebar.state");
 const SIDEBAR_CACHE_KEY = Symbol.for("gentle-pi.experimental-sidebar.cache");
-const REFRESH_MS = Number(process.env.PI_QUOTA_REFRESH_MS) || 300_000;
+const DEFAULT_REFRESH_MS = 300_000;
+const MIN_REFRESH_MS = 10_000;
+const MAX_REFRESH_MS = 86_400_000;
 const AGENT_END_DEBOUNCE_MS = 1_500;
+const MIN_EVENT_DEBOUNCE_MS = 0;
+const MAX_EVENT_DEBOUNCE_MS = 60_000;
 const EXEC_TIMEOUT_MS = 30_000;
+
+function parseBoundedMs(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (typeof raw !== "string" || raw.trim() === "") return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+export function resolveRefreshMs(env: Record<string, string | undefined> = process.env): number {
+  return parseBoundedMs(env.PI_QUOTA_REFRESH_MS, DEFAULT_REFRESH_MS, MIN_REFRESH_MS, MAX_REFRESH_MS);
+}
+
+export function resolveEventDebounceMs(env: Record<string, string | undefined> = process.env): number {
+  return parseBoundedMs(env.PI_QUOTA_EVENT_DEBOUNCE_MS, AGENT_END_DEBOUNCE_MS, MIN_EVENT_DEBOUNCE_MS, MAX_EVENT_DEBOUNCE_MS);
+}
+
+function redactErrorText(value: unknown): string {
+  let text = typeof value === "string" ? value : String(value ?? "");
+  if (text.includes("@")) {
+    text = text.replace(/(?<![\w.+-])[\w.+-]+@(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}/g, "<email>");
+  }
+  text = text.replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,}\b/g, "<jwt>");
+  text = text.replace(/\b(sk-[A-Za-z0-9_-]{6})[A-Za-z0-9_-]+/g, "$1<redacted>");
+  text = text.replace(/\b(gh[pousr]_)[A-Za-z0-9_]+/g, "$1<redacted>");
+  text = text.replace(/\b(github_pat_)[A-Za-z0-9_]+/g, "$1<redacted>");
+  text = text.replace(/\b(GOCSPX-)[A-Za-z0-9_-]+/g, "$1<redacted>");
+  text = text.replace(/\b(ya29\.)[A-Za-z0-9._-]+/g, "$1<redacted>");
+  text = text.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1<redacted>");
+  return text;
+}
 
 type WindowPace = {
   elapsedPercent: number;
@@ -48,6 +82,7 @@ type WindowPace = {
   status: "reserve" | "on-pace" | "deficit";
   runsOutInSec: number | null;
   lastsUntilReset: boolean;
+  mode?: "workdays";
 };
 
 type ProviderIncident = {
@@ -75,12 +110,56 @@ type ResetCredits = {
   expirations: string[];
 };
 
+type ProviderSpend = {
+  usedUsd?: number | null;
+  limitUsd?: number | null;
+  remainingUsd?: number | null;
+  currency?: string;
+  period?: string;
+  [key: string]: unknown;
+};
+
+type ProviderExtraUsage = {
+  isEnabled?: boolean;
+  usedCredits?: number | null;
+  monthlyLimit?: number | null;
+  utilization?: number | null;
+  currency?: string;
+  [key: string]: unknown;
+};
+
+type ProviderBalance =
+  | number
+  | {
+      remainingUsd?: number | null;
+      totalUsd?: number | null;
+      usedUsd?: number | null;
+      currency?: string;
+      [key: string]: unknown;
+    };
+
+type RecommendedProvider = {
+  family: string;
+  label: string;
+  sourceKind: string | null;
+  score: number;
+  windowId: string | null;
+  remainingPercent: number | null;
+  resetsInSec: number | null;
+  paceStatus: string | null;
+  runsOutInSec: number | null;
+  recentBurnPctPerHour: number | null;
+  provenance: string | null;
+  reason: string;
+};
+
 type QuotaProvider = {
   family: string;
   label: string;
   primaryWindowId?: string | null;
   account: string;
   plan: string | null;
+  source?: string;
   windows: QuotaWindow[];
   error: string | null;
   note?: string | null;
@@ -91,6 +170,9 @@ type QuotaProvider = {
   staleAgeSec?: number | null;
   providerIncident?: ProviderIncident | null;
   resetCredits?: ResetCredits | null;
+  spend?: ProviderSpend | null;
+  extraUsage?: ProviderExtraUsage | null;
+  balance?: ProviderBalance | null;
   updatedAt: string;
   expiresInMin: number | null;
 };
@@ -101,7 +183,11 @@ type QuotaReport = {
   sources: string[];
   warnings: string[];
   byFamily: Record<string, QuotaProvider[]>;
-  recommended?: { best: unknown; ranked: unknown[]; summary: string } | null;
+  recommended?: {
+    best: RecommendedProvider | null;
+    ranked: RecommendedProvider[];
+    summary: string;
+  } | null;
 };
 
 type Theme = {
@@ -269,15 +355,19 @@ function windowRank(window: QuotaWindow): number {
 
 /**
  * The window that represents a provider: the shortest one, so the row answers
- * "can I keep working right now". Prefers the window the CLI already chose.
+ * "can I keep working right now". Prefers the window the CLI already chose, and
+ * skips auxiliary sub-limits whenever primary windows are available (matching
+ * `selectPrimaryWindow()` in `src/model.js`).
  */
-function headline(provider: QuotaProvider): QuotaWindow | null {
+export function headline(provider: QuotaProvider): QuotaWindow | null {
   const chosen = provider.windows.find((window) => window.id === provider.primaryWindowId);
   if (chosen) return chosen;
 
   const scored = provider.windows.filter((window) => usedOf(window) !== null);
   if (scored.length === 0) return provider.windows[0] ?? null;
-  return scored.reduce((best, window) => {
+  const primaryPool = scored.filter((window) => !isAuxiliaryWindow(window));
+  const candidates = primaryPool.length > 0 ? primaryPool : scored;
+  return candidates.reduce((best, window) => {
     const bestRank = windowRank(best);
     const rank = windowRank(window);
     if (rank !== bestRank) return rank < bestRank ? window : best;
@@ -302,6 +392,12 @@ function humanDuration(seconds: number | null): string {
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m`;
   return `${total}s`;
+}
+
+function humanReset(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "reset unknown";
+  if (seconds <= 0) return "resetting now";
+  return `reset in ${humanDuration(seconds)}`;
 }
 
 type ErrorKind = "transient" | "throttle" | "expired" | "auth" | "missing" | "unknown";
@@ -531,12 +627,14 @@ function isWeekly(window: QuotaWindow): boolean {
   );
 }
 
-function inferWindowSeconds(window: QuotaWindow | null): number | null {
+export function inferWindowSeconds(window: QuotaWindow | null): number | null {
   if (!window) return null;
   if (typeof window.windowSeconds === "number" && window.windowSeconds > 0) return window.windowSeconds;
   if (isFiveHour(window)) return 5 * 3600;
   if (isWeekly(window)) return 7 * 86_400;
-  if (window.id === "monthly" || /month|30d|30-day/i.test(`${window.id} ${window.label}`)) return 30 * 86_400;
+  const text = `${window.id} ${window.label}`;
+  if (window.id === "monthly" || /month|30d|30-day|thirty/i.test(text)) return 30 * 86_400;
+  if (window.id === "daily" || /\bdaily\b|\b24h\b|\b1-?day\b/i.test(text)) return 86_400;
   return null;
 }
 
@@ -616,51 +714,94 @@ type CompactQuotaRow = {
 
 function buildCompactQuotaRows(report: QuotaReport | null): CompactQuotaRow[] {
   if (!report) return [];
-  const providerFor = (family: string): QuotaProvider | undefined =>
-    report.providers.find((provider) => provider.family === family);
-  const agyProvider = providerFor("antigravity");
-  const allRows: CompactQuotaRow[] = [
-    { label: "Claude: ", color: BRAND.claude, ...selectActiveWindow(providerFor("claude")) },
-    { label: "Codex:  ", color: BRAND.codex, ...selectActiveWindow(providerFor("codex")) },
-  ];
-  if (agyProvider) {
-    const showingLastKnown = isStaleProvider(agyProvider);
-    if (!agyProvider.ok && !showingLastKnown) {
-      allRows.push({ label: "Agy:    ", color: BRAND.antigravity, provider: agyProvider, window: null, windowTag: null });
-    } else {
-      const agy = antigravityGroupWindows(agyProvider);
+  const providersFor = (family: string): QuotaProvider[] =>
+    report.providers.filter((provider) => provider.family === family);
+  const agyProviders = providersFor("antigravity");
+  const hasBothAgySources =
+    agyProviders.some((provider) => provider.sourceKind === "agy-cli") &&
+    agyProviders.some((provider) => provider.sourceKind === "pi");
+
+  const allRows: CompactQuotaRow[] = [];
+  const pushRowsForProvider = (family: string, provider: QuotaProvider): void => {
+    if (family === "claude") {
+      allRows.push({ label: "Claude: ", color: BRAND.claude, ...selectActiveWindow(provider) });
+      return;
+    }
+    if (family === "codex") {
+      allRows.push({ label: "Codex:  ", color: BRAND.codex, ...selectActiveWindow(provider) });
+      return;
+    }
+    if (family === "antigravity") {
+      const isPiWithBoth = hasBothAgySources && provider.sourceKind === "pi";
+      const primaryLabel = isPiWithBoth ? "Agy Pi: " : "Agy:    ";
+      const claudeGptLabel = isPiWithBoth ? "Agy PiC:" : "Agy C/G:";
+      const showingLastKnown = isStaleProvider(provider);
+      if (!provider.ok && !showingLastKnown) {
+        allRows.push({ label: primaryLabel, color: BRAND.antigravity, provider, window: null, windowTag: null });
+        return;
+      }
+      const agy = antigravityGroupWindows(provider);
       if (agy.gemini.window) {
-        allRows.push({ label: "Agy:    ", color: BRAND.antigravity, ...agy.gemini });
+        allRows.push({ label: primaryLabel, color: BRAND.antigravity, ...agy.gemini });
       }
       if (agy.claudeGpt.window) {
-        allRows.push({ label: "Agy C/G:", color: AGY_CG_COLOR, ...agy.claudeGpt });
+        allRows.push({ label: claudeGptLabel, color: AGY_CG_COLOR, ...agy.claudeGpt });
       }
       if (!agy.gemini.window && !agy.claudeGpt.window) {
-        allRows.push({ label: "Agy:    ", color: BRAND.antigravity, ...selectActiveWindow(agyProvider) });
+        allRows.push({ label: primaryLabel, color: BRAND.antigravity, ...selectActiveWindow(provider) });
+      }
+      return;
+    }
+    if (family === "opencode-go") {
+      allRows.push({ label: "OP-Go:  ", color: BRAND["opencode-go"], ...selectActiveWindow(provider) });
+      return;
+    }
+    if (family === "copilot") {
+      allRows.push({ label: "Copilot:", color: BRAND.copilot, ...selectActiveWindow(provider) });
+      return;
+    }
+    if (family === "openrouter") {
+      allRows.push({ label: "OpenRtr:", color: BRAND.openrouter, ...selectActiveWindow(provider) });
+      return;
+    }
+    if (family === "github-actions") {
+      allRows.push({
+        label: "GH Actions:",
+        color: BRAND["github-actions"],
+        provider,
+        window: provider.windows.find((window) => window.id === "monthly") ?? null,
+        windowTag: null,
+      });
+      return;
+    }
+    const label = `${(SHORT_NAME[family] ?? family).slice(0, 7)}:`.padEnd(8);
+    allRows.push({ label, color: BRAND[family] ?? FALLBACK_BRAND_COLOR, ...selectActiveWindow(provider) });
+  };
+
+  const canonicalFamilies = ["claude", "codex", "antigravity", "opencode-go", "copilot", "openrouter", "github-actions"];
+  const seenFamilies = new Set(canonicalFamilies);
+  for (const family of canonicalFamilies) {
+    for (const provider of providersFor(family)) {
+      pushRowsForProvider(family, provider);
+    }
+  }
+  for (const provider of report.providers) {
+    if (!seenFamilies.has(provider.family)) {
+      seenFamilies.add(provider.family);
+      for (const extra of providersFor(provider.family)) {
+        pushRowsForProvider(provider.family, extra);
       }
     }
-  } else {
-    allRows.push({ label: "Agy:    ", color: BRAND.antigravity, provider: undefined, window: null, windowTag: null });
   }
-  allRows.push({ label: "OP-Go:  ", color: BRAND["opencode-go"], ...selectActiveWindow(providerFor("opencode-go")) });
-  if (providerFor("copilot")) {
-    allRows.push({ label: "Copilot:", color: BRAND.copilot, ...selectActiveWindow(providerFor("copilot")) });
-  }
-  if (providerFor("openrouter")) {
-    allRows.push({ label: "OpenRtr:", color: BRAND.openrouter, ...selectActiveWindow(providerFor("openrouter")) });
-  }
-  const ghProvider = providerFor("github-actions");
-  if (ghProvider) {
-    allRows.push({
-      label: "GH Actions:",
-      color: BRAND["github-actions"],
-      provider: ghProvider,
-      window: ghProvider.windows.find((window) => window.id === "monthly") ?? null,
-      windowTag: null,
-    });
-  }
+
   const configuredRows = allRows.filter(({ provider }) => Boolean(provider && provider.notConfigured !== true));
-  return configuredRows.length > 0 ? configuredRows : allRows;
+  const emptyFallbackRows: CompactQuotaRow[] = [
+    { label: "Claude: ", color: BRAND.claude, provider: undefined, window: null, windowTag: null },
+    { label: "Codex:  ", color: BRAND.codex, provider: undefined, window: null, windowTag: null },
+    { label: "Agy:    ", color: BRAND.antigravity, provider: undefined, window: null, windowTag: null },
+    { label: "OP-Go:  ", color: BRAND["opencode-go"], provider: undefined, window: null, windowTag: null },
+  ];
+  return configuredRows.length > 0 ? configuredRows : allRows.length > 0 ? allRows : emptyFallbackRows;
 }
 
 function effectiveResetSeconds(window: QuotaWindow | null, used: number | null): number | null {
@@ -856,7 +997,11 @@ function renderPanel(report: QuotaReport, theme: Theme): string[] {
         continue;
       }
       const band = bandFor(used);
-      const reset = window.resetsInSec === null ? "" : theme.fg("dim", ` · reset in ${humanDuration(window.resetsInSec)}`);
+      const sparkline =
+        typeof window.sparkline === "string" && window.sparkline.length > 0
+          ? ` ${theme.fg("dim", window.sparkline)}`
+          : "";
+      const reset = window.resetsInSec === null ? "" : theme.fg("dim", ` · ${humanReset(window.resetsInSec)}`);
       const paceEta =
         window.pace &&
         typeof window.pace.runsOutInSec === "number" &&
@@ -867,7 +1012,7 @@ function renderPanel(report: QuotaReport, theme: Theme): string[] {
       lines.push(
         `  ${label}  ${paint(band.color, band.glyph)} ${paint(band.color, bar(used))} ` +
           `${paint(band.color, `${used.toFixed(used < 10 ? 1 : 0)}%`.padStart(5))} ` +
-          `${theme.fg("dim", "used")}${reset}${paceEta}`,
+          `${theme.fg("dim", "used")}${sparkline}${reset}${paceEta}`,
       );
     }
   }
@@ -1029,7 +1174,8 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
       const runner = /node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node";
       const result = await pi.exec(runner, [cli, ...args], { timeout: EXEC_TIMEOUT_MS });
       if (!result.stdout || result.stdout.trim() === "") {
-        return { report: null, error: result.stderr?.trim() || "piquota produced no output" };
+        const stderrText = result.stderr?.trim();
+        return { report: null, error: stderrText ? redactErrorText(stderrText) : "piquota produced no output" };
       }
       const parsed = JSON.parse(result.stdout) as QuotaReport;
       if (!parsed || !Array.isArray(parsed.providers)) {
@@ -1037,7 +1183,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
       }
       return { report: parsed, error: null };
     } catch (error) {
-      return { report: null, error: (error as { message?: string })?.message ?? String(error) };
+      return { report: null, error: redactErrorText((error as { message?: string })?.message ?? String(error)) };
     }
   }
 
@@ -1298,7 +1444,13 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     );
   }
 
+  function isOmarchySyncDisabled(): boolean {
+    const raw = process.env.PI_QUOTA_OMARCHY_SYNC;
+    return typeof raw === "string" && /^(0|false|no|off)$/i.test(raw.trim());
+  }
+
   function isOmarchyPresent(): boolean {
+    if (isOmarchySyncDisabled()) return false;
     if (process.env.PI_QUOTA_OMARCHY_DIR) return true;
     if (cachedOmarchyPresent !== undefined) return cachedOmarchyPresent;
     const home = homedir();
@@ -1432,7 +1584,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
       if (!currentCtx.hasUI || disposed || epoch !== sessionEpoch) return;
       if (!isAnySurfaceVisible()) return;
       void refresh(currentCtx);
-    }, REFRESH_MS);
+    }, resolveRefreshMs(process.env));
     // SAFETY: Node.js Timer provides unref to prevent hanging process exit.
     (timer as unknown as { unref?: () => void }).unref?.();
   });
@@ -1452,7 +1604,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     if (!isAnySurfaceVisible()) return;
     if (agentEndTimer) clearTimeout(agentEndTimer);
     const epoch = sessionEpoch;
-    const debounceMs = Number(process.env.PI_QUOTA_EVENT_DEBOUNCE_MS) || AGENT_END_DEBOUNCE_MS;
+    const debounceMs = resolveEventDebounceMs(process.env);
     agentEndTimer = setTimeout(() => {
       agentEndTimer = null;
       const currentCtx = latestCtx ?? ui;
@@ -1504,12 +1656,21 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     switch (action) {
       case "refresh":
         await refresh(ctx, { bypassCache: true, bypassBackoff: true, wait: true });
-        ctx.ui.notify(
-          report
-            ? `Quota refreshed (${report.providers.filter((provider) => provider.ok).length}/${report.providers.length} providers)`
-            : `Quota refresh failed: ${lastError ?? "unknown error"}`,
-          report ? "info" : "error",
-        );
+        if (lastError) {
+          ctx.ui.notify(
+            report
+              ? `Quota refresh failed (showing cached data): ${lastError}`
+              : `Quota refresh failed: ${lastError}`,
+            "error",
+          );
+        } else if (report) {
+          ctx.ui.notify(
+            `Quota refreshed (${report.providers.filter((provider) => provider.ok).length}/${report.providers.length} providers)`,
+            "info",
+          );
+        } else {
+          ctx.ui.notify("Quota refresh failed: unknown error", "error");
+        }
         return;
       case "line":
       case "widget": {
@@ -1585,6 +1746,10 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     paintUi(ctx);
     if (!report) {
       ctx.ui.notify(`Quota unavailable: ${lastError ?? "unknown error"}`, "error");
+      return;
+    }
+    if (lastError) {
+      ctx.ui.notify(`Quota refresh failed (showing cached data): ${lastError}`, "error");
       return;
     }
     const active = report.providers.filter((provider) => provider.notConfigured !== true);

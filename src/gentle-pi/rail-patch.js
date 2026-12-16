@@ -14,11 +14,12 @@
  *   node src/gentle-pi/rail-patch.js --status | --apply | --revert [--dir <path>]
  */
 
-import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { writeFileAtomically } from "../fs-utils.js";
 
 /** The rail part piQuota registers, and the key this module adds to the allowlist. */
 export const GENTLE_PI_PART = "quota";
@@ -336,25 +337,7 @@ function dropPart(inner, part) {
   return inner.slice(0, litStart) + inner.slice(litEnd);
 }
 
-/**
- * @param {string} layoutPath
- * @param {string} text
- */
-function writeAtomically(layoutPath, text) {
-  const nonce = randomBytes(6).toString("hex");
-  const temp = `${layoutPath}.${process.pid}.${nonce}.tmp`;
-  try {
-    writeFileSync(temp, text, { encoding: "utf-8", flag: "wx" });
-    renameSync(temp, layoutPath);
-  } catch (error) {
-    try {
-      unlinkSync(temp);
-    } catch {
-      // The temp file is either gone or unreachable; the caller reports the real failure.
-    }
-    throw error;
-  }
-}
+const LAYOUT_WRITE_OPTIONS = { mode: 0o644, dirMode: 0o755 };
 
 /**
  * @param {string} dir
@@ -385,35 +368,78 @@ export function resolveGentlePiLayout(options = {}) {
 }
 
 /**
+ * Internal inspection that retains the read buffer and parsed allowlist so
+ * `applyRailPatch` / `revertRailPatch` do not suffer a TOCTOU re-read crash.
+ *
  * @param {{ layoutPath: string }} options
- * @returns {RailPatchInspection}
+ * @returns {RailPatchInspection & { text: string | null, allowlist: { text: string, keyword: string, inner: string, index: number } | null }}
  */
-export function inspectRailPatch({ layoutPath }) {
+function inspectRailPatchInternal({ layoutPath }) {
   let text;
   try {
     text = readFileSync(layoutPath, "utf-8");
   } catch (error) {
-    return { state: "missing", sections: [], detail: `cannot read ${layoutPath}: ${reason(error)}` };
+    return {
+      state: "missing",
+      sections: [],
+      detail: `cannot read ${layoutPath}: ${reason(error)}`,
+      text: null,
+      allowlist: null,
+    };
   }
 
   const allowlists = findSectionAllowlists(text);
   if (allowlists.length === 0) {
-    return { state: "unknown", sections: [], detail: "no rail section allowlist found; refusing to guess" };
+    return {
+      state: "unknown",
+      sections: [],
+      detail: "no rail section allowlist found; refusing to guess",
+      text,
+      allowlist: null,
+    };
   }
   if (allowlists.length > 1) {
-    return { state: "unknown", sections: [], detail: `expected one rail section allowlist, found ${allowlists.length}` };
+    return {
+      state: "unknown",
+      sections: [],
+      detail: `expected one rail section allowlist, found ${allowlists.length}`,
+      text,
+      allowlist: null,
+    };
   }
 
-  const unsafeReason = unsafeAllowlistReason(allowlists[0].inner);
+  const allowlist = allowlists[0];
+  const unsafeReason = unsafeAllowlistReason(allowlist.inner);
   if (unsafeReason) {
-    return { state: "unknown", sections: [], detail: unsafeReason };
+    return { state: "unknown", sections: [], detail: unsafeReason, text, allowlist: null };
   }
 
-  const sections = keysOf(allowlists[0].inner);
+  const sections = keysOf(allowlist.inner);
   if (sections.includes(GENTLE_PI_PART)) {
-    return { state: "patched", sections, detail: `the rail already renders "${GENTLE_PI_PART}"` };
+    return {
+      state: "patched",
+      sections,
+      detail: `the rail already renders "${GENTLE_PI_PART}"`,
+      text,
+      allowlist,
+    };
   }
-  return { state: "unpatched", sections, detail: `the rail renders: ${sections.join(", ") || "(nothing)"}` };
+  return {
+    state: "unpatched",
+    sections,
+    detail: `the rail renders: ${sections.join(", ") || "(nothing)"}`,
+    text,
+    allowlist,
+  };
+}
+
+/**
+ * @param {{ layoutPath: string }} options
+ * @returns {RailPatchInspection}
+ */
+export function inspectRailPatch({ layoutPath }) {
+  const { state, sections, detail } = inspectRailPatchInternal({ layoutPath });
+  return { state, sections, detail };
 }
 
 /**
@@ -425,7 +451,7 @@ export function inspectRailPatch({ layoutPath }) {
  * @returns {RailPatchResult}
  */
 export function applyRailPatch({ layoutPath }) {
-  const inspected = inspectRailPatch({ layoutPath });
+  const inspected = inspectRailPatchInternal({ layoutPath });
   if (inspected.state === "patched") {
     return { ok: true, changed: false, state: "patched", detail: inspected.detail };
   }
@@ -433,14 +459,12 @@ export function applyRailPatch({ layoutPath }) {
     return { ok: false, changed: false, state: inspected.state, detail: inspected.detail };
   }
 
-  let original;
-  try {
-    original = readFileSync(layoutPath, "utf-8");
-  } catch (error) {
-    return { ok: false, changed: false, state: "missing", detail: `cannot read ${layoutPath}: ${reason(error)}` };
+  const original = inspected.text;
+  const allowlist = inspected.allowlist;
+  if (typeof original !== "string" || !allowlist) {
+    return { ok: false, changed: false, state: "unknown", detail: "no rail section allowlist found; refusing to guess" };
   }
 
-  const allowlist = findSectionAllowlists(original)[0];
   const replacement = `${allowlist.keyword} sections = [${appendPart(allowlist.inner, GENTLE_PI_PART)}]`;
   const patched = original.slice(0, allowlist.index) + replacement + original.slice(allowlist.index + allowlist.text.length);
 
@@ -454,8 +478,8 @@ export function applyRailPatch({ layoutPath }) {
         needsBackup = true;
       }
     }
-    if (needsBackup) writeAtomically(backupPath, original);
-    writeAtomically(layoutPath, patched);
+    if (needsBackup) writeFileAtomically(backupPath, original, LAYOUT_WRITE_OPTIONS);
+    writeFileAtomically(layoutPath, patched, LAYOUT_WRITE_OPTIONS);
   } catch (error) {
     return { ok: false, changed: false, state: "unpatched", detail: `could not write ${layoutPath}: ${reason(error)}`, backupPath };
   }
@@ -463,7 +487,7 @@ export function applyRailPatch({ layoutPath }) {
   const verified = inspectRailPatch({ layoutPath });
   if (verified.state !== "patched") {
     try {
-      writeAtomically(layoutPath, readFileSync(backupPath, "utf-8"));
+      writeFileAtomically(layoutPath, readFileSync(backupPath, "utf-8"), LAYOUT_WRITE_OPTIONS);
     } catch {
       // The restore is best effort; the report below is the authoritative outcome.
     }
@@ -480,7 +504,7 @@ export function applyRailPatch({ layoutPath }) {
  * @returns {RailPatchResult}
  */
 export function revertRailPatch({ layoutPath }) {
-  const inspected = inspectRailPatch({ layoutPath });
+  const inspected = inspectRailPatchInternal({ layoutPath });
   if (inspected.state === "missing" || inspected.state === "unknown") {
     return { ok: false, changed: false, state: inspected.state, detail: inspected.detail };
   }
@@ -488,20 +512,18 @@ export function revertRailPatch({ layoutPath }) {
     return { ok: true, changed: false, state: "unpatched", detail: `the rail already excludes "${GENTLE_PI_PART}"` };
   }
 
-  let original;
-  try {
-    original = readFileSync(layoutPath, "utf-8");
-  } catch (error) {
-    return { ok: false, changed: false, state: "missing", detail: `cannot read ${layoutPath}: ${reason(error)}` };
+  const original = inspected.text;
+  const allowlist = inspected.allowlist;
+  if (typeof original !== "string" || !allowlist) {
+    return { ok: false, changed: false, state: "unknown", detail: "no rail section allowlist found; refusing to guess" };
   }
 
-  const allowlist = findSectionAllowlists(original)[0];
   const replacement = `${allowlist.keyword} sections = [${dropPart(allowlist.inner, GENTLE_PI_PART)}]`;
   const reverted = original.slice(0, allowlist.index) + replacement + original.slice(allowlist.index + allowlist.text.length);
 
   const backupPath = `${layoutPath}${BACKUP_SUFFIX}`;
   try {
-    writeAtomically(layoutPath, reverted);
+    writeFileAtomically(layoutPath, reverted, LAYOUT_WRITE_OPTIONS);
   } catch (error) {
     return { ok: false, changed: false, state: "patched", detail: `could not write ${layoutPath}: ${reason(error)}`, backupPath };
   }
@@ -509,7 +531,7 @@ export function revertRailPatch({ layoutPath }) {
   const verified = inspectRailPatch({ layoutPath });
   if (verified.state !== "unpatched") {
     try {
-      writeAtomically(layoutPath, readFileSync(backupPath, "utf-8"));
+      writeFileAtomically(layoutPath, readFileSync(backupPath, "utf-8"), LAYOUT_WRITE_OPTIONS);
     } catch {
       // The restore is best effort; the report below is the authoritative outcome.
     }
@@ -593,5 +615,13 @@ function runCli(argv) {
   return runRailPatchAction(action, { dir });
 }
 
-const invokedDirectly = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (invokedDirectly) process.exit(runCli(process.argv.slice(2)));
+function isDirectInvocation() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectInvocation()) process.exit(runCli(process.argv.slice(2)));

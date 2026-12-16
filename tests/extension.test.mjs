@@ -21,6 +21,7 @@ const TS_SKIP = TS_STRIP_SUPPORTED ? false : "native TypeScript type-stripping r
 
 const EXTENSION = new URL("../extensions/quota-panel.ts", import.meta.url).href;
 const RAIL_PATCH_MODULE = fileURLToPath(new URL("../src/gentle-pi/rail-patch.js", import.meta.url));
+const FS_UTILS_MODULE = fileURLToPath(new URL("../src/fs-utils.js", import.meta.url));
 const ISOLATED_HOME = mkdtempSync(join(tmpdir(), "pi-quota-extension-home-"));
 process.env.HOME = ISOLATED_HOME;
 process.env.XDG_CACHE_HOME = mkdtempSync(join(tmpdir(), "pi-quota-extension-cache-"));
@@ -60,6 +61,7 @@ function makeCliTree() {
   mkdirSync(join(root, "bin"), { recursive: true });
   mkdirSync(join(root, "src", "gentle-pi"), { recursive: true });
   writeFileSync(join(root, "bin", "piquota.js"), "#!/usr/bin/env node\n", "utf-8");
+  copyFileSync(FS_UTILS_MODULE, join(root, "src", "fs-utils.js"));
   copyFileSync(RAIL_PATCH_MODULE, join(root, "src", "gentle-pi", "rail-patch.js"));
   return join(root, "bin", "piquota.js");
 }
@@ -170,10 +172,15 @@ function makeHarness(options = {}) {
   const widgets = [];
   const notifications = [];
   const forbidden = [];
+  const execCalls = [];
 
   const pi = {
     on: (name, handler) => handlers.set(name, handler),
-    exec: async () => {
+    exec: async (runner, args, execOptions) => {
+      execCalls.push({ runner, args, options: execOptions });
+      if (typeof options.execImpl === "function") {
+        return options.execImpl(runner, args, execOptions);
+      }
       if (options.fail) throw new Error("piquota exploded");
       return { stdout: JSON.stringify(withFamilies(options.report ?? REPORT)), stderr: "", code: 0 };
     },
@@ -195,7 +202,7 @@ function makeHarness(options = {}) {
     },
   };
 
-  return { pi, ctx, commands, handlers, statuses, widgets, notifications, forbidden };
+  return { pi, ctx, commands, handlers, statuses, widgets, notifications, forbidden, execCalls };
 }
 
 async function startSession(harness) {
@@ -1637,5 +1644,247 @@ test("renderPanel surfaces provider.resetCredits in header meta and accepts v0.1
   assert.match(panel, /Codex \(Pi\) · acct_a · plan plus · token 60m · 2 reset credits/);
   assert.match(panel, /Claude \(Pi\) · acct_b · plan pro · token 60m · 1 reset credit(?!s)/);
   assert.match(panel, /Antigravity \(Pi\) · acct_c · token 60m(?![^\n]*reset credit)/);
+});
+
+test("headline skips auxiliary windows and inferWindowSeconds supports daily/24h/1-day and thirty (P1-11)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+
+  const picked = module.headline({
+    family: "claude",
+    label: "Claude (Pi)",
+    account: "acct_1",
+    plan: "pro",
+    ok: true,
+    error: null,
+    updatedAt: "2030-01-01T00:00:00.000Z",
+    expiresInMin: 60,
+    windows: [
+      { id: "code-review", label: "Code review", usedPercent: 95, remainingPercent: 5, resetsAt: null, resetsInSec: 3600, windowSeconds: 18_000, note: null },
+      { id: "weekly-opus", label: "Weekly Opus", usedPercent: 90, remainingPercent: 10, resetsAt: null, resetsInSec: 86_400, windowSeconds: 7 * 86_400, note: null },
+      { id: "extra-usage", label: "Extra usage", usedPercent: 80, remainingPercent: 20, resetsAt: null, resetsInSec: 3600, windowSeconds: 18_000, note: null },
+      { id: "weekly", label: "Weekly window", usedPercent: 25, remainingPercent: 75, resetsAt: null, resetsInSec: 86_400, windowSeconds: 7 * 86_400, note: null },
+    ],
+  });
+  assert.equal(picked?.id, "weekly", "headline must prefer non-auxiliary windows over higher-ranked auxiliary windows");
+
+  // Falls back to auxiliary when no primary window exists.
+  const auxOnly = module.headline({
+    family: "codex",
+    label: "Codex (Pi)",
+    account: "acct_1",
+    plan: "plus",
+    ok: true,
+    error: null,
+    updatedAt: "2030-01-01T00:00:00.000Z",
+    expiresInMin: 60,
+    windows: [
+      { id: "code-review", label: "Code review", usedPercent: 40, remainingPercent: 60, resetsAt: null, resetsInSec: 3600, note: null },
+    ],
+  });
+  assert.equal(auxOnly?.id, "code-review");
+
+  assert.equal(module.inferWindowSeconds({ id: "daily", label: "Daily window", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null }), 86_400);
+  assert.equal(module.inferWindowSeconds({ id: "custom", label: "24h rolling", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null }), 86_400);
+  assert.equal(module.inferWindowSeconds({ id: "custom", label: "1-day cap", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null }), 86_400);
+  assert.equal(module.inferWindowSeconds({ id: "custom", label: "Thirty day quota", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null }), 30 * 86_400);
+});
+
+test("renderBox supports multi-account providers and PI_QUOTA_ANTIGRAVITY_SOURCE=both disambiguation (P1-11, REL-007)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const theme = { fg: (_key, text) => text, bold: (text) => text };
+  const multiReport = {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    sources: [],
+    warnings: [],
+    byFamily: {},
+    providers: [
+      {
+        family: "claude",
+        label: "Claude (Pi)",
+        account: "acct_1",
+        plan: "max",
+        ok: true,
+        error: null,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+        windows: [{ id: "5h", label: "5h window", usedPercent: 12, remainingPercent: 88, resetsAt: null, resetsInSec: 3600, note: null }],
+      },
+      {
+        family: "claude",
+        label: "Claude (Pi)",
+        account: "acct_2",
+        plan: "pro",
+        ok: true,
+        error: null,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+        windows: [{ id: "5h", label: "5h window", usedPercent: 64, remainingPercent: 36, resetsAt: null, resetsInSec: 7200, note: null }],
+      },
+      {
+        family: "antigravity",
+        label: "Antigravity (agy CLI)",
+        sourceKind: "agy-cli",
+        account: "agy CLI",
+        plan: null,
+        ok: true,
+        error: null,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: null,
+        windows: [
+          { id: "gemini-5h", label: "Gemini · 5h", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null },
+          { id: "claude-gpt-5h", label: "Claude/GPT · 5h", usedPercent: 20, remainingPercent: 80, resetsAt: null, resetsInSec: 3600, note: null },
+        ],
+      },
+      {
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        sourceKind: "pi",
+        account: "acct_pi",
+        plan: null,
+        ok: true,
+        error: null,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+        windows: [
+          { id: "gemini-5h", label: "Gemini · 5h", usedPercent: 30, remainingPercent: 70, resetsAt: null, resetsInSec: 3600, note: null },
+          { id: "claude-gpt-5h", label: "Claude/GPT · 5h", usedPercent: 40, remainingPercent: 60, resetsAt: null, resetsInSec: 3600, note: null },
+        ],
+      },
+    ],
+  };
+
+  const box = plain(module.renderBox(multiReport, theme, 80).join("\n"));
+  assert.match(box, /Claude:\s+○\s+12%/);
+  assert.match(box, /Claude:\s+◕\s+64%/);
+  assert.match(box, /Agy:\s+○\s+10%/);
+  assert.match(box, /Agy C\/G:\s+○\s+20%/);
+  assert.match(box, /Agy Pi:\s+◔\s+30%/);
+  assert.match(box, /Agy PiC:\s+◔\s+40%/);
+});
+
+test("renderPanel displays sparklines and renders 'resetting now' when resetsInSec <= 0 (P1-11, REL-009)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  const report = {
+    generatedAt: "2030-01-01T00:00:00.000Z",
+    sources: [],
+    warnings: [],
+    byFamily: {},
+    providers: [
+      {
+        family: "codex",
+        label: "Codex (Pi)",
+        account: "acct_a",
+        plan: "plus",
+        ok: true,
+        error: null,
+        updatedAt: "2030-01-01T00:00:00.000Z",
+        expiresInMin: 60,
+        windows: [
+          {
+            id: "5h",
+            label: "5h window",
+            usedPercent: 35,
+            remainingPercent: 65,
+            resetsAt: null,
+            resetsInSec: 0,
+            note: null,
+            sparkline: "▁▂▄▆",
+          },
+        ],
+      },
+    ],
+  };
+
+  const harness = makeHarness({ report });
+  module.default(harness.pi);
+  const quota = harness.commands.find((command) => command.name === "quota");
+  await quota.definition.handler("panel", harness.ctx);
+  const panel = plain(harness.widgets.at(-1).join("\n"));
+
+  assert.match(panel, /▁▂▄▆/, "renderPanel must display window.sparkline when present");
+  assert.match(panel, /· resetting now/, "resetsInSec <= 0 must render 'resetting now'");
+  assert.equal(panel.includes("reset in now"), false, "must never render 'reset in now'");
+});
+
+test("extension clamps env timers, honours PI_QUOTA_OMARCHY_SYNC=0, redacts stderr, and surfaces manual refresh failures over cached reports (RES-009, RISK-002)", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+
+  // 1. Bounded timer clamping.
+  assert.equal(module.resolveRefreshMs({ PI_QUOTA_REFRESH_MS: "1" }), 10_000);
+  assert.equal(module.resolveRefreshMs({ PI_QUOTA_REFRESH_MS: "-50" }), 10_000);
+  assert.equal(module.resolveRefreshMs({ PI_QUOTA_REFRESH_MS: "9999999999" }), 86_400_000);
+  assert.equal(module.resolveRefreshMs({ PI_QUOTA_REFRESH_MS: "Infinity" }), 300_000);
+  assert.equal(module.resolveRefreshMs({ PI_QUOTA_REFRESH_MS: "NaN" }), 300_000);
+  assert.equal(module.resolveEventDebounceMs({ PI_QUOTA_EVENT_DEBOUNCE_MS: "0" }), 0);
+  assert.equal(module.resolveEventDebounceMs({ PI_QUOTA_EVENT_DEBOUNCE_MS: "-10" }), 0);
+  assert.equal(module.resolveEventDebounceMs({ PI_QUOTA_EVENT_DEBOUNCE_MS: "999999" }), 60_000);
+  assert.equal(module.resolveEventDebounceMs({ PI_QUOTA_EVENT_DEBOUNCE_MS: "Infinity" }), 1_500);
+
+  // 2. PI_QUOTA_OMARCHY_SYNC=0 disables automatic --sync-omarchy even when PI_QUOTA_OMARCHY_DIR is set.
+  const prevDir = process.env.PI_QUOTA_OMARCHY_DIR;
+  const prevSync = process.env.PI_QUOTA_OMARCHY_SYNC;
+  process.env.PI_QUOTA_OMARCHY_DIR = "/tmp/fake-omarchy-dir";
+  process.env.PI_QUOTA_OMARCHY_SYNC = "0";
+  try {
+    let callCount = 0;
+    const harness = makeHarness({
+      execImpl: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            stdout: JSON.stringify({
+              generatedAt: "2030-01-01T00:00:00.000Z",
+              sources: [],
+              warnings: [],
+              byFamily: {},
+              providers: [
+                {
+                  family: "claude",
+                  label: "Claude (Pi)",
+                  account: "acct",
+                  plan: "pro",
+                  ok: true,
+                  error: null,
+                  updatedAt: "2030-01-01T00:00:00.000Z",
+                  expiresInMin: 60,
+                  windows: [{ id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsAt: null, resetsInSec: 3600, note: null }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          stdout: "",
+          stderr: "auth failed for alice@example.com with Bearer secret_token_12345 and sk-ant-oat01-abcdef123456",
+        };
+      },
+    });
+    module.default(harness.pi);
+    const quota = harness.commands.find((command) => command.name === "quota");
+
+    // First refresh succeeds and populates cached report; verify --sync-omarchy was NOT passed.
+    await quota.definition.handler("refresh", harness.ctx);
+    assert.equal(harness.execCalls[0].args.includes("--sync-omarchy"), false, "PI_QUOTA_OMARCHY_SYNC=0 must omit --sync-omarchy");
+    assert.match(harness.notifications.at(-1), /^Quota refreshed \(1\/1 providers\)/);
+
+    // Second manual /quota refresh fails while cached report exists: must surface redacted error, NOT "Quota refreshed".
+    await quota.definition.handler("refresh", harness.ctx);
+    const refreshFailureNotice = harness.notifications.at(-1);
+    assert.match(refreshFailureNotice, /^Quota refresh failed \(showing cached data\):/);
+    assert.equal(refreshFailureNotice.includes("alice@example.com"), false, "stderr email must be redacted");
+    assert.equal(refreshFailureNotice.includes("secret_token_12345"), false, "stderr Bearer token must be redacted");
+    assert.equal(refreshFailureNotice.includes("abcdef123456"), false, "stderr sk- token must be redacted");
+
+    // Bare /quota also surfaces refresh failure instead of silently pretending refresh succeeded.
+    await quota.definition.handler("", harness.ctx);
+    const bareFailureNotice = harness.notifications.at(-1);
+    assert.match(bareFailureNotice, /^Quota refresh failed \(showing cached data\):/);
+  } finally {
+    if (prevDir === undefined) delete process.env.PI_QUOTA_OMARCHY_DIR;
+    else process.env.PI_QUOTA_OMARCHY_DIR = prevDir;
+    if (prevSync === undefined) delete process.env.PI_QUOTA_OMARCHY_SYNC;
+    else process.env.PI_QUOTA_OMARCHY_SYNC = prevSync;
+  }
 });
 

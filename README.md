@@ -53,9 +53,11 @@ shuvquota, and it never writes to a credential file.
   | --- | --- |
   | `~/.cache/pi-quota/usage.json` | the report cache |
   | `~/.cache/pi-quota/fetch.lock`, `incidents.json` | cross-process single-flight fetch lock and 5-minute Statuspage incident cache |
-  | `~/.cache/pi-quota/last-good.json`, `backoff.json` | sticky snapshots and throttle state |
+  | `~/.cache/pi-quota/last-good.json`, `backoff.json`, `backoff/<key>.json` | sticky snapshots and per-family / per-account throttle state |
   | `~/.local/state/pi-quota/antigravity-projects.json` | cached Cloud Code project IDs and preferred endpoints |
   | `~/.local/state/pi-quota/history.json` | bounded rolling quota history ring buffer (max 48 samples/window) for `sparkline` and `recentBurnPctPerHour` (skip with `--no-history`) |
+  | `~/.local/state/pi-quota/omarchy-assets-sync.json` | steady-state stamp avoiding redundant Omarchy SVG icon syncs |
+  | `~/.local/state/pi-quota/opencode-workspace` | cached OpenCode Go workspace ID (not a secret) |
   | `~/.local/state/pi-quota/statusline/{claude,antigravity}.json` | opt-in passive statusline snapshots written by `piquota ingest` |
   | `~/.local/state/pi-quota/notify-state.json` | opt-in desktop notification threshold/reset hysteresis state (`--notify`) |
   | `${XDG_CONFIG_HOME:-~/.config}/pi-quota/opencode-cookie` | only after `piquota auth opencode`, mode `600` |
@@ -207,6 +209,7 @@ piquota --notify        # send desktop alerts on threshold crossings & reset rec
 piquota --incidents     # check public vendor Statuspage endpoints on transient failures
 piquota --compact       # one line per provider
 piquota --status        # single line with rings, for status bars
+piquota --box           # compact right-aligned 5-row box widget
 piquota --explain       # which stores and fields are read (names only)
 piquota --explain --json # offline redacted diagnostic JSON (zero network requests)
 piquota --clear-cache   # delete the cache and exit
@@ -233,6 +236,9 @@ piquota auth opencode --wait 300
 
 piquota ingest claude-statusline # passive Claude Code v2.1.80+ statusLine JSON collector (stdin)
 piquota ingest agy-statusline    # passive Antigravity CLI statusLine JSON collector (stdin)
+
+piquota gentle-pi <status|apply|revert>
+                                # inspect, apply, or revert gentle-pi's right-rail quota slot
 
 piquota omarchy                 # write pi-*.json records for Omarchy's Agents panel
 piquota omarchy --all           # bypass Omarchy 4 native deduplication for all families
@@ -446,12 +452,34 @@ Rp suite) without external network daemons or closed-source intermediaries:
     "best": {
       "family": "codex",
       "label": "Codex (Pi)",
+      "sourceKind": "pi",
       "score": 85.5,
+      "windowId": "5h",
       "remainingPercent": 85.5,
-      "reason": "86% remaining"
+      "resetsInSec": 18003,
+      "paceStatus": null,
+      "runsOutInSec": null,
+      "recentBurnPctPerHour": 4.2,
+      "provenance": null,
+      "reason": "86% left"
     },
-    "ranked": [],
-    "summary": "Use Codex (Pi) — 86% remaining"
+    "ranked": [
+      {
+        "family": "codex",
+        "label": "Codex (Pi)",
+        "sourceKind": "pi",
+        "score": 85.5,
+        "windowId": "5h",
+        "remainingPercent": 85.5,
+        "resetsInSec": 18003,
+        "paceStatus": null,
+        "runsOutInSec": null,
+        "recentBurnPctPerHour": 4.2,
+        "provenance": null,
+        "reason": "86% left"
+      }
+    ],
+    "summary": "Use Codex (Pi) — 86% left"
   }
 }
 ```
@@ -498,7 +526,7 @@ stale without triggering rate limits:
 
 * `src/cache.js` caches the full report at `~/.cache/pi-quota/usage.json` (default
   60 s TTL, configurable via `--ttl`), while the Pi TUI extension polls every
-  300 s when idle and debounces post-turn `agent_end` refreshes using `--no-cache`
+  300 s when idle and debounces post-turn `agent_end` refreshes using `--ttl 30`
   (preserving active `429` backoff cooldowns; `--force` is reserved for manual
   `/quota refresh`).
 * `src/providers/backoff.js` records per-family `429` throttle windows in
@@ -550,6 +578,7 @@ src/auth/agy-auth.js           locates the agy CLI for bridge/ACP installs; neve
 src/auth/jwt.js                Codex JWT payload reader (claim keys contain dots)
 src/browser/cookies.js         read-only Firefox/Chromium cookie access via a temp copy
 src/browser/history.js         workspace ids recovered from a copied places.sqlite
+src/browser/sqlite-util.js     shared lazy `node:sqlite` loader and WAL-safe read-only temp copy helper
 src/opencode/session.js        cookie + workspace resolution, dashboard fetch
 src/opencode/dashboard.js      three-strategy parser for the Go plan page
 src/providers/*.js             one file per provider; each degrades instead of throwing
@@ -557,10 +586,14 @@ src/providers/github-actions.js  plan-derived org Actions minutes via authentica
 src/providers/antigravity-oauth.js  in-memory refresh with Google's public client
 src/providers/antigravity-agy.js    `agy --print /usage` quota for bridge/ACP installs
 src/providers/backoff.js       per-family throttle state
+src/providers/error-kind.js    error classification (`transient`, `throttle`, `expired`, `auth`, `missing`)
 src/providers/incidents.js     lazy public Statuspage.io incident lookup (5 min cache)
 src/statusline/ingest.js       passive Claude Code & agy statusLine snapshot reader/writer
 src/sticky.js                  last-good snapshots and transient/throttle recovery
 src/engine.js                  collectQuota() -> one normalized report
+src/report.js                  shared cache -> warm-cache incidents -> sticky -> history pipeline
+src/families.js                canonical provider families, CLI aliases, and family selection helpers
+src/fs-utils.js                shared atomic `flag: "wx"` writes and XDG cache/state path resolution
 src/model.js                   window normalization, pace ETA (calendar + work-days), percent & reset parsing
 src/history.js                 bounded rolling quota history ring buffer, recent burn velocity & sparklines
 src/recommend.js               deterministic provider headroom scorer & terminal renderer
@@ -570,8 +603,11 @@ src/notify.js                  opt-in desktop threshold & reset recovery alerts
 src/cache.js                   report cache + cross-process single-flight fetch.lock
 src/omarchy/record.js          pure mapping from the report to Omarchy 4 usage records
 src/omarchy/publish.js         atomic writer for pi-*.json, and stale-record cleanup
+src/gentle-pi/rail-patch.js    anchored allowlist patcher/reverter for gentle-pi's right rail
 src/cli/args.js                argument parsing, and the flag/positional split
-src/cli/commands/ingest.js     `piquota ingest <claude-statusline|agy-statusline>` handler
+src/cli/explain.js             offline redacted credential-store, cache, and backoff diagnostics
+src/cli/commands/{auth,gentle-pi,ingest,omarchy}.js
+                               subcommand handlers (`auth`, `gentle-pi`, `ingest`, `omarchy`)
 src/exec.js                    the one place that spawns foreign binaries (gh, agy)
 src/http.js                    fetch wrapper: timeouts, JSON, redaction
 contrib/systemd/               user service and timer behind `install.sh --omarchy-timer`
@@ -600,7 +636,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 495 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 519 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store

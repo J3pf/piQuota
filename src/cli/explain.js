@@ -3,7 +3,7 @@
  */
 
 import { loadAgyCredential, resolveAgySource } from "../auth/agy-auth.js";
-import { describeClaudeCodeSource } from "../auth/claude-code-auth.js";
+import { describeClaudeCodeSource, normalizeClaudeSourceMode } from "../auth/claude-code-auth.js";
 import {
   checkFreshness,
   describeStore,
@@ -14,12 +14,37 @@ import {
 } from "../auth/pi-auth.js";
 import { isSqliteAvailable } from "../browser/cookies.js";
 import { describeCache, resolveCachePath } from "../cache.js";
-import { FAMILIES, FAMILY_ALIASES, resolveFamilies } from "../families.js";
+import { ALL_FAMILIES, FAMILY_ALIASES, resolveFamilies } from "../families.js";
 import { redact } from "../http.js";
 import { resolveCookie } from "../opencode/session.js";
 import { readBackoff, resolveBackoffPath } from "../providers/backoff.js";
 
 export { FAMILY_ALIASES, resolveFamilies };
+
+const OPENCODE_PRIMARY_ENDPOINT = "GET https://opencode.ai/zen/go/v1/usage (Bearer API key)";
+
+/**
+ * Recursively redact every string leaf in a JSON-compatible diagnostic object
+ * so emails, tokens, or secrets embedded in WSL/Entra paths or env values never
+ * leak into `--explain` or `--explain --json`.
+ *
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function redactDeep(value) {
+  if (typeof value === "string") return /** @type {T} */ (redact(value));
+  if (Array.isArray(value)) return /** @type {T} */ (value.map((item) => redactDeep(item)));
+  if (value && typeof value === "object") {
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = redactDeep(entry);
+    }
+    return /** @type {T} */ (out);
+  }
+  return value;
+}
 
 /**
  * Collect structured, strictly redacted, offline-only diagnostics for
@@ -78,7 +103,7 @@ export function explainData(families, options = {}) {
     now,
   });
   const claudePreference = env.PI_QUOTA_CLAUDE_SOURCE ?? "auto";
-  const claudeAllowsCli = !/^(pi|anthropic|oauth)$/i.test(String(env.PI_QUOTA_CLAUDE_SOURCE ?? "").trim());
+  const claudeAllowsCli = normalizeClaudeSourceMode(env.PI_QUOTA_CLAUDE_SOURCE) !== "pi";
   if (claudeAllowsCli && claudeCodeRaw.hasAccessToken && (counts.get("claude") ?? 0) === 0) {
     counts.set("claude", 1);
   }
@@ -112,10 +137,9 @@ export function explainData(families, options = {}) {
   const hasOpenCodeEnvKey = typeof env.OPENCODE_API_KEY === "string" && env.OPENCODE_API_KEY.trim() !== "";
   if (hasOpenCodeEnvKey && (counts.get("opencode-go") ?? 0) === 0) counts.set("opencode-go", 1);
 
-  const allFamilies = [...FAMILIES, "copilot", "openrouter"];
   /** @type {Record<string, number>} */
   const credentials = {};
-  for (const family of allFamilies) {
+  for (const family of ALL_FAMILIES) {
     credentials[family] = counts.get(family) ?? 0;
   }
 
@@ -125,7 +149,7 @@ export function explainData(families, options = {}) {
     env,
     home: options.home,
     stores: options.stores,
-    allowBrowser: options.allowBrowser ?? (families.includes("opencode-go") && !hasOpenCodeKey),
+    allowBrowser: options.allowBrowser === true,
   });
 
   const cacheOpts = { env, home: options.home, path: options.cachePath };
@@ -143,7 +167,7 @@ export function explainData(families, options = {}) {
       untilIso: new Date(untilMs).toISOString(),
     }));
 
-  return {
+  const redacted = redactDeep({
     stores,
     credentials,
     sources: {
@@ -188,16 +212,15 @@ export function explainData(families, options = {}) {
       lockAgeSec: claudeCodeRaw.lockAgeSec,
       expiresInMin: claudeCodeRaw.expiresInMin,
       plan: claudeCodeRaw.plan,
-      error: claudeCodeRaw.error ? redact(claudeCodeRaw.error) : null,
+      error: claudeCodeRaw.error ?? null,
     },
     openCode: {
-      primaryEndpoint: "GET https://opencode.ai/zen/go/v1/usage (Bearer API key)",
       hasApiKey: hasOpenCodeKey,
       hasEnvKey: hasOpenCodeEnvKey,
       cookie: {
         found: Boolean(cookie.found),
         origin: cookie.origin ?? null,
-        detail: redact(cookie.detail ?? ""),
+        detail: cookie.detail ?? "",
       },
     },
     cache: {
@@ -211,7 +234,15 @@ export function explainData(families, options = {}) {
     },
     sqliteAvailable: options.sqliteAvailable ?? isSqliteAvailable(),
     families: [...families],
-    warnings: loaded.warnings.map((warning) => redact(warning)),
+    warnings: loaded.warnings,
+  });
+
+  return {
+    ...redacted,
+    openCode: {
+      primaryEndpoint: OPENCODE_PRIMARY_ENDPOINT,
+      ...redacted.openCode,
+    },
   };
 }
 

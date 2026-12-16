@@ -1,9 +1,13 @@
 /**
- * Argument parsing shared by both CLIs.
+ * Argument parsing for the piquota CLI.
  *
  * Deliberately small: this parser only owns the flags piquota itself
  * implements, and reports anything else as unknown.
  */
+
+/** Maximum safe 32-bit signed delay for Node.js `setTimeout` / `setInterval` timers. */
+export const MAX_TIMER_MS = 2_147_483_647;
+export const MAX_WATCH_INTERVAL_SEC = Math.floor(MAX_TIMER_MS / 1000);
 
 /**
  * @typedef {Object} ParsedArgs
@@ -14,6 +18,7 @@
  * @property {boolean | undefined} color
  * @property {boolean} noCache
  * @property {boolean} noHistory
+ * @property {boolean} noRefresh
  * @property {boolean} force
  * @property {boolean} explain
  * @property {boolean} help
@@ -42,7 +47,7 @@ const VALUE_FLAGS = new Set(["--ttl", "--timeout"]);
 const SUBCOMMAND_VALUE_FLAGS = new Set(["--wait"]);
 
 /** Boolean flags owned by a subcommand. */
-const SUBCOMMAND_FLAGS = new Set(["--paste", "--no-browser", "--no-refresh", "--quiet", "-q"]);
+const SUBCOMMAND_FLAGS = new Set(["--paste", "--no-browser", "--quiet", "-q"]);
 
 /**
  * True when a token looks like an explicit numeric argument to `--watch`
@@ -93,6 +98,7 @@ export function parseArgs(argv, defaults = {}) {
     color: undefined,
     noCache: false,
     noHistory: false,
+    noRefresh: false,
     force: false,
     explain: false,
     help: false,
@@ -127,8 +133,8 @@ export function parseArgs(argv, defaults = {}) {
         parsed.unknown.push(...flagWithValue(arg, value));
         continue;
       }
-      if (arg === "--ttl") parsed.ttlMs = number * 1000;
-      if (arg === "--timeout") parsed.timeoutMs = number;
+      if (arg === "--ttl") parsed.ttlMs = Math.min(MAX_TIMER_MS, number * 1000);
+      if (arg === "--timeout") parsed.timeoutMs = Math.min(MAX_TIMER_MS, number);
       continue;
     }
 
@@ -164,7 +170,7 @@ export function parseArgs(argv, defaults = {}) {
           continue;
         }
         parsed.watch = true;
-        parsed.watchIntervalSec = number;
+        parsed.watchIntervalSec = Math.min(MAX_WATCH_INTERVAL_SEC, number);
         continue;
       }
       parsed.watch = true;
@@ -191,6 +197,9 @@ export function parseArgs(argv, defaults = {}) {
         break;
       case "--no-history":
         parsed.noHistory = true;
+        break;
+      case "--no-refresh":
+        parsed.noRefresh = true;
         break;
       case "--force":
       case "--refresh":

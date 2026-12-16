@@ -9,11 +9,11 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { afterEach } from "node:test";
 
 import { runGentlePiCommand } from "../src/cli/commands/gentle-pi.js";
 import {
@@ -51,12 +51,32 @@ export function installSidebar(tui, theme) {
 }
 `;
 
+/** @type {string[]} */
+const activeTempDirs = [];
+
+afterEach(() => {
+  while (activeTempDirs.length > 0) {
+    const dir = activeTempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * @param {string} prefix
+ * @returns {string}
+ */
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  activeTempDirs.push(dir);
+  return dir;
+}
+
 /**
  * @param {string} contents
  * @returns {{ dir: string, layoutPath: string }}
  */
 function fixture(contents = FIXTURE) {
-  const dir = mkdtempSync(join(tmpdir(), "pi-quota-rail-"));
+  const dir = makeTempDir("pi-quota-rail-");
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "gentle-pi", version: "3.3.0" }), "utf-8");
   mkdirSync(join(dir, "lib"), { recursive: true });
   const layoutPath = join(dir, LAYOUT_RELATIVE);
@@ -70,7 +90,7 @@ test("resolveGentlePiLayout uses an explicit dir and reports a missing layout", 
   assert.equal(found.present, true);
   assert.equal(found.layoutPath, present.layoutPath);
 
-  const empty = mkdtempSync(join(tmpdir(), "pi-quota-rail-empty-"));
+  const empty = makeTempDir("pi-quota-rail-empty-");
   const absent = resolveGentlePiLayout({ dir: empty });
   assert.equal(absent.present, false);
   assert.equal(absent.layoutPath, join(empty, LAYOUT_RELATIVE));
@@ -169,7 +189,7 @@ test("two candidate allowlists are refused rather than guessed at", () => {
 });
 
 test("a missing layout file is reported and never throws", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-quota-rail-missing-"));
+  const dir = makeTempDir("pi-quota-rail-missing-");
   const layoutPath = join(dir, LAYOUT_RELATIVE);
 
   assert.equal(inspectRailPatch({ layoutPath }).state, "missing");
@@ -603,4 +623,32 @@ test("JD2-I02: rail-patch handles template literals with apostrophes and backup-
   const after4 = readFileSync(commentBeforeComma.layoutPath, "utf-8");
   assert.ok(after4.includes("/* keep mid */"), `comment between quota and comma was deleted: ${after4}`);
   assert.deepEqual(inspectRailPatch({ layoutPath: commentBeforeComma.layoutPath }).sections, ["footer"]);
+});
+
+test("rail-patch CLI executes when invoked through a symlink and systemd service enforces hardening limits (P1-02, RES-012)", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const realScript = join(repoRoot, "src", "gentle-pi", "rail-patch.js");
+  const linkRoot = makeTempDir("pi-quota-rail-symlink-");
+  const linkedPrefix = join(linkRoot, "prefix");
+  symlinkSync(repoRoot, linkedPrefix);
+  const linkedScript = join(linkedPrefix, "src", "gentle-pi", "rail-patch.js");
+
+  const { dir, layoutPath } = fixture();
+  const applyRes = spawnSync(process.execPath, [linkedScript, "--apply", "--dir", dir], { encoding: "utf-8" });
+  assert.equal(applyRes.status, 0, `symlinked --apply failed: ${applyRes.stdout}\n${applyRes.stderr}`);
+  assert.match(applyRes.stdout, /rail patch: patched/);
+  assert.equal(inspectRailPatch({ layoutPath }).state, "patched");
+
+  const revertRes = spawnSync(process.execPath, [linkedScript, "--revert", "--dir", dir], { encoding: "utf-8" });
+  assert.equal(revertRes.status, 0, `symlinked --revert failed: ${revertRes.stdout}\n${revertRes.stderr}`);
+  assert.match(revertRes.stdout, /rail patch: unpatched/);
+  assert.equal(inspectRailPatch({ layoutPath }).state, "unpatched");
+
+  // Also verify systemd unit hardening directives (RES-012).
+  const serviceText = readFileSync(join(repoRoot, "contrib", "systemd", "piquota-omarchy.service"), "utf-8");
+  assert.match(serviceText, /^TimeoutStopSec=10$/m);
+  assert.match(serviceText, /^NoNewPrivileges=yes$/m);
+  assert.match(serviceText, /^MemoryMax=256M$/m);
+  assert.match(serviceText, /^TasksMax=32$/m);
+  assert.match(serviceText, /^Nice=10$/m);
 });

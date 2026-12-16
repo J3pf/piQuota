@@ -18,35 +18,27 @@
  *                                the rail slot gentle-pi needs to paint the quota card
  */
 
-import { readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { clearCache, withCache } from "../src/cache.js";
-import { parseArgs } from "../src/cli/args.js";
+import { clearCache } from "../src/cache.js";
+import { MAX_TIMER_MS, parseArgs } from "../src/cli/args.js";
 import { err, out } from "../src/cli/output.js";
+import { collectQuota } from "../src/engine.js";
 import { enabledFamilies, resolveFamilies } from "../src/families.js";
 import { redact } from "../src/http.js";
 import { computeWindowPace, sanitizeReportForExport } from "../src/model.js";
-
-/** @type {string | null} */
-let cachedVersion = null;
-
-function readVersion() {
-  if (cachedVersion === null) {
-    cachedVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version;
-  }
-  return cachedVersion;
-}
+import { loadQuotaReport, readPackageVersion } from "../src/report.js";
 
 function buildHelp() {
-  const version = readVersion();
+  const version = readPackageVersion();
   return `piquota ${version} — read-only quota from Pi's provider credentials
 
 Usage:
   piquota [families...] [flags]
   piquota recommend [families...] [--json] [flags]
-  piquota mcp [--no-cache] [--ttl <seconds>] [--timeout <ms>]
+  piquota mcp [--no-cache] [--no-history] [--ttl <seconds>] [--timeout <ms>]
   piquota auth <opencode|status> [flags]
   piquota ingest <claude-statusline|agy-statusline> [--quiet]
   piquota gentle-pi <status|apply|revert>
@@ -112,11 +104,11 @@ Guarantees:
 }
 
 function buildMcpHelp() {
-  const version = readVersion();
+  const version = readPackageVersion();
   return `piquota mcp (${version}) — zero-dependency read-only stdio MCP server
 
 Usage:
-  piquota mcp [--no-cache] [--ttl <seconds>] [--timeout <ms>]
+  piquota mcp [--no-cache] [--no-history] [--ttl <seconds>] [--timeout <ms>]
 
 Transport:
   Newline-delimited JSON-RPC 2.0 on stdin/stdout (protocol 2024-11-05).
@@ -142,17 +134,6 @@ Client config snippet (Claude Code / Codex / Cursor / Pi):
     }
   }
 `;
-}
-
-/**
- * True when every provider in a warm cached report already succeeded with at
- * least one rate-limit window, so `mergeLastGood` cannot restore or update anything.
- *
- * @param {{ providers?: Array<{ ok?: boolean, windows?: unknown[] }> }} report
- * @returns {boolean}
- */
-function isWarmHealthyReport(report) {
-  return Array.isArray(report?.providers) && report.providers.every((p) => p.ok && (p.windows?.length ?? 0) > 0);
 }
 
 /**
@@ -206,6 +187,7 @@ function tickReportCountdowns(report, fetchedAtMs, nowMs) {
  *   onCycle?: (result: { report: any, cached: boolean, ageMs: number }) => Promise<void> | void,
  *   isTty?: boolean,
  *   write?: (chunk: string) => void,
+ *   stdout?: NodeJS.EventEmitter,
  *   maxTicks?: number,
  *   tickMs?: number,
  *   handleSignals?: boolean,
@@ -214,8 +196,9 @@ function tickReportCountdowns(report, fetchedAtMs, nowMs) {
  * @returns {Promise<number>}
  */
 export function runWatchLoop(options) {
-  const intervalMs = Math.max(10, Math.round((options.intervalSec || 30) * 1000));
+  const intervalMs = Math.min(MAX_TIMER_MS, Math.max(10, Math.round((options.intervalSec || 30) * 1000)));
   const isTty = options.isTty ?? Boolean(process.stdout.isTTY);
+  const stdoutStream = options.stdout ?? process.stdout;
   const write = options.write ?? ((chunk) => process.stdout.write(chunk));
   const maxTicks = typeof options.maxTicks === "number" && options.maxTicks > 0 ? options.maxTicks : Infinity;
   const tickMs = options.tickMs ?? (isTty && intervalMs >= 2_000 ? 1_000 : 0);
@@ -247,6 +230,7 @@ export function runWatchLoop(options) {
       if (stopped) return;
       stopped = true;
       clearTimers();
+      stdoutStream.off("error", onStdoutError);
       if (handleSignals) {
         process.off("SIGINT", onSignal);
         process.off("SIGTERM", onSignal);
@@ -258,6 +242,18 @@ export function runWatchLoop(options) {
       stop(0);
     };
 
+    /** @param {unknown} error */
+    const onStdoutError = (error) => {
+      if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+        stop(0);
+        return;
+      }
+      if (stdoutStream.listenerCount("error") === 1) {
+        throw error;
+      }
+    };
+
+    stdoutStream.on("error", onStdoutError);
     if (handleSignals) {
       process.on("SIGINT", onSignal);
       process.on("SIGTERM", onSignal);
@@ -334,7 +330,7 @@ async function main() {
   const args = parseArgs(argv);
   const bare = args.positionals;
   const command = bare[0] ?? null;
-  const refresh = !argv.includes("--no-refresh");
+  const refresh = !args.noRefresh;
 
   if (args.help) {
     if (command === "ingest") {
@@ -349,7 +345,7 @@ async function main() {
     return 0;
   }
   if (args.version) {
-    out(`piquota ${readVersion()}`);
+    out(`piquota ${readPackageVersion()}`);
     return 0;
   }
   if (args.clearCache) {
@@ -365,9 +361,14 @@ async function main() {
   }
 
   if (command === "mcp") {
+    if (bare.length > 1) {
+      err(`unexpected argument for mcp: ${bare.slice(1).join(" ")}\n`);
+      process.stdout.write(buildMcpHelp());
+      return 2;
+    }
     const { runMcpServer } = await import("../src/mcp/server.js");
     return await runMcpServer({
-      version: readVersion(),
+      version: readPackageVersion(),
       ttlMs: args.ttlMs,
       timeoutMs: args.timeoutMs,
       noCache: args.noCache,
@@ -396,6 +397,11 @@ async function main() {
   }
 
   if (command === "omarchy") {
+    if (bare.length > 1) {
+      err(`unexpected argument for omarchy: ${bare.slice(1).join(" ")}\n`);
+      process.stdout.write(buildHelp());
+      return 2;
+    }
     const { inspectNativeRecords, preSkippedFamilies, runOmarchyCommand } = await import(
       "../src/cli/commands/omarchy.js"
     );
@@ -406,41 +412,20 @@ async function main() {
     /** @type {import("../src/engine.js").PiQuotaReport | null} */
     let collectedReport = null;
     const load = async () => {
-      const loadFresh = async () => {
-        const { collectQuota } = await import("../src/engine.js");
-        return collectQuota({
-          excludeFamilies,
-          timeoutMs: args.timeoutMs,
-          refresh,
-          force: args.force,
-          checkIncidents: args.incidents,
-        });
-      };
-      let fresh;
-      let cached = false;
-      if (args.noCache) {
-        fresh = await loadFresh();
-      } else {
-        const result = await withCache(
-          {
-            ttlMs: args.ttlMs,
-            force: args.force,
-            merge: Boolean(excludeFamilies),
-            excludeFamilies,
-            requiredFamilies,
-          },
-          loadFresh,
-        );
-        fresh = result.report;
-        cached = result.cached;
-      }
-      if (cached && isWarmHealthyReport(fresh)) {
-        collectedReport = fresh;
-        return fresh;
-      }
-      const { mergeLastGood } = await import("../src/sticky.js");
-      collectedReport = mergeLastGood(fresh, {}).report;
-      return collectedReport;
+      const { report } = await loadQuotaReport({
+        excludeFamilies,
+        requiredFamilies,
+        merge: Boolean(excludeFamilies),
+        noCache: args.noCache,
+        force: args.force,
+        ttlMs: args.ttlMs,
+        timeoutMs: args.timeoutMs,
+        checkIncidents: args.incidents,
+        skipHistory: true,
+        collectFn: (opts) => collectQuota({ ...opts, refresh }),
+      });
+      collectedReport = report;
+      return report;
     };
     const exitCode = await runOmarchyCommand({ load, inspected, includeNative: args.all });
     if (args.notify && collectedReport) {
@@ -480,66 +465,33 @@ async function main() {
   const requestedFamilies = families.length > 0 ? selected : undefined;
 
   /**
-   * Collect one report cycle (using cache + sticky merge according to CLI flags).
+   * Collect one report cycle (using cache + warm-cache incident enrichment +
+   * sticky merge + rolling history via the shared pipeline).
    *
    * @param {{ force?: boolean, ttlMs?: number }} [overrides]
    */
   const collectCycle = async (overrides = {}) => {
     const force = overrides.force ?? args.force;
     const ttlMs = overrides.ttlMs ?? args.ttlMs;
-    const load = async () => {
-      const { collectQuota } = await import("../src/engine.js");
-      return collectQuota({
-        families: requestedFamilies,
-        explicit,
-        timeoutMs: args.timeoutMs,
-        refresh,
-        force,
-        checkIncidents: args.incidents,
-      });
-    };
-
-    let report;
-    let cached = false;
-    let ageMs = 0;
-    if (args.noCache) {
-      report = await load();
-    } else {
-      const result = await withCache(
-        {
-          ttlMs,
-          force,
-          families: requestedFamilies,
-          requiredFamilies: requestedFamilies ? undefined : selected,
-        },
-        load,
-      );
-      report = result.report;
-      cached = result.cached;
-      ageMs = result.ageMs;
-    }
-
-    /** @type {string[]} */
-    let restored = [];
-    if (!(cached && isWarmHealthyReport(report))) {
-      const { mergeLastGood } = await import("../src/sticky.js");
-      const merged = mergeLastGood(report, {});
-      report = merged.report;
-      restored = merged.restored;
-    }
-
-    if (!args.noHistory) {
-      try {
-        const { attachHistoryToReport } = await import("../src/history.js");
-        report = attachHistoryToReport(report, { record: !cached });
-      } catch {
-        // Best-effort history enrichment; never fail CLI output if state dir is unwritable.
-      }
-    }
-    return { report, cached, ageMs, restored };
+    return loadQuotaReport({
+      families: requestedFamilies,
+      requiredFamilies: requestedFamilies ? undefined : selected,
+      noCache: args.noCache,
+      force,
+      ttlMs,
+      timeoutMs: args.timeoutMs,
+      checkIncidents: args.incidents,
+      noHistory: args.noHistory,
+      collectFn: (opts) => collectQuota({ ...opts, explicit, refresh }),
+    });
   };
 
   if (isRecommend) {
+    if (args.watch) {
+      err("invalid flag combination: --watch is not supported with `piquota recommend`\n");
+      process.stdout.write(buildHelp());
+      return 2;
+    }
     const { report, cached, ageMs } = await collectCycle();
     const { recommendProvider, renderRecommendation } = await import("../src/recommend.js");
     const rec = recommendProvider(sanitizeReportForExport(report));
@@ -677,9 +629,18 @@ function isDirectInvocation() {
 }
 
 if (isDirectInvocation()) {
+  process.stdout.on("error", (error) => {
+    if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+      process.exit(0);
+    }
+    throw error;
+  });
   main().then(
     (code) => process.exit(code),
     (error) => {
+      if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+        process.exit(0);
+      }
       err(`piquota failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`);
       process.exit(1);
     },

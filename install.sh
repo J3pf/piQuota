@@ -27,13 +27,22 @@ if [[ ! -f "${HERE:-}/package.json" ]]; then
       exit 2
     fi
   done
-  echo "Downloading pi-quota from GitHub..."
+  PI_QUOTA_REF="${PI_QUOTA_REF:-v0.17.0}"
+  echo "Downloading pi-quota (${PI_QUOTA_REF}) from GitHub..."
   TMP_DIR="$(mktemp -d /tmp/pi-quota-install-XXXXXX)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   if command -v git >/dev/null 2>&1; then
-    git clone --depth 1 https://github.com/J3pf/piQuota.git "$TMP_DIR" >/dev/null 2>&1
+    if ! git clone --depth 1 --branch "$PI_QUOTA_REF" https://github.com/J3pf/piQuota.git "$TMP_DIR" >/dev/null 2>&1; then
+      echo "Error: failed to clone ref '${PI_QUOTA_REF}' from GitHub (set PI_QUOTA_REF=master to install from master)." >&2
+      exit 1
+    fi
   else
-    curl -fsSL https://github.com/J3pf/piQuota/archive/refs/heads/master.tar.gz | tar -xz -C "$TMP_DIR" --strip-components=1
+    if [[ "$PI_QUOTA_REF" == v* ]]; then
+      ARCHIVE_URL="https://github.com/J3pf/piQuota/archive/refs/tags/${PI_QUOTA_REF}.tar.gz"
+    else
+      ARCHIVE_URL="https://github.com/J3pf/piQuota/archive/refs/heads/${PI_QUOTA_REF}.tar.gz"
+    fi
+    curl -fsSL "$ARCHIVE_URL" | tar -xz -C "$TMP_DIR" --strip-components=1
   fi
   status=0
   bash "$TMP_DIR/install.sh" "$@" || status=$?
@@ -66,7 +75,7 @@ Usage: ./install.sh [--copy|--link|--uninstall] [--omarchy-timer]
                Also install and enable a systemd user timer that runs `piquota omarchy`
                every 5 minutes, so Omarchy's Agents panel shows every piQuota provider
 
-Environment overrides: PI_QUOTA_PREFIX, PI_QUOTA_BIN_DIR, PI_QUOTA_EXT_DIR
+Environment overrides: PI_QUOTA_REF, PI_QUOTA_PREFIX, PI_QUOTA_BIN_DIR, PI_QUOTA_EXT_DIR
 USAGE
       exit 0
       ;;
@@ -294,25 +303,26 @@ if [[ "$MODE" == "link" ]]; then
   log "linked $PREFIX -> $HERE"
 else
   mkdir -p "$(dirname "$PREFIX")"
-  STAGE_DIR="${PREFIX}.staging.$$"
-  OLD_DIR="${PREFIX}.old.$$"
-  rm -rf "$STAGE_DIR" "$OLD_DIR"
+  STAGE_DIR="$(mktemp -d "${PREFIX}.staging.XXXXXX")"
+  OLD_HOLD="$(mktemp -d "${PREFIX}.old.XXXXXX")"
+  OLD_PATH="$OLD_HOLD/prev"
   cleanup_stage() {
     rm -rf "$STAGE_DIR"
-    if [[ ! -e "$PREFIX" && ! -L "$PREFIX" && ( -e "$OLD_DIR" || -L "$OLD_DIR" ) ]]; then
-      mv "$OLD_DIR" "$PREFIX" 2>/dev/null || true
+    if [[ ! -e "$PREFIX" && ! -L "$PREFIX" && ( -e "$OLD_PATH" || -L "$OLD_PATH" ) ]]; then
+      mv "$OLD_PATH" "$PREFIX" 2>/dev/null || true
     fi
+    rm -rf "$OLD_HOLD"
   }
   trap cleanup_stage EXIT
-  mkdir -p "$STAGE_DIR"
   cp -R "$HERE/src" "$HERE/bin" "$STAGE_DIR/"
   cp "$HERE/package.json" "$HERE/LICENSE" "$STAGE_DIR/"
   chmod +x "$STAGE_DIR/bin/piquota.js" 2>/dev/null || true
+  chmod 755 "$STAGE_DIR" 2>/dev/null || true
   if [[ -e "$PREFIX" || -L "$PREFIX" ]]; then
-    mv "$PREFIX" "$OLD_DIR"
+    mv "$PREFIX" "$OLD_PATH"
   fi
   mv "$STAGE_DIR" "$PREFIX"
-  rm -rf "$OLD_DIR"
+  rm -rf "$OLD_HOLD"
   trap - EXIT
   log "copied project to $PREFIX"
 fi

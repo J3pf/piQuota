@@ -23,6 +23,8 @@ import {
 import { err, out, sleep } from "../output.js";
 
 const OPENCODE_LOGIN_URL = "https://opencode.ai/auth";
+const MAX_PASTE_BYTES = 16 * 1024;
+const UNSAFE_BROWSER_URL_RE = /[\r\n&|^%<>"!]/;
 const WSL_WINDOWS_FIREFOX = [
   "/mnt/c/Program Files/Mozilla Firefox/firefox.exe",
   "/mnt/c/Program Files (x86)/Mozilla Firefox/firefox.exe",
@@ -57,6 +59,36 @@ function spawnDetached(command, args) {
 }
 
 /**
+ * Validate a login URL before launching a browser (especially Windows
+ * `cmd /c start`), allowing only `http:` / `https:` and rejecting CR/LF and
+ * Windows `cmd.exe` metacharacters.
+ *
+ * @param {unknown} rawUrl
+ * @returns {{ ok: true, url: string } | { ok: false, error: string }}
+ */
+function validateLoginUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
+    return { ok: false, error: "invalid login URL: expected a non-empty http(s) URL" };
+  }
+  if (UNSAFE_BROWSER_URL_RE.test(rawUrl)) {
+    return { ok: false, error: "invalid login URL: contains disallowed control or shell metacharacters" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: "invalid login URL: malformed URL" };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: `invalid login URL: unsupported protocol "${parsed.protocol}"` };
+  }
+  if (UNSAFE_BROWSER_URL_RE.test(parsed.href)) {
+    return { ok: false, error: "invalid login URL: contains disallowed control or shell metacharacters" };
+  }
+  return { ok: true, url: parsed.href };
+}
+
+/**
  * Launch Firefox (or the native Windows browser) at the login URL. Returns how it was launched.
  *
  * @param {string} url
@@ -64,15 +96,20 @@ function spawnDetached(command, args) {
  * @returns {{ launched: boolean, via: string, error?: string }}
  */
 export function openLogin(url, options = {}) {
+  const validated = validateLoginUrl(url);
+  if (!validated.ok) {
+    return { launched: false, via: "none", error: validated.error };
+  }
+  const safeUrl = validated.url;
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
 
   if (platform === "win32") {
     for (const candidate of nativeWindowsFirefoxPaths(env)) {
       if (!existsSync(candidate)) continue;
-      if (spawnDetached(candidate, [url])) return { launched: true, via: `Windows Firefox (${candidate})` };
+      if (spawnDetached(candidate, [safeUrl])) return { launched: true, via: `Windows Firefox (${candidate})` };
     }
-    if (spawnDetached("cmd", ["/c", "start", "", url])) {
+    if (spawnDetached("cmd", ["/c", "start", "", safeUrl])) {
       return { launched: true, via: "Windows default browser (cmd /c start)" };
     }
     return { launched: false, via: "none", error: "could not launch a Windows browser" };
@@ -80,10 +117,10 @@ export function openLogin(url, options = {}) {
 
   for (const candidate of WSL_WINDOWS_FIREFOX) {
     if (!existsSync(candidate)) continue;
-    if (spawnDetached(candidate, [url])) return { launched: true, via: `Windows Firefox (${candidate})` };
+    if (spawnDetached(candidate, [safeUrl])) return { launched: true, via: `Windows Firefox (${candidate})` };
   }
   if (platform === "darwin" || existsSync("/Applications/Firefox.app")) {
-    const launched = spawnSync("open", ["-a", "Firefox", url], { stdio: "ignore", detached: true, timeout: 5000 });
+    const launched = spawnSync("open", ["-a", "Firefox", safeUrl], { stdio: "ignore", detached: true, timeout: 5000 });
     if (!launched.error && launched.status === 0) return { launched: true, via: "macOS Firefox (open -a Firefox)" };
   }
   for (const command of ["firefox", "firefox-esr", "firefox-bin"]) {
@@ -93,7 +130,7 @@ export function openLogin(url, options = {}) {
       timeout: 3000,
     });
     if (result.status !== 0) continue;
-    if (spawnDetached(command, [url])) return { launched: true, via: `Firefox (${command})` };
+    if (spawnDetached(command, [safeUrl])) return { launched: true, via: `Firefox (${command})` };
   }
   return { launched: false, via: "none", error: "no Firefox binary found" };
 }
@@ -132,7 +169,12 @@ export async function verifyGoPlan(options = {}) {
 
 /**
  * @param {string[]} argv
- * @param {{ sqliteAvailable?: boolean }} [options]
+ * @param {{
+ *   sqliteAvailable?: boolean,
+ *   stdin?: AsyncIterable<Buffer | string>,
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ * }} [options]
  * @returns {Promise<number>}
  */
 export async function authOpenCode(argv, options = {}) {
@@ -152,16 +194,31 @@ export async function authOpenCode(argv, options = {}) {
     waitSeconds = parsedWait;
   }
 
-  const paths = configPaths({});
+  const paths = configPaths({ env: options.env, home: options.home });
   out("OpenCode Go session");
   out(`  config file: ${paths.path}`);
 
   if (paste) {
+    const input = options.stdin ?? process.stdin;
+    /** @type {Buffer[]} */
     const chunks = [];
-    for await (const chunk of process.stdin) chunks.push(chunk);
-    const value = Buffer.concat(chunks).toString("utf-8").trim();
+    let totalBytes = 0;
+    for await (const chunk of input) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf-8");
+      totalBytes += buf.byteLength;
+      if (totalBytes > MAX_PASTE_BYTES) {
+        err(`pasted cookie exceeds maximum size of ${MAX_PASTE_BYTES} bytes`);
+        return 2;
+      }
+      chunks.push(buf);
+    }
+    const value = Buffer.concat(chunks, totalBytes).toString("utf-8").trim();
     if (value === "") {
       err("no cookie received on stdin");
+      return 2;
+    }
+    if (/[\r\n]/.test(value)) {
+      err("invalid cookie: must be a single line without CR or LF characters");
       return 2;
     }
     const written = writeSecretFile(paths.path, value);

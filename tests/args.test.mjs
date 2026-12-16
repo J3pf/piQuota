@@ -17,12 +17,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { runWatchLoop } from "../bin/piquota.js";
-import { parseArgs } from "../src/cli/args.js";
-import { authOpenCode } from "../src/cli/commands/auth.js";
+import { MAX_TIMER_MS, MAX_WATCH_INTERVAL_SEC, parseArgs } from "../src/cli/args.js";
+import { authOpenCode, openLogin } from "../src/cli/commands/auth.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
 import { explainData, explainLines, resolveFamilies } from "../src/cli/explain.js";
 import {
@@ -1123,5 +1125,168 @@ test("CLI piquota recommend [--json] ranks providers, --json attaches recommende
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(emptyHome, { recursive: true, force: true });
+  }
+});
+
+test("parseArgs clamps 32-bit timer flags and parses --no-refresh cleanly (RES-012, READ-011)", () => {
+  const huge = parseArgs(["--ttl", "9999999999", "--timeout", "9999999999", "--watch", "9999999999", "--no-refresh"]);
+  assert.deepEqual(huge.unknown, []);
+  assert.equal(huge.ttlMs, MAX_TIMER_MS);
+  assert.equal(huge.timeoutMs, MAX_TIMER_MS);
+  assert.equal(huge.watch, true);
+  assert.equal(huge.watchIntervalSec, MAX_WATCH_INTERVAL_SEC);
+  assert.equal(huge.watchIntervalSec * 1000 <= MAX_TIMER_MS, true);
+  assert.equal(huge.noRefresh, true);
+  assert.equal(parseArgs([]).noRefresh, false);
+});
+
+test("CLI rejects extra positionals on mcp/omarchy, rejects recommend --watch, and documents mcp --no-history (REL-011, READ-007)", () => {
+  const mcpExtra = runCli(["mcp", "extra"]);
+  assert.equal(mcpExtra.status, 2);
+  assert.match(mcpExtra.stderr, /unexpected argument for mcp: extra/);
+
+  const omarchyExtra = runCli(["omarchy", "extra"]);
+  assert.equal(omarchyExtra.status, 2);
+  assert.match(omarchyExtra.stderr, /unexpected argument for omarchy: extra/);
+
+  const recWatch = runCli(["recommend", "--watch"]);
+  assert.equal(recWatch.status, 2);
+  assert.match(recWatch.stderr, /--watch is not supported with `piquota recommend`/);
+
+  const mcpHelp = runCli(["mcp", "--help"]);
+  assert.equal(mcpHelp.status, 0);
+  assert.match(mcpHelp.stdout, /--no-history/);
+
+  const mainHelp = runCli(["--help"]);
+  assert.equal(mainHelp.status, 0);
+  assert.match(mainHelp.stdout, /piquota mcp .*--no-history/);
+});
+
+test("runWatchLoop exits 0 on stdout EPIPE and detaches its stdout error listener on stop (P1-03, RES-003)", async () => {
+  // 1. Default process.stdout listener is attached during runWatchLoop and detached cleanly on stop.
+  const beforeDefaultCount = process.stdout.listenerCount("error");
+  let sawAttached = false;
+  const normalCode = await runWatchLoop({
+    intervalSec: 0.02,
+    maxTicks: 1,
+    isTty: false,
+    handleSignals: false,
+    write: () => {
+      sawAttached = process.stdout.listenerCount("error") === beforeDefaultCount + 1;
+    },
+    fetchCycle: async () => ({ report: { providers: [] }, cached: false, ageMs: 0 }),
+    renderFrame: () => "frame",
+  });
+  assert.equal(normalCode, 0);
+  assert.equal(sawAttached, true, "runWatchLoop must attach an error listener to process.stdout while active");
+  assert.equal(
+    process.stdout.listenerCount("error"),
+    beforeDefaultCount,
+    "runWatchLoop must detach its process.stdout error listener on stop",
+  );
+
+  // 2. Emitting EPIPE on the stdout stream stops runWatchLoop cleanly with exit 0 and detaches the listener.
+  const fakeStdout = new EventEmitter();
+  const code = await runWatchLoop({
+    intervalSec: 60,
+    maxTicks: 10,
+    isTty: false,
+    handleSignals: false,
+    stdout: fakeStdout,
+    write: () => {
+      const epipe = /** @type {Error & { code?: string }} */ (new Error("write EPIPE"));
+      epipe.code = "EPIPE";
+      fakeStdout.emit("error", epipe);
+    },
+    fetchCycle: async () => ({ report: { providers: [] }, cached: false, ageMs: 0 }),
+    renderFrame: () => "frame",
+  });
+  assert.equal(code, 0, "stdout EPIPE event must stop runWatchLoop cleanly with exit 0");
+  assert.equal(fakeStdout.listenerCount("error"), 0, "EPIPE stop must detach stdout error listener");
+});
+
+test("explainData deeply redacts paths/env values and defaults allowBrowser to false (P1-06, P1-08)", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-explain-redact-"));
+  try {
+    const emailDir = join(home, "alice@corp.example");
+    mkdirSync(emailDir, { recursive: true });
+    const storePath = join(emailDir, "auth.json");
+    writeFileSync(storePath, JSON.stringify({}), "utf-8");
+
+    let fakeBrowserRead = false;
+    const fakeStore = {
+      browser: "firefox",
+      profile: "default",
+      dbPath: join(home, "nonexistent-cookies.sqlite"),
+      readability: "plaintext",
+      get path() {
+        fakeBrowserRead = true;
+        return join(home, "nonexistent-cookies.sqlite");
+      },
+    };
+
+    const data = explainData(["opencode-go"], {
+      home,
+      paths: [storePath],
+      usersRoot: join(home, "no-win"),
+      stores: [/** @type {any} */ (fakeStore)],
+      env: {
+        PI_QUOTA_CLAUDE_SOURCE: "alice@corp.example",
+        PI_QUOTA_CODEX_SOURCE: "Bearer supersecretvalue12345",
+        PI_QUOTA_ANTIGRAVITY_SOURCE: "sk-ant-oat01-secretvalue99999",
+      },
+    });
+    const serialized = JSON.stringify(data);
+    assert.equal(serialized.includes("alice@corp.example"), false, "explainData must redact email addresses in paths and env values");
+    assert.equal(serialized.includes("supersecretvalue12345"), false, "explainData must redact Bearer tokens in env values");
+    assert.equal(serialized.includes("secretvalue99999"), false, "explainData must redact sk- tokens in env values");
+    assert.match(data.stores[0].path, /<email>/);
+    assert.equal(
+      data.openCode.primaryEndpoint,
+      "GET https://opencode.ai/zen/go/v1/usage (Bearer API key)",
+      "static primaryEndpoint label must stay intact",
+    );
+    assert.equal(fakeBrowserRead, false, "explainData must default allowBrowser to false and avoid touching browser stores");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("openLogin validates URL scheme/metacharacters and authOpenCode --paste enforces 16 KB cap and single-line cookie (P2-02, RISK-011)", async () => {
+  for (const badUrl of [
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "https://opencode.ai/auth&calc.exe",
+    "https://opencode.ai/auth|whoami",
+    "https://opencode.ai/auth^cmd",
+    "https://opencode.ai/auth%PATH%",
+    "https://opencode.ai/auth<in",
+    "https://opencode.ai/auth>out",
+    'https://opencode.ai/auth"x',
+    "https://opencode.ai/auth!var!",
+    "https://opencode.ai/auth\r\nEvil: 1",
+    "not-a-url",
+  ]) {
+    const res = openLogin(badUrl, { platform: "win32" });
+    assert.equal(res.launched, false, `openLogin must reject ${JSON.stringify(badUrl)}`);
+    assert.equal(res.via, "none");
+    assert.match(res.error ?? "", /invalid login URL/);
+  }
+
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-auth-paste-"));
+  try {
+    const tooLarge = Readable.from([Buffer.alloc(16 * 1024 + 1, "a")]);
+    const bigCode = await authOpenCode(["auth", "opencode", "--paste"], { stdin: tooLarge, home, env: {} });
+    assert.equal(bigCode, 2, "authOpenCode --paste must reject stdin larger than 16 KB");
+
+    const multiLine = Readable.from(["session_part_1\nX-Injected: yes\n"]);
+    const newlineCode = await authOpenCode(["auth", "opencode", "--paste"], { stdin: multiLine, home, env: {} });
+    assert.equal(newlineCode, 2, "authOpenCode --paste must reject embedded LF in cookie");
+
+    const crCookie = Readable.from(["session_part_1\rX-Injected: yes"]);
+    const crCode = await authOpenCode(["auth", "opencode", "--paste"], { stdin: crCookie, home, env: {} });
+    assert.equal(crCode, 2, "authOpenCode --paste must reject embedded CR in cookie");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
