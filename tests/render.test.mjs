@@ -952,3 +952,22 @@ test("renderProviderLines and renderPanel display sparklines and reset credits w
   assert.equal(widths.size, 1, "panel must maintain uniform box width with sparkline and reset credits");
 });
 
+test("visibleLength and renderPanel iterate code points without splitting surrogate pairs", () => {
+  const emoji = "🔥";
+  assert.equal(emoji.length, 2, "UTF-16 surrogate pair length is 2");
+  assert.equal(visibleLength(emoji), 1, "visibleLength must count supplementary code point as 1");
+  assert.equal(visibleLength(`\u001b[32m${emoji}abc\u001b[0m`), 4);
+
+  const lines = renderProviderLines(
+    providerFixture({
+      account: `${emoji.repeat(30)}`,
+      windows: [windowFixture({ note: `${emoji.repeat(40)}` })],
+    }),
+    (key, text) => `\u001b[32m${text}\u001b[0m`,
+    54,
+  );
+  for (const line of lines) {
+    assert.equal(/[\uD800-\uDFFF]/.test(line.replace(/\uD83D\uDD25/g, "")), false, "clip must never emit lone surrogate code units");
+  }
+});
+

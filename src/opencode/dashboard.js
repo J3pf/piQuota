@@ -14,7 +14,7 @@
  *      `resetInSec`/`resetSeconds` next to a recognizable window keyword.
  */
 
-import { buildWindow, clampPercent, finiteNumber, stringValue } from "../model.js";
+import { asRecord, buildWindow, clampPercent, finiteNumber, stringValue } from "../model.js";
 
 /**
  * Convert Console API meter values into canonical quota windows.
@@ -24,7 +24,7 @@ import { buildWindow, clampPercent, finiteNumber, stringValue } from "../model.j
  * @returns {import("../model.js").QuotaWindow[]}
  */
 export function parseGoMeters(meters, options = {}) {
-  const source = record(meters);
+  const source = asRecord(meters);
   if (!source) return [];
 
   const definitions = [
@@ -34,7 +34,7 @@ export function parseGoMeters(meters, options = {}) {
   ];
 
   return definitions.flatMap(([field, id, label, windowSeconds]) => {
-    const meter = record(source[field]);
+    const meter = asRecord(source[field]);
     if (!meter) return [];
     const limit = finiteNumber(meter.limitMicroCents);
     const used = finiteNumber(meter.usedMicroCents);
@@ -72,16 +72,6 @@ export const GO_WINDOWS = [
     aliases: /\bmonthly\b|\bmonth\b|\b30[\s-]*d(?:ay)?s?\b/i,
   },
 ];
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
 
 /**
  * Decode the HTML entities and drop tags for a fragment.

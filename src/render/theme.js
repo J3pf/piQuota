@@ -9,6 +9,17 @@
  * @typedef {"ok" | "warn" | "danger" | "unknown" | "dim" | "bold" | "accent"} PaletteKey
  */
 
+/** Short uppercase family tags shared across status-line, panel, and Waybar renderers. */
+export const FAMILY_SHORT = Object.freeze({
+  claude: "C",
+  codex: "X",
+  antigravity: "A",
+  "opencode-go": "G",
+  copilot: "CP",
+  openrouter: "OR",
+  "github-actions": "GH",
+});
+
 /**
  * @typedef {(key: PaletteKey, text: string) => string} Paint
  */

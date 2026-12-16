@@ -16,8 +16,9 @@ import { join } from "node:path";
 
 import { discoverCookieStores, findCookiesInStore, findCookiesInStoreAsync, isSqliteAvailable } from "../browser/cookies.js";
 import { findRecentWorkspaceIdsAsync } from "../browser/history.js";
-import { writeFileAtomically } from "../fs-utils.js";
+import { resolveStateDir, writeFileAtomically } from "../fs-utils.js";
 import { redact, requestJson } from "../http.js";
+import { remainingTimeoutMs } from "../model.js";
 import { parseGoDashboard, parseGoMeters, findWorkspaceIds } from "./dashboard.js";
 
 export const OPENCODE_ORIGIN = "https://opencode.ai";
@@ -26,29 +27,14 @@ export const OPENCODE_COOKIE_NAME = "auth";
 export const OPENCODE_COOKIE_NAMES = ["__Host-console_session", OPENCODE_COOKIE_NAME];
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 const ORG_PROBE_CONCURRENCY = 3;
 const USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
 
 /**
- * Compute remaining wall-clock timeout from an optional shared `deadlineMs`.
- *
- * @param {number | undefined} deadlineMs
- * @param {number | undefined} fallbackMs
- * @returns {number}
- */
-function remainingTimeoutMs(deadlineMs, fallbackMs = DEFAULT_TIMEOUT_MS) {
-  if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs)) {
-    return typeof fallbackMs === "number" && Number.isFinite(fallbackMs) && fallbackMs > 0
-      ? fallbackMs
-      : DEFAULT_TIMEOUT_MS;
-  }
-  return Math.max(0, Math.floor(deadlineMs - Date.now()));
-}
-
-/**
  * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
- * @returns {{ path: string, workspacePath: string }}
+ * @returns {{ path: string, workspacePath: string, legacyWorkspacePath: string }}
  */
 export function configPaths(options = {}) {
   const env = options.env ?? process.env;
@@ -56,9 +42,11 @@ export function configPaths(options = {}) {
   const configRoot =
     explicitXdg || (options.home ? join(options.home, ".config") : (env.XDG_CONFIG_HOME || join(homedir(), ".config")));
   const base = join(configRoot, "pi-quota");
+  const stateDir = resolveStateDir(options);
   return {
     path: join(base, "opencode-cookie"),
-    workspacePath: join(base, "opencode-workspace"),
+    workspacePath: join(stateDir, "opencode-workspace"),
+    legacyWorkspacePath: join(base, "opencode-workspace"),
   };
 }
 
@@ -68,7 +56,7 @@ export function configPaths(options = {}) {
  */
 function readTrimmed(path) {
   try {
-    const value = readFileSync(path, "utf-8").trim();
+    const value = readFileSync(path, { encoding: "utf-8", flag: "r" }).trim();
     return value === "" ? null : value;
   } catch {
     return null;
@@ -90,15 +78,7 @@ export function writeSecretFile(path, value) {
 }
 
 /**
- * Resolve the session cookie without ever writing it anywhere new.
- *
- * @param {{
- *   env?: Record<string, string | undefined>,
- *   home?: string,
- *   stores?: import("../browser/cookies.js").CookieStore[],
- *   allowBrowser?: boolean,
- * }} [options]
- * @returns {{
+ * @typedef {{
  *   found: boolean,
  *   value?: string,
  *   origin: "env" | "config" | "browser" | null,
@@ -106,91 +86,160 @@ export function writeSecretFile(path, value) {
  *   encryptedOnly: boolean,
  *   storeCount: number,
  *   name?: string,
- * }}
+ * }} CookieResolution
  */
-export function resolveCookie(options = {}) {
+
+/**
+ * Check direct (non-browser) cookie sources: environment variable, config file,
+ * or explicit `allowBrowser: false`. Returns `null` when browser lookup should run.
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   allowBrowser?: boolean,
+ * }} options
+ * @returns {CookieResolution | null}
+ */
+function resolveCookieDirect(options) {
   const env = options.env ?? process.env;
   const paths = configPaths(options);
 
   const fromEnv = env.OPENCODE_GO_AUTH_COOKIE?.trim();
-  if (fromEnv) return { found: true, value: fromEnv, origin: "env", detail: "OPENCODE_GO_AUTH_COOKIE", encryptedOnly: false, storeCount: 0 };
+  if (fromEnv) {
+    return { found: true, value: fromEnv, origin: "env", detail: "OPENCODE_GO_AUTH_COOKIE", encryptedOnly: false, storeCount: 0 };
+  }
 
   const fromConfig = readTrimmed(paths.path);
-  if (fromConfig) return { found: true, value: fromConfig, origin: "config", detail: paths.path, encryptedOnly: false, storeCount: 0 };
+  if (fromConfig) {
+    return { found: true, value: fromConfig, origin: "config", detail: paths.path, encryptedOnly: false, storeCount: 0 };
+  }
 
   if (options.allowBrowser === false) {
     return { found: false, origin: null, detail: "browser lookup disabled", encryptedOnly: false, storeCount: 0 };
   }
 
-  const stores = options.stores ?? discoverCookieStores(options);
-  const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
+  return null;
+}
+
+/**
+ * Build a pure accumulator shared by `resolveCookie` and `resolveCookieAsync`
+ * so sync and async browser selection stay strictly identical.
+ *
+ * @param {number} storeCount
+ */
+function createBrowserCookieSelector(storeCount) {
   let readableScanned = 0;
   let encryptedSeen = false;
   let sqliteUnavailable = false;
+  /** @type {CookieResolution | null} */
   let partialMatch = null;
+
+  return {
+    /** @param {import("../browser/cookies.js").CookieStore} store @param {boolean} sqliteAvailable */
+    shouldScan(store, sqliteAvailable) {
+      if (!sqliteAvailable) {
+        sqliteUnavailable = true;
+        return false;
+      }
+      if (store.readability === "encrypted") {
+        encryptedSeen = true;
+        return false;
+      }
+      return store.readability === "plaintext";
+    },
+    /**
+     * Record hits from one scanned store. Returns a full resolution immediately
+     * when both cookies are present, or `null` to continue scanning.
+     *
+     * @param {import("../browser/cookies.js").CookieStore} store
+     * @param {Record<string, string>} hits
+     * @returns {CookieResolution | null}
+     */
+    recordHits(store, hits) {
+      if (store.readability === "encrypted") {
+        encryptedSeen = true;
+        return null;
+      }
+      readableScanned += 1;
+      if (hits[OPENCODE_COOKIE_NAME] && hits["__Host-console_session"]) {
+        return {
+          found: true,
+          value: `__Host-console_session=${hits["__Host-console_session"]}; ${OPENCODE_COOKIE_NAME}=${hits[OPENCODE_COOKIE_NAME]}`,
+          origin: "browser",
+          detail: `${store.browser} ${store.profile}`,
+          encryptedOnly: false,
+          storeCount,
+        };
+      }
+      if (!partialMatch && (hits[OPENCODE_COOKIE_NAME] || hits["__Host-console_session"])) {
+        const cookieName = hits[OPENCODE_COOKIE_NAME] ? OPENCODE_COOKIE_NAME : "__Host-console_session";
+        partialMatch = {
+          found: true,
+          value: `${cookieName}=${hits[cookieName]}`,
+          origin: "browser",
+          detail: `${store.browser} ${store.profile}`,
+          encryptedOnly: false,
+          storeCount,
+          name: cookieName,
+        };
+      }
+      return null;
+    },
+    /** @returns {CookieResolution} */
+    finalize() {
+      if (partialMatch) return partialMatch;
+      const encryptedOnly = readableScanned === 0 && !sqliteUnavailable && encryptedSeen;
+      return {
+        found: false,
+        origin: null,
+        detail:
+          storeCount === 0
+            ? "no browser cookie store found"
+            : readableScanned === 0 && sqliteUnavailable
+              ? "node:sqlite requires Node >= 22.5"
+              : encryptedOnly
+                ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
+                : `no "${OPENCODE_COOKIE_NAMES.join("\" or \"")}" cookie for ${OPENCODE_COOKIE_HOST} in ${readableScanned} readable store(s)`,
+        encryptedOnly,
+        storeCount,
+      };
+    },
+  };
+}
+
+/**
+ * Resolve the session cookie without ever writing it anywhere new.
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   stores?: import("../browser/cookies.js").CookieStore[],
+ *   allowBrowser?: boolean,
+ *   sqliteAvailable?: boolean,
+ *   now?: number,
+ *   secretTool?: (args: string[]) => string | null,
+ * }} [options]
+ * @returns {CookieResolution}
+ */
+export function resolveCookie(options = {}) {
+  const direct = resolveCookieDirect(options);
+  if (direct) return direct;
+
+  const stores = options.stores ?? discoverCookieStores(options);
+  const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
+  const selector = createBrowserCookieSelector(stores.length);
   for (const store of stores) {
-    if (!sqliteAvailable) {
-      sqliteUnavailable = true;
-      continue;
-    }
-    if (store.readability === "encrypted") {
-      encryptedSeen = true;
-      continue;
-    }
-    if (store.readability !== "plaintext") {
-      continue;
-    }
+    if (!selector.shouldScan(store, sqliteAvailable)) continue;
     const hits = findCookiesInStore(store, {
       host: OPENCODE_COOKIE_HOST,
       names: OPENCODE_COOKIE_NAMES,
       now: options.now,
       secretTool: options.secretTool,
     });
-    if (store.readability === "encrypted") {
-      encryptedSeen = true;
-      continue;
-    }
-    readableScanned += 1;
-    if (hits[OPENCODE_COOKIE_NAME] && hits["__Host-console_session"]) {
-      return {
-        found: true,
-        value: `__Host-console_session=${hits["__Host-console_session"]}; ${OPENCODE_COOKIE_NAME}=${hits[OPENCODE_COOKIE_NAME]}`,
-        origin: "browser",
-        detail: `${store.browser} ${store.profile}`,
-        encryptedOnly: false,
-        storeCount: stores.length,
-      };
-    }
-    if (!partialMatch && (hits[OPENCODE_COOKIE_NAME] || hits["__Host-console_session"])) {
-      const cookieName = hits[OPENCODE_COOKIE_NAME] ? OPENCODE_COOKIE_NAME : "__Host-console_session";
-      partialMatch = {
-        found: true,
-        value: `${cookieName}=${hits[cookieName]}`,
-        origin: "browser",
-        detail: `${store.browser} ${store.profile}`,
-        encryptedOnly: false,
-        storeCount: stores.length,
-        name: cookieName,
-      };
-    }
+    const full = selector.recordHits(store, hits);
+    if (full) return full;
   }
-  if (partialMatch) return partialMatch;
-
-  const encryptedOnly = readableScanned === 0 && !sqliteUnavailable && encryptedSeen;
-  return {
-    found: false,
-    origin: null,
-    detail:
-      stores.length === 0
-        ? "no browser cookie store found"
-        : readableScanned === 0 && sqliteUnavailable
-          ? "node:sqlite requires Node >= 22.5"
-          : encryptedOnly
-            ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
-            : `no "${OPENCODE_COOKIE_NAMES.join("\" or \"")}" cookie for ${OPENCODE_COOKIE_HOST} in ${readableScanned} readable store(s)`,
-    encryptedOnly,
-    storeCount: stores.length,
-  };
+  return selector.finalize();
 }
 
 /**
@@ -207,99 +256,27 @@ export function resolveCookie(options = {}) {
  *   now?: number,
  *   secretTool?: (args: string[]) => string | null,
  * }} [options]
- * @returns {Promise<{
- *   found: boolean,
- *   value?: string,
- *   origin: "env" | "config" | "browser" | null,
- *   detail: string,
- *   encryptedOnly: boolean,
- *   storeCount: number,
- *   name?: string,
- * }>}
+ * @returns {Promise<CookieResolution>}
  */
 export async function resolveCookieAsync(options = {}) {
-  const env = options.env ?? process.env;
-  const paths = configPaths(options);
-
-  const fromEnv = env.OPENCODE_GO_AUTH_COOKIE?.trim();
-  if (fromEnv) return { found: true, value: fromEnv, origin: "env", detail: "OPENCODE_GO_AUTH_COOKIE", encryptedOnly: false, storeCount: 0 };
-
-  const fromConfig = readTrimmed(paths.path);
-  if (fromConfig) return { found: true, value: fromConfig, origin: "config", detail: paths.path, encryptedOnly: false, storeCount: 0 };
-
-  if (options.allowBrowser === false) {
-    return { found: false, origin: null, detail: "browser lookup disabled", encryptedOnly: false, storeCount: 0 };
-  }
+  const direct = resolveCookieDirect(options);
+  if (direct) return direct;
 
   const stores = options.stores ?? discoverCookieStores(options);
   const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
-  let readableScanned = 0;
-  let encryptedSeen = false;
-  let sqliteUnavailable = false;
-  let partialMatch = null;
+  const selector = createBrowserCookieSelector(stores.length);
   for (const store of stores) {
-    if (!sqliteAvailable) {
-      sqliteUnavailable = true;
-      continue;
-    }
-    if (store.readability === "encrypted") {
-      encryptedSeen = true;
-      continue;
-    }
-    if (store.readability !== "plaintext") {
-      continue;
-    }
+    if (!selector.shouldScan(store, sqliteAvailable)) continue;
     const hits = await findCookiesInStoreAsync(store, {
       host: OPENCODE_COOKIE_HOST,
       names: OPENCODE_COOKIE_NAMES,
       now: options.now,
       secretTool: options.secretTool,
     });
-    if (store.readability === "encrypted") {
-      encryptedSeen = true;
-      continue;
-    }
-    readableScanned += 1;
-    if (hits[OPENCODE_COOKIE_NAME] && hits["__Host-console_session"]) {
-      return {
-        found: true,
-        value: `__Host-console_session=${hits["__Host-console_session"]}; ${OPENCODE_COOKIE_NAME}=${hits[OPENCODE_COOKIE_NAME]}`,
-        origin: "browser",
-        detail: `${store.browser} ${store.profile}`,
-        encryptedOnly: false,
-        storeCount: stores.length,
-      };
-    }
-    if (!partialMatch && (hits[OPENCODE_COOKIE_NAME] || hits["__Host-console_session"])) {
-      const cookieName = hits[OPENCODE_COOKIE_NAME] ? OPENCODE_COOKIE_NAME : "__Host-console_session";
-      partialMatch = {
-        found: true,
-        value: `${cookieName}=${hits[cookieName]}`,
-        origin: "browser",
-        detail: `${store.browser} ${store.profile}`,
-        encryptedOnly: false,
-        storeCount: stores.length,
-        name: cookieName,
-      };
-    }
+    const full = selector.recordHits(store, hits);
+    if (full) return full;
   }
-  if (partialMatch) return partialMatch;
-
-  const encryptedOnly = readableScanned === 0 && !sqliteUnavailable && encryptedSeen;
-  return {
-    found: false,
-    origin: null,
-    detail:
-      stores.length === 0
-        ? "no browser cookie store found"
-        : readableScanned === 0 && sqliteUnavailable
-          ? "node:sqlite requires Node >= 22.5"
-          : encryptedOnly
-            ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
-            : `no "${OPENCODE_COOKIE_NAMES.join("\" or \"")}" cookie for ${OPENCODE_COOKIE_HOST} in ${readableScanned} readable store(s)`,
-    encryptedOnly,
-    storeCount: stores.length,
-  };
+  return selector.finalize();
 }
 
 /**
@@ -310,18 +287,74 @@ export function resolveWorkspaceIdFromConfig(options = {}) {
   const env = options.env ?? process.env;
   const fromEnv = env.OPENCODE_GO_WORKSPACE_ID?.trim();
   if (fromEnv) return fromEnv;
-  return readTrimmed(configPaths(options).workspacePath);
+  const paths = configPaths(options);
+  return readTrimmed(paths.workspacePath) ?? readTrimmed(paths.legacyWorkspacePath);
+}
+
+/**
+ * Read an HTML page body up to `maxBytes` UTF-8 bytes without buffering an
+ * unbounded payload into memory.
+ *
+ * @param {Response | { body?: ReadableStream<Uint8Array> | null, text: () => Promise<string> }} response
+ * @param {number} maxBytes
+ * @returns {Promise<{ text: string, truncated: boolean }>}
+ */
+async function readBoundedPageText(response, maxBytes) {
+  const body = response?.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    let totalBytes = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            totalBytes += remaining;
+          }
+          truncated = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be released or closed.
+      }
+    }
+    const text = totalBytes > 0 ? Buffer.concat(chunks, totalBytes).toString("utf-8") : "";
+    return { text, truncated };
+  }
+
+  const raw = await response.text();
+  if (Buffer.byteLength(raw, "utf-8") > maxBytes) {
+    return {
+      text: Buffer.from(raw, "utf-8").subarray(0, maxBytes).toString("utf-8"),
+      truncated: true,
+    };
+  }
+  return { text: raw, truncated: false };
 }
 
 /**
  * Fetch a page with the session cookie.
  *
  * @param {string} url
- * @param {{ cookie: string, cookieName?: string, fetchFn?: typeof fetch, timeoutMs?: number }} options
+ * @param {{ cookie: string, cookieName?: string, fetchFn?: typeof fetch, timeoutMs?: number, deadlineMs?: number }} options
  * @returns {Promise<{ ok: boolean, status: number, html: string, redirected: boolean, error?: string }>}
  */
 async function fetchPage(url, options) {
-  const timeoutMs = remainingTimeoutMs(options.deadlineMs, options.timeoutMs);
+  const timeoutMs = remainingTimeoutMs(options.deadlineMs, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   if (timeoutMs <= 0) {
     return { ok: false, status: 0, html: "", redirected: false, error: "request timed out" };
   }
@@ -355,7 +388,17 @@ async function fetchPage(url, options) {
       response.body?.cancel?.().catch?.(() => {});
       return { ok: false, status: response.status, html: "", redirected: false, error: `HTTP ${response.status}` };
     }
-    return { ok: true, status: response.status, html: await response.text(), redirected: false };
+    const { text: html, truncated } = await readBoundedPageText(response, MAX_PAGE_BYTES);
+    if (truncated) {
+      return {
+        ok: false,
+        status: response.status,
+        html: "",
+        redirected: false,
+        error: "response body exceeded size limit",
+      };
+    }
+    return { ok: true, status: response.status, html, redirected: false };
   } catch (error) {
     const name = /** @type {{ name?: string }} */ (error)?.name;
     const message = /** @type {{ message?: string, cause?: { code?: string } }} */ (error)?.message ?? String(error);

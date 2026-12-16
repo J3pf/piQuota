@@ -7,20 +7,10 @@
  */
 
 import { redact } from "../http.js";
-import { humanDuration } from "../model.js";
+import { humanDuration, humanReset } from "../model.js";
 import { errorCaption, errorGlyph, errorKind } from "../providers/error-kind.js";
 import { headlineWindow } from "./panel.js";
-import { bar } from "./theme.js";
-
-const FAMILY_SHORT = {
-  claude: "C",
-  codex: "X",
-  antigravity: "A",
-  "opencode-go": "G",
-  copilot: "CP",
-  openrouter: "OR",
-  "github-actions": "GH",
-};
+import { bar, FAMILY_SHORT } from "./theme.js";
 
 /**
  * Escape Pango markup metacharacters (`&`, `<`, `>`).
@@ -164,7 +154,7 @@ export function renderWaybarJson(providers, meta = {}) {
               : "";
           const pieces = [`  ${label}: ${bar(wUsed, 8)} ${Math.round(wUsed)}%${spark}`];
           if (typeof win.resetsInSec === "number" && Number.isFinite(win.resetsInSec)) {
-            pieces.push(`reset in ${escapePango(humanDuration(win.resetsInSec))}`);
+            pieces.push(escapePango(humanReset(win.resetsInSec)));
           }
           if (
             win.pace &&

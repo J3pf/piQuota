@@ -11,15 +11,13 @@
  * notification daemons or unwritable state directories.
  */
 
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { runCommandAsync } from "./exec.js";
-import { writeFileAtomically } from "./fs-utils.js";
+import { resolveStateDir, writeFileAtomically } from "./fs-utils.js";
 import { redact } from "./http.js";
-import { humanDuration, selectPrimaryWindow } from "./model.js";
+import { buildGroupAccountSuffixes, humanDuration, selectPrimaryWindow } from "./model.js";
 
 /** Default percentage thresholds that trigger desktop alerts. */
 export const DEFAULT_NOTIFY_THRESHOLDS = Object.freeze([80, 95, 100]);
@@ -46,13 +44,7 @@ export function resolveNotifyStatePath(options = {}) {
   if (typeof options.statePath === "string" && options.statePath.trim() !== "") {
     return options.statePath.trim();
   }
-  const env = options.env ?? process.env;
-  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
-  const home = options.home ?? (env.HOME || homedir());
-  const stateBase =
-    explicitXdg ||
-    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(home, ".local", "state"));
-  return join(stateBase, "pi-quota", "notify-state.json");
+  return join(resolveStateDir(options), "notify-state.json");
 }
 
 /**
@@ -249,73 +241,9 @@ export async function dispatchDesktopNotification(event, options = {}) {
 }
 
 /**
- * Compute deterministic, redaction-invariant account suffixes for multi-account
- * `(family, sourceKind)` groups across ALL non-`notConfigured` providers
- * (including transiently failing siblings).
- *
- * When every provider in a multi-account group has a unique, non-placeholder
- * redacted identity (`redactedAccount + "|" + (source ?? "")`), hashes that
- * normalized identity (first 8 hex chars of SHA-256). Otherwise falls back to
- * deterministic ordinal suffixes (`idx0`, `idx1`, ...) for every member in the
- * group so unsanitized live reports, `sanitizeReportForExport()` cached
- * reports, and partial sibling failures always resolve the exact same keys.
- *
- * @param {import("./model.js").QuotaResult[]} providers
- * @returns {Map<number, string>}
- */
-function buildGroupAccountSuffixes(providers) {
-  /** @type {Map<string, Array<{ provider: import("./model.js").QuotaResult, providerIndex: number }>>} */
-  const groups = new Map();
-  for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
-    const provider = providers[providerIndex];
-    if (!provider || provider.notConfigured === true) continue;
-    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
-    let list = groups.get(groupKey);
-    if (!list) {
-      list = [];
-      groups.set(groupKey, list);
-    }
-    list.push({ provider, providerIndex });
-  }
-
-  /** @type {Map<number, string>} */
-  const suffixes = new Map();
-  for (const members of groups.values()) {
-    if (members.length <= 1) continue;
-    const identities = members.map(({ provider }) => {
-      const redactedAccount = typeof provider.account === "string" ? redact(provider.account).trim() : "";
-      const source = typeof provider.source === "string" ? provider.source : "";
-      const validAccount =
-        redactedAccount !== "" && redactedAccount !== "unknown" && redactedAccount !== "<email>";
-      return {
-        validAccount,
-        identity: `${redactedAccount}|${source}`,
-      };
-    });
-    const allValid = identities.every((item) => item.validAccount);
-    const allUnique = allValid && new Set(identities.map((item) => item.identity)).size === members.length;
-    if (allUnique) {
-      const hashes = identities.map((item) =>
-        createHash("sha256").update(item.identity).digest("hex").slice(0, 8),
-      );
-      if (new Set(hashes).size === members.length) {
-        for (let i = 0; i < members.length; i += 1) {
-          suffixes.set(members[i].providerIndex, hashes[i]);
-        }
-        continue;
-      }
-    }
-    for (let i = 0; i < members.length; i += 1) {
-      suffixes.set(members[i].providerIndex, `idx${i}`);
-    }
-  }
-  return suffixes;
-}
-
-/**
  * Evaluate a quota report for threshold crossings and reset recoveries,
- * dispatching desktop notifications and persisting hysteresis state atomically
- * when state changes. Never throws.
+ * persisting hysteresis state atomically before dispatching async desktop
+ * notifications so concurrent callers never emit duplicate alerts. Never throws.
  *
  * @param {{ providers?: import("./model.js").QuotaResult[] } | null | undefined} report
  * @param {{
@@ -368,7 +296,9 @@ export async function notifyReport(report, options = {}) {
     const windowLabel = redact(window.label || window.id || "window");
     const resetSuffix =
       typeof window.resetsInSec === "number" && Number.isFinite(window.resetsInSec)
-        ? ` · resets in ${humanDuration(window.resetsInSec)}`
+        ? window.resetsInSec <= 0
+          ? " · resetting now"
+          : ` · resets in ${humanDuration(window.resetsInSec)}`
         : "";
 
     if (crossed > 0 && (crossed > prev.lastThreshold || resetsAdvanced)) {
@@ -417,10 +347,6 @@ export async function notifyReport(report, options = {}) {
     }
   }
 
-  for (const event of events) {
-    await dispatchDesktopNotification(event, options);
-  }
-
   if (stateChanged) {
     try {
       writeFileAtomically(statePath, `${JSON.stringify(state, null, 2)}\n`, {
@@ -430,6 +356,10 @@ export async function notifyReport(report, options = {}) {
     } catch {
       // Best-effort state persistence; never crash CLI on unwritable state dir.
     }
+  }
+
+  for (const event of events) {
+    await dispatchDesktopNotification(event, options);
   }
 
   return { events, statePath, stateChanged };

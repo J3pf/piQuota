@@ -9,12 +9,12 @@
  */
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { writeFileAtomically } from "../fs-utils.js";
+import { resolveStateDir, writeFileAtomically } from "../fs-utils.js";
 import { redact } from "../http.js";
 import {
+  asRecord,
   buildWindow,
   clampPercent,
   computeWindowPace,
@@ -41,16 +41,6 @@ const FIVE_HOURS_SEC = 5 * 3600;
 const SEVEN_DAYS_SEC = 7 * 86_400;
 
 /**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
-
-/**
  * Resolve the directory holding passive statusline snapshots.
  *
  * Precedence:
@@ -68,14 +58,9 @@ function record(value) {
 export function resolveStatuslineDir(options = {}) {
   const explicit = stringValue(options.statuslineDir);
   if (explicit) return explicit;
-  const env = options.env ?? process.env;
-  if (stringValue(options.home)) {
-    return join(/** @type {string} */ (stringValue(options.home)), ".local", "state", "pi-quota", "statusline");
-  }
-  const xdgStateHome = stringValue(env.XDG_STATE_HOME);
-  const homeDir = stringValue(env.HOME) ?? homedir();
-  const stateHome = xdgStateHome ?? join(homeDir, ".local", "state");
-  return join(stateHome, "pi-quota", "statusline");
+  const home = stringValue(options.home);
+  const stateDir = home ? resolveStateDir({ home, env: {} }) : resolveStateDir(options);
+  return join(stateDir, "statusline");
 }
 
 /**
@@ -124,12 +109,12 @@ export function resolveStatuslineTtlMs(options = {}) {
 function parseJsonRecord(raw) {
   if (typeof raw === "string") {
     try {
-      return record(JSON.parse(raw));
+      return asRecord(JSON.parse(raw));
     } catch {
       return null;
     }
   }
-  return record(raw);
+  return asRecord(raw);
 }
 
 /**
@@ -186,7 +171,7 @@ export function parseClaudeStatusline(raw, now = Date.now()) {
   const data = parseJsonRecord(raw);
   if (!data) return null;
 
-  const limits = record(data.rate_limits) ?? record(data.rateLimits) ?? data;
+  const limits = asRecord(data.rate_limits) ?? asRecord(data.rateLimits) ?? data;
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
 
@@ -200,7 +185,7 @@ export function parseClaudeStatusline(raw, now = Date.now()) {
   ];
 
   for (const [key, id, label, windowSeconds] of specs) {
-    const rawWin = record(limits[key]);
+    const rawWin = asRecord(limits[key]);
     if (!rawWin) continue;
     const win = buildClaudeStatuslineWindow(rawWin, id, label, windowSeconds, now);
     if (win) windows.push(win);
@@ -208,14 +193,14 @@ export function parseClaudeStatusline(raw, now = Date.now()) {
 
   if (windows.length === 0) return null;
 
-  const modelObj = record(data.model);
+  const modelObj = asRecord(data.model);
   const modelDisplayName =
     stringValue(modelObj?.display_name) ?? stringValue(modelObj?.displayName);
   const rawPlan =
     stringValue(data.plan) ??
     stringValue(data.subscription_type) ??
     stringValue(data.subscriptionType) ??
-    stringValue(record(data.account)?.plan);
+    stringValue(asRecord(data.account)?.plan);
 
   /** @type {import("../model.js").QuotaResult} */
   const result = {
@@ -250,17 +235,17 @@ export function parseClaudeStatusline(raw, now = Date.now()) {
 function extractAgyRawGroups(data) {
   const candidates = [
     data.groups,
-    record(data.data)?.groups,
-    record(record(data.command)?.data)?.groups,
-    record(record(record(data.result)?.command)?.data)?.groups,
-    record(record(data.result)?.data)?.groups,
-    record(data.quota)?.groups,
-    record(data.usage)?.groups,
+    asRecord(data.data)?.groups,
+    asRecord(asRecord(data.command)?.data)?.groups,
+    asRecord(asRecord(asRecord(data.result)?.command)?.data)?.groups,
+    asRecord(asRecord(data.result)?.data)?.groups,
+    asRecord(data.quota)?.groups,
+    asRecord(data.usage)?.groups,
   ];
   for (const candidate of candidates) {
     if (Array.isArray(candidate) && candidate.length > 0) {
       return candidate
-        .map((item) => record(item))
+        .map((item) => asRecord(item))
         .filter(/** @returns {g is Record<string, unknown>} */ (g) => g !== null);
     }
   }
@@ -317,6 +302,56 @@ function normalizeAgyBucket(bucket, now) {
 }
 
 /**
+ * Build one normalized, uniquely-identified Antigravity window from an item
+ * record (shared by `limits[]` and `rate_limits` shapes).
+ *
+ * @param {Record<string, unknown>} item
+ * @param {string} baseId
+ * @param {string} label
+ * @param {Set<string>} usedIds
+ * @param {number} now
+ * @returns {import("../model.js").QuotaWindow | null}
+ */
+function buildNormalizedAgyWindow(item, baseId, label, usedIds, now) {
+  const used = clampPercent(
+    item.used_percentage ?? item.usedPercentage ?? item.used_percent ?? item.usedPercent ?? item.utilization ?? item.percent,
+  );
+  const remainingPct = clampPercent(
+    item.remaining_percentage ?? item.remainingPercentage ?? item.remaining_percent ?? item.remainingPercent,
+  );
+  const remainingFrac = finiteNumber(item.remaining_fraction ?? item.remainingFraction);
+  const remaining =
+    remainingPct ?? (remainingFrac !== null ? clampPercent(remainingFrac <= 1 ? remainingFrac * 100 : remainingFrac) : null);
+  if (used === null && remaining === null) return null;
+
+  let id = baseId || "window";
+  if (usedIds.has(id)) {
+    let suffix = 2;
+    while (usedIds.has(`${id}-${suffix}`)) suffix += 1;
+    id = `${id}-${suffix}`;
+  }
+  usedIds.add(id);
+
+  const rawReset = item.resets_at ?? item.resetsAt ?? item.reset_time ?? item.resetTime;
+  const resets = rawReset !== undefined && rawReset !== null ? parseReset(rawReset, now) : { resetsAt: null, resetsInSec: null };
+  const windowSeconds =
+    finiteNumber(item.window_seconds ?? item.windowSeconds) ??
+    inferWindowSeconds({ id, label, usedPercent: used, remainingPercent: remaining, resetsAt: resets.resetsAt, resetsInSec: resets.resetsInSec, windowSeconds: null, note: null });
+  const rawNote = stringValue(item.note) ?? stringValue(item.description);
+
+  return buildWindow({
+    id,
+    label,
+    usedPercent: used,
+    remainingPercent: remaining,
+    resetsAt: resets.resetsAt,
+    windowSeconds,
+    note: rawNote ? redact(rawNote) : null,
+    now,
+  });
+}
+
+/**
  * Parse a `limits[]` array from an Antigravity statusline payload.
  *
  * @param {unknown[]} rawLimits
@@ -330,20 +365,8 @@ function windowsFromAgyLimits(rawLimits, now) {
   const usedIds = new Set();
 
   for (const entry of rawLimits) {
-    const item = record(entry);
+    const item = asRecord(entry);
     if (!item || item.is_active === false) continue;
-
-    const used = clampPercent(
-      item.used_percentage ?? item.usedPercentage ?? item.used_percent ?? item.usedPercent ?? item.utilization ?? item.percent,
-    );
-    const remainingPct = clampPercent(
-      item.remaining_percentage ?? item.remainingPercentage ?? item.remaining_percent ?? item.remainingPercent,
-    );
-    const remainingFrac = finiteNumber(item.remaining_fraction ?? item.remainingFraction);
-    const remaining =
-      remainingPct ?? (remainingFrac !== null ? clampPercent(remainingFrac <= 1 ? remainingFrac * 100 : remainingFrac) : null);
-
-    if (used === null && remaining === null) continue;
 
     const rawName = redact(
       stringValue(item.window) ??
@@ -357,34 +380,9 @@ function windowsFromAgyLimits(rawLimits, now) {
     const rawExplicitId = stringValue(item.id);
     const explicitId = rawExplicitId ? redact(rawExplicitId) : null;
     const baseId = explicitId ? explicitId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") : mapped.id;
-    let id = baseId || "window";
-    if (usedIds.has(id)) {
-      let suffix = 2;
-      while (usedIds.has(`${id}-${suffix}`)) suffix += 1;
-      id = `${id}-${suffix}`;
-    }
-    usedIds.add(id);
-
     const label = redact(stringValue(item.label) ?? stringValue(item.name) ?? mapped.label);
-    const rawReset = item.resets_at ?? item.resetsAt ?? item.reset_time ?? item.resetTime;
-    const resets = rawReset !== undefined && rawReset !== null ? parseReset(rawReset, now) : { resetsAt: null, resetsInSec: null };
-    const windowSeconds =
-      finiteNumber(item.window_seconds ?? item.windowSeconds) ??
-      inferWindowSeconds({ id, label, usedPercent: used, remainingPercent: remaining, resetsAt: resets.resetsAt, resetsInSec: resets.resetsInSec, windowSeconds: null, note: null });
-    const rawNote = stringValue(item.note) ?? stringValue(item.description);
-
-    windows.push(
-      buildWindow({
-        id,
-        label,
-        usedPercent: used,
-        remainingPercent: remaining,
-        resetsAt: resets.resetsAt,
-        windowSeconds,
-        note: rawNote ? redact(rawNote) : null,
-        now,
-      }),
-    );
+    const win = buildNormalizedAgyWindow(item, baseId, label, usedIds, now);
+    if (win) windows.push(win);
   }
   return windows;
 }
@@ -403,22 +401,12 @@ function windowsFromAgyRateLimits(rawRateLimits, now) {
   const usedIds = new Set();
 
   for (const [key, value] of Object.entries(rawRateLimits)) {
-    const item = record(value);
+    const item = asRecord(value);
     if (!item) continue;
-    const used = clampPercent(
-      item.used_percentage ?? item.usedPercentage ?? item.used_percent ?? item.usedPercent ?? item.utilization ?? item.percent,
-    );
-    const remainingPct = clampPercent(
-      item.remaining_percentage ?? item.remainingPercentage ?? item.remaining_percent ?? item.remainingPercent,
-    );
-    const remainingFrac = finiteNumber(item.remaining_fraction ?? item.remainingFraction);
-    const remaining =
-      remainingPct ?? (remainingFrac !== null ? clampPercent(remainingFrac <= 1 ? remainingFrac * 100 : remainingFrac) : null);
-    if (used === null && remaining === null) continue;
 
     const safeKey = redact(key);
     const mapped = windowFromName(safeKey);
-    let id =
+    const baseId =
       key === "five_hour"
         ? "5h"
         : key === "seven_day"
@@ -426,38 +414,14 @@ function windowsFromAgyRateLimits(rawRateLimits, now) {
           : mapped.id !== "window"
             ? mapped.id
             : safeKey.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "window";
-    if (usedIds.has(id)) {
-      let suffix = 2;
-      while (usedIds.has(`${id}-${suffix}`)) suffix += 1;
-      id = `${id}-${suffix}`;
-    }
-    usedIds.add(id);
-
     const label =
       key === "five_hour"
         ? "5h window"
         : key === "seven_day"
           ? "Weekly window"
           : redact(stringValue(item.label) ?? stringValue(item.name) ?? mapped.label);
-    const rawReset = item.resets_at ?? item.resetsAt ?? item.reset_time ?? item.resetTime;
-    const resets = rawReset !== undefined && rawReset !== null ? parseReset(rawReset, now) : { resetsAt: null, resetsInSec: null };
-    const windowSeconds =
-      finiteNumber(item.window_seconds ?? item.windowSeconds) ??
-      inferWindowSeconds({ id, label, usedPercent: used, remainingPercent: remaining, resetsAt: resets.resetsAt, resetsInSec: resets.resetsInSec, windowSeconds: null, note: null });
-    const rawNote = stringValue(item.note) ?? stringValue(item.description);
-
-    windows.push(
-      buildWindow({
-        id,
-        label,
-        usedPercent: used,
-        remainingPercent: remaining,
-        resetsAt: resets.resetsAt,
-        windowSeconds,
-        note: rawNote ? redact(rawNote) : null,
-        now,
-      }),
-    );
+    const win = buildNormalizedAgyWindow(item, baseId, label, usedIds, now);
+    if (win) windows.push(win);
   }
   return windows;
 }
@@ -486,7 +450,7 @@ export function parseAgyStatusline(raw, now = Date.now()) {
       .map((group) => {
         const groupName = redact(stringValue(group.displayName) ?? stringValue(group.name) ?? "Models");
         const buckets = (Array.isArray(group.buckets) ? group.buckets : [])
-          .map((item) => record(item))
+          .map((item) => asRecord(item))
           .filter(/** @returns {b is Record<string, unknown>} */ (b) => b !== null)
           .map((bucket) => normalizeAgyBucket(bucket, now))
           .filter(/** @returns {b is Record<string, unknown>} */ (b) => b !== null);
@@ -499,15 +463,15 @@ export function parseAgyStatusline(raw, now = Date.now()) {
   if (windows.length === 0) {
     const rawLimits =
       (Array.isArray(data.limits) ? data.limits : null) ??
-      (Array.isArray(record(data.quota)?.limits) ? /** @type {unknown[]} */ (record(data.quota)?.limits) : null) ??
-      (Array.isArray(record(data.usage)?.limits) ? /** @type {unknown[]} */ (record(data.usage)?.limits) : null);
+      (Array.isArray(asRecord(data.quota)?.limits) ? /** @type {unknown[]} */ (asRecord(data.quota)?.limits) : null) ??
+      (Array.isArray(asRecord(data.usage)?.limits) ? /** @type {unknown[]} */ (asRecord(data.usage)?.limits) : null);
     if (rawLimits) {
       windows = windowsFromAgyLimits(rawLimits, now);
     }
   }
 
   if (windows.length === 0) {
-    const rawRateLimits = record(data.rate_limits) ?? record(data.rateLimits);
+    const rawRateLimits = asRecord(data.rate_limits) ?? asRecord(data.rateLimits);
     if (rawRateLimits) {
       windows = windowsFromAgyRateLimits(rawRateLimits, now);
     }
@@ -604,20 +568,20 @@ export function readStatuslineSnapshot(family, options = {}) {
     return null;
   }
 
-  const envelope = record(parsed);
+  const envelope = asRecord(parsed);
   if (!envelope) return null;
 
   const savedAt = finiteNumber(envelope.savedAt);
   if (savedAt === null || now - savedAt > ttlMs) return null;
 
-  const result = record(envelope.result);
+  const result = asRecord(envelope.result);
   if (!result || result.ok !== true || !Array.isArray(result.windows) || result.windows.length === 0) {
     return null;
   }
 
   const windows = result.windows
     .map((rawWin) => {
-      const win = record(rawWin);
+      const win = asRecord(rawWin);
       if (!win) return null;
       /** @type {import("../model.js").QuotaWindow} */
       const next = /** @type {import("../model.js").QuotaWindow} */ ({ ...win });

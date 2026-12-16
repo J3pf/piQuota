@@ -9,12 +9,12 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { writeFileAtomically } from "../fs-utils.js";
+import { resolveStateDir, writeFileAtomically } from "../fs-utils.js";
 import { isPiRecordId, RECORD_PREFIX } from "./record.js";
 
 const ASSET_SYNC_STAMP_VERSION = 1;
@@ -47,13 +47,7 @@ export function resolveOmarchyDir(options = {}) {
  * @returns {string}
  */
 function resolveAssetSyncStampPath(options = {}) {
-  const env = options.env ?? process.env;
-  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
-  const home = options.home ?? (env.HOME || homedir());
-  const state =
-    explicitXdg ||
-    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(home, ".local", "state"));
-  return join(state, "pi-quota", "omarchy-assets-sync.json");
+  return join(resolveStateDir(options), "omarchy-assets-sync.json");
 }
 
 /**
@@ -221,13 +215,33 @@ function loadBundledSvgAssets(assetsSrc, svgSignature) {
 }
 
 /**
+ * Atomically create an additive-only asset via `flag: "wx"`, ensuring existing
+ * Omarchy plugin icons are never overwritten (no check-then-rename TOCTOU).
+ *
+ * @param {Buffer} srcBuf
+ * @param {string} dstPath
+ * @returns {{ written: boolean, error?: unknown }}
+ */
+function writeAdditiveExclusive(srcBuf, dstPath) {
+  try {
+    writeFileSync(dstPath, srcBuf, { flag: "wx", mode: 0o644 });
+    return { written: true };
+  } catch (error) {
+    if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
+      return { written: false };
+    }
+    return { written: false, error };
+  }
+}
+
+/**
  * Copy a buffer only if the target does not exist or its content differs.
  * This is critical when writing to directories watched by inotify, such as
  * Omarchy's plugins directory, where redundant writes trigger full shell reloads.
  *
  * @param {Buffer} srcBuf
  * @param {string} dstPath
- * @returns {boolean} Whether the file was written.
+ * @returns {{ written: boolean, error?: unknown }} Whether the file was written.
  */
 function writeBufferIfChanged(srcBuf, dstPath) {
   try {
@@ -235,13 +249,13 @@ function writeBufferIfChanged(srcBuf, dstPath) {
       const dstStat = statSync(dstPath);
       if (dstStat.size === srcBuf.length) {
         const dstBuf = readFileSync(dstPath);
-        if (srcBuf.equals(dstBuf)) return false;
+        if (srcBuf.equals(dstBuf)) return { written: false };
       }
     } catch {}
     writeFileAtomically(dstPath, srcBuf, { mode: 0o644, dirMode: 0o755, dotfile: true });
-    return true;
-  } catch {
-    return false;
+    return { written: true };
+  } catch (error) {
+    return { written: false, error };
   }
 }
 
@@ -417,8 +431,17 @@ export function syncOmarchyAssets(options = {}) {
   const expectedFiles = svgAssets.map(({ file }) => `pi-${file}`);
   const copied = [];
   const targets = [];
+  let hadError = false;
+  /** @type {string[]} */
+  let pluginNames = [];
   try {
-    for (const plugin of readdirSync(pluginsDir).sort()) {
+    pluginNames = readdirSync(pluginsDir).sort();
+  } catch {
+    hadError = true;
+  }
+
+  for (const plugin of pluginNames) {
+    try {
       const pluginDir = join(pluginsDir, plugin);
       const manifestPath = join(pluginDir, "manifest.json");
       if (!isOmarchyAgentsPlugin(plugin, manifestPath)) continue;
@@ -427,15 +450,26 @@ export function syncOmarchyAssets(options = {}) {
         mkdirSync(targetAssetsDir, { recursive: true });
       }
 
+      let pluginHadError = false;
       for (const { file, buf } of svgAssets) {
         const dstPath = join(targetAssetsDir, file);
         const piDstPath = join(targetAssetsDir, `pi-${file}`);
-        // Non-prefixed SVGs are strictly additive-only so Omarchy's own plugin icons are never overwritten.
-        if (!existsSync(dstPath) && writeBufferIfChanged(buf, dstPath)) copied.push(dstPath);
-        if (writeBufferIfChanged(buf, piDstPath)) copied.push(piDstPath);
+        // Non-prefixed SVGs are strictly additive-only via atomic `flag: "wx"` so Omarchy's own icons are never overwritten.
+        const additive = writeAdditiveExclusive(buf, dstPath);
+        if (additive.written) copied.push(dstPath);
+        if (additive.error) {
+          pluginHadError = true;
+          hadError = true;
+        }
+        const prefixed = writeBufferIfChanged(buf, piDstPath);
+        if (prefixed.written) copied.push(piDstPath);
+        if (prefixed.error) {
+          pluginHadError = true;
+          hadError = true;
+        }
       }
 
-      try {
+      if (!pluginHadError) {
         const manifestStat = statSync(manifestPath);
         const assetsStat = statSync(targetAssetsDir);
         targets.push({
@@ -446,31 +480,35 @@ export function syncOmarchyAssets(options = {}) {
           assetsMtimeMs: assetsStat.mtimeMs,
           expectedFiles,
         });
-      } catch {}
+      }
+    } catch {
+      hadError = true;
     }
-  } catch {}
+  }
 
-  try {
-    const finalPluginsStat = statSync(pluginsDir);
-    const finalBundledSvgSignature = computeBundledSvgSignature(assetsSrc);
-    const finalManifestsSignature = computePluginManifestsSignature(pluginsDir);
-    writeFileAtomically(
-      stampPath,
-      JSON.stringify({
-        version: ASSET_SYNC_STAMP_VERSION,
-        pluginsDir,
-        pluginsDirMtimeMs: finalPluginsStat.mtimeMs,
-        bundledDir: assetsSrc,
-        bundledDirMtimeMs: assetsSrcStat.mtimeMs,
-        bundledSvgSignature: finalBundledSvgSignature,
-        manifestsSignature: finalManifestsSignature,
-        bundledHash,
-        targets,
-      }),
-      { mode: 0o644, dirMode: 0o755 },
-    );
-  } catch {
-    // Best-effort fingerprint cache; never fail asset sync if state dir is read-only.
+  if (!hadError) {
+    try {
+      const finalPluginsStat = statSync(pluginsDir);
+      const finalBundledSvgSignature = computeBundledSvgSignature(assetsSrc);
+      const finalManifestsSignature = computePluginManifestsSignature(pluginsDir);
+      writeFileAtomically(
+        stampPath,
+        JSON.stringify({
+          version: ASSET_SYNC_STAMP_VERSION,
+          pluginsDir,
+          pluginsDirMtimeMs: finalPluginsStat.mtimeMs,
+          bundledDir: assetsSrc,
+          bundledDirMtimeMs: assetsSrcStat.mtimeMs,
+          bundledSvgSignature: finalBundledSvgSignature,
+          manifestsSignature: finalManifestsSignature,
+          bundledHash,
+          targets,
+        }),
+        { mode: 0o600, dirMode: 0o700 },
+      );
+    } catch {
+      // Best-effort fingerprint cache; never fail asset sync if state dir is read-only.
+    }
   }
 
   return copied;

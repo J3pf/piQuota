@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { readCache, resolveFetchLockPath, withCache, writeCache } from "../src/cache.js";
+import { clearCache, mergeReportIntoCache, readCache, resolveFetchLockPath, withCache, writeCache } from "../src/cache.js";
 
 const NOW = 1_800_000_000_000;
 
@@ -691,6 +691,138 @@ test("readCache forwards options.env to computeWindowPace for PI_QUOTA_PACE_WORK
     assert.ok(
       (workHit.report.providers[0].windows[0].pace?.elapsedPercent ?? 0) >
         (calHit.report.providers[0].windows[0].pace?.elapsedPercent ?? 0),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("clearCache returns removed: false on missing file and removed: true when deleted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-clear-"));
+  const path = join(dir, "usage.json");
+  try {
+    assert.deepEqual(clearCache({ path }), { removed: false, path });
+    writeCache(makeReport(["claude"], [], NOW), { path, now: NOW });
+    assert.equal(existsSync(path), true);
+    assert.deepEqual(clearCache({ path }), { removed: true, path });
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(clearCache({ path }), { removed: false, path });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readCache and mergeReportIntoCache filter null/corrupt entries in providers, byFamily, and warnings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-corrupt-"));
+  const path = join(dir, "usage.json");
+  try {
+    const valid = makeProvider("claude");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        savedAt: NOW,
+        partial: false,
+        excludedFamilies: [],
+        familySavedAt: { claude: NOW },
+        report: {
+          generatedAt: new Date(NOW).toISOString(),
+          warnings: [null, 42, "claude: valid warning"],
+          providers: [null, "bad", valid],
+          byFamily: {
+            claude: [null, valid],
+            broken: "not-an-array",
+          },
+        },
+      }),
+    );
+
+    const hit = readCache({ path, now: NOW + 1_000, ttlMs: 60_000 });
+    assert.ok(hit);
+    assert.equal(hit.report.providers.length, 1);
+    assert.equal(hit.report.providers[0].family, "claude");
+    assert.deepEqual(hit.report.warnings, ["claude: valid warning"]);
+    assert.equal(hit.report.byFamily.claude.length, 1);
+    assert.equal("broken" in hit.report.byFamily, false);
+
+    const merged = mergeReportIntoCache(
+      /** @type {any} */ ({
+        providers: [null, valid],
+        byFamily: { claude: [null, valid] },
+        warnings: [null, 123, "claude: old"],
+      }),
+      /** @type {any} */ ({
+        providers: [makeProvider("codex")],
+        byFamily: { codex: [null, makeProvider("codex")] },
+        warnings: [undefined, "codex: fresh"],
+      }),
+    );
+    assert.equal(merged.providers.length, 2);
+    assert.deepEqual(merged.warnings, ["codex: fresh", "claude: old"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withCache immediately evicts a fresh fetch.lock owned by a dead PID (ESRCH)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-deadpid-"));
+  const path = join(dir, "usage.json");
+  const lockPath = resolveFetchLockPath({ path });
+  try {
+    // Pick a PID guaranteed to return ESRCH without sending signals to live processes.
+    let deadPid = 2_000_000;
+    while (deadPid < 2_000_100) {
+      try {
+        process.kill(deadPid, 0);
+        deadPid += 1;
+      } catch (error) {
+        if (error?.code === "ESRCH") break;
+        deadPid += 1;
+      }
+    }
+    writeFileSync(lockPath, JSON.stringify({ pid: deadPid, createdAt: Date.now(), nonce: "dead-owner" }));
+    const start = Date.now();
+    let loads = 0;
+    const res = await withCache(
+      { path, now: NOW, ttlMs: 60_000, lockStaleMs: 25_000, lockWaitMs: 3_000 },
+      async () => {
+        loads += 1;
+        return makeReport(["claude"], [], NOW);
+      },
+    );
+    const elapsedMs = Date.now() - start;
+    assert.equal(loads, 1);
+    assert.equal(res.cached, false);
+    assert.ok(elapsedMs < 1_000, `dead-PID lock should evict immediately (took ${elapsedMs}ms)`);
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withCache caps cache lifetime to 10s when every configured provider fails transiently", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-transient-ttl-"));
+  const path = join(dir, "usage.json");
+  try {
+    const transientOnlyReport = {
+      generatedAt: new Date(NOW).toISOString(),
+      warnings: [],
+      providers: [
+        makeProvider("claude", { ok: false, windows: [], error: "fetch failed: ENOTFOUND" }),
+        makeProvider("codex", { ok: false, notConfigured: true, windows: [], error: "no codex credential" }),
+      ],
+      byFamily: {},
+    };
+    transientOnlyReport.byFamily = {
+      claude: [transientOnlyReport.providers[0]],
+      codex: [transientOnlyReport.providers[1]],
+    };
+
+    await withCache({ path, now: NOW, ttlMs: 60_000 }, async () => transientOnlyReport);
+    assert.ok(readCache({ path, now: NOW + 5_000, ttlMs: 60_000 }), "transient report stays warm within 10s");
+    assert.equal(
+      readCache({ path, now: NOW + 11_000, ttlMs: 60_000 }),
+      null,
+      "transient-only report must expire after 10s instead of lingering for full 60s TTL",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

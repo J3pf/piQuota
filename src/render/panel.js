@@ -7,25 +7,21 @@
  */
 
 import { LABEL_BY_FAMILY } from "../auth/pi-auth.js";
-import { bar, percentText, ringGlyph, thresholdKey } from "./theme.js";
+import { ALL_FAMILIES } from "../families.js";
+import { bar, FAMILY_SHORT, percentText, ringGlyph, thresholdKey } from "./theme.js";
 import { errorCaption, errorGlyph, errorKind } from "../providers/error-kind.js";
 import { humanDuration, humanReset, inferWindowSeconds, isAuxiliaryWindow, selectPrimaryWindow } from "../model.js";
-
-const FAMILY_SHORT = {
-  claude: "C",
-  codex: "X",
-  antigravity: "A",
-  "opencode-go": "G",
-  copilot: "CP",
-  openrouter: "OR",
-  "github-actions": "GH",
-};
 
 const MIN_WIDTH = 52;
 const MAX_WIDTH = 104;
 const NOTE_MAX = 44;
 /** Visible width reserved by `│ ` + ` │` on box content lines. */
 const BOX_PADDING = 4;
+const WEEKLY_ALERT_PERCENT = 60;
+const BOX_CANONICAL_FAMILIES = Object.freeze([
+  ...ALL_FAMILIES.filter((family) => family !== "github-actions"),
+  "github-actions",
+]);
 
 /**
  * The window that represents a provider at a glance: the shortest one, so a
@@ -95,7 +91,7 @@ function clip(text, width) {
   if (visibleLength(text) <= width) return text;
   const target = Math.max(0, width - 1);
   if (!text.includes("\u001b[")) {
-    return text.slice(0, target).trimEnd() + "…";
+    return Array.from(text).slice(0, target).join("").trimEnd() + "…";
   }
   let visible = 0;
   let index = 0;
@@ -111,9 +107,12 @@ function clip(text, width) {
         continue;
       }
     }
-    out += text[index];
+    const cp = text.codePointAt(index);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    out += text.slice(index, index + step);
     visible += 1;
-    index += 1;
+    index += step;
   }
   out = out.replace(/[ \t]+$/, "");
   return sawAnsi ? `${out}…\u001b[0m` : `${out}…`;
@@ -133,12 +132,12 @@ function wrapPlain(text, width) {
   let current = "";
   for (const word of words) {
     const candidate = current === "" ? word : `${current} ${word}`;
-    if (candidate.length <= width) {
+    if (visibleLength(candidate) <= width) {
       current = candidate;
       continue;
     }
     if (current !== "") lines.push(current);
-    current = word.length > width ? clip(word, width) : word;
+    current = visibleLength(word) > width ? clip(word, width) : word;
   }
   if (current !== "") lines.push(current);
   return lines.length > 0 ? lines : [""];
@@ -293,6 +292,93 @@ export function isHotPace(window, usedPercent) {
 }
 
 /**
+ * @param {import("../model.js").QuotaWindow | null | undefined} window
+ * @returns {boolean}
+ */
+function isFiveHourWindow(window) {
+  return (
+    !isAuxiliaryWindow(window) &&
+    (window?.id === "5h" ||
+      /5h|session|hour/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
+      (typeof window?.windowSeconds === "number" && window.windowSeconds <= 6 * 3600))
+  );
+}
+
+/**
+ * @param {import("../model.js").QuotaWindow | null | undefined} window
+ * @returns {boolean}
+ */
+function isWeeklyWindow(window) {
+  return (
+    !isAuxiliaryWindow(window) &&
+    (window?.id === "weekly" ||
+      /week|7d|7-day|seven/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
+      (typeof window?.windowSeconds === "number" &&
+        window.windowSeconds >= 5 * 86_400 &&
+        window.windowSeconds <= 8 * 86_400))
+  );
+}
+
+/**
+ * @param {import("../model.js").QuotaWindow | null | undefined} win
+ * @returns {number | null}
+ */
+function usedPercentOfWindow(win) {
+  if (!win) return null;
+  if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) return win.usedPercent;
+  if (typeof win.remainingPercent === "number" && Number.isFinite(win.remainingPercent)) return 100 - win.remainingPercent;
+  return null;
+}
+
+/**
+ * @param {import("../model.js").QuotaResult | undefined} provider
+ * @param {(window: import("../model.js").QuotaWindow) => boolean} [matchFiveHour]
+ * @param {(window: import("../model.js").QuotaWindow) => boolean} [matchWeekly]
+ * @param {boolean} [fallbackToFirst]
+ * @returns {{ provider: import("../model.js").QuotaResult | undefined, window: import("../model.js").QuotaWindow | null, windowTag: string | null }}
+ */
+function selectBoxWindowForProvider(
+  provider,
+  matchFiveHour = isFiveHourWindow,
+  matchWeekly = isWeeklyWindow,
+  fallbackToFirst = true,
+) {
+  const fiveHour = provider?.windows?.find(matchFiveHour) ?? null;
+  const weekly = provider?.windows?.find(matchWeekly) ?? null;
+  const fiveUsed = usedPercentOfWindow(fiveHour);
+  const weeklyUsed = usedPercentOfWindow(weekly);
+  if (
+    weekly &&
+    weeklyUsed !== null &&
+    (fiveHour === null || (weeklyUsed >= WEEKLY_ALERT_PERCENT && (fiveUsed === null || weeklyUsed > fiveUsed)))
+  ) {
+    return { provider, window: weekly, windowTag: "7d" };
+  }
+  const fallback = fallbackToFirst ? (provider?.windows?.[0] ?? null) : null;
+  return { provider, window: fiveHour ?? fallback, windowTag: null };
+}
+
+/** @param {import("../model.js").QuotaWindow} window */
+function isAgyGeminiFiveHour(window) {
+  return window.id === "gemini-5h" || (/gemini/i.test(window.id) && isFiveHourWindow(window));
+}
+
+/** @param {import("../model.js").QuotaWindow} window */
+function isAgyGeminiWeekly(window) {
+  return window.id === "gemini-weekly" || (/gemini/i.test(window.id) && isWeeklyWindow(window));
+}
+
+/** @param {import("../model.js").QuotaWindow} window */
+function isAgyClaudeGptFiveHour(window) {
+  return window.id === "claude-gpt-5h" || (/(claude|gpt|3p)/i.test(window.id) && isFiveHourWindow(window));
+}
+
+/** @param {import("../model.js").QuotaWindow} window */
+function isAgyClaudeGptWeekly(window) {
+  return window.id === "claude-gpt-weekly" || (/(claude|gpt|3p)/i.test(window.id) && isWeeklyWindow(window));
+}
+
+/**
  * Compact five-row quota widget, aligned against the terminal's right edge.
  *
  * @param {import("../model.js").QuotaResult[]} providers
@@ -301,43 +387,7 @@ export function isHotPace(window, usedPercent) {
  * @returns {string[]}
  */
 export function renderBoxWidget(providers, paint, totalWidth = typeof process?.stdout?.columns === "number" ? process.stdout.columns : 80) {
-  const WEEKLY_ALERT_PERCENT = 60;
-  const isFiveHour = (window) =>
-    !isAuxiliaryWindow(window) &&
-    (window?.id === "5h" || /5h|session|hour/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
-    (typeof window?.windowSeconds === "number" && window.windowSeconds <= 6 * 3600));
-  const isWeekly = (window) =>
-    !isAuxiliaryWindow(window) &&
-    (window?.id === "weekly" || /week|7d|7-day|seven/i.test(`${window?.id ?? ""} ${window?.label ?? ""}`) ||
-    (typeof window?.windowSeconds === "number" && window.windowSeconds >= 5 * 86_400 && window.windowSeconds <= 8 * 86_400));
   const providersFor = (family) => providers.filter((provider) => provider.family === family);
-  const usedOf = (win) => {
-    if (!win) return null;
-    if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) return win.usedPercent;
-    if (typeof win.remainingPercent === "number" && Number.isFinite(win.remainingPercent)) return 100 - win.remainingPercent;
-    return null;
-  };
-  const windowForProvider = (provider, matchFiveHour = isFiveHour, matchWeekly = isWeekly, fallbackToFirst = true) => {
-    const fiveHour = provider?.windows?.find(matchFiveHour) ?? null;
-    const weekly = provider?.windows?.find(matchWeekly) ?? null;
-    const fiveUsed = usedOf(fiveHour);
-    const weeklyUsed = usedOf(weekly);
-    if (
-      weekly &&
-      weeklyUsed !== null &&
-      (fiveHour === null || (weeklyUsed >= WEEKLY_ALERT_PERCENT && (fiveUsed === null || weeklyUsed > fiveUsed)))
-    ) {
-      return { provider, window: weekly, windowTag: "7d" };
-    }
-    const fallback = fallbackToFirst ? (provider?.windows?.[0] ?? null) : null;
-    return { provider, window: fiveHour ?? fallback, windowTag: null };
-  };
-  const isAgyGeminiFiveHour = (window) => window.id === "gemini-5h" || (/gemini/i.test(window.id) && isFiveHour(window));
-  const isAgyGeminiWeekly = (window) => window.id === "gemini-weekly" || (/gemini/i.test(window.id) && isWeekly(window));
-  const isAgyClaudeGptFiveHour = (window) =>
-    window.id === "claude-gpt-5h" || (/(claude|gpt|3p)/i.test(window.id) && isFiveHour(window));
-  const isAgyClaudeGptWeekly = (window) =>
-    window.id === "claude-gpt-weekly" || (/(claude|gpt|3p)/i.test(window.id) && isWeekly(window));
 
   /** @type {Array<{ label: string, provider: import("../model.js").QuotaResult | undefined, window: import("../model.js").QuotaWindow | null, windowTag: string | null }>} */
   const presentRows = [];
@@ -347,11 +397,11 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
     agyProviders.some((provider) => provider.sourceKind === "pi");
   const pushRowsForProvider = (family, provider) => {
     if (family === "claude") {
-      presentRows.push({ label: "Claude: ", ...windowForProvider(provider) });
+      presentRows.push({ label: "Claude: ", ...selectBoxWindowForProvider(provider) });
       return;
     }
     if (family === "codex") {
-      presentRows.push({ label: "Codex:  ", ...windowForProvider(provider) });
+      presentRows.push({ label: "Codex:  ", ...selectBoxWindowForProvider(provider) });
       return;
     }
     if (family === "antigravity") {
@@ -362,25 +412,25 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
         presentRows.push({ label: primaryLabel, provider, window: null, windowTag: null });
         return;
       }
-      const gemini = windowForProvider(provider, isAgyGeminiFiveHour, isAgyGeminiWeekly, false);
-      const claudeGpt = windowForProvider(provider, isAgyClaudeGptFiveHour, isAgyClaudeGptWeekly, false);
+      const gemini = selectBoxWindowForProvider(provider, isAgyGeminiFiveHour, isAgyGeminiWeekly, false);
+      const claudeGpt = selectBoxWindowForProvider(provider, isAgyClaudeGptFiveHour, isAgyClaudeGptWeekly, false);
       if (gemini.window) presentRows.push({ label: primaryLabel, ...gemini });
       if (claudeGpt.window) presentRows.push({ label: claudeGptLabel, ...claudeGpt });
       if (!gemini.window && !claudeGpt.window) {
-        presentRows.push({ label: primaryLabel, ...windowForProvider(provider) });
+        presentRows.push({ label: primaryLabel, ...selectBoxWindowForProvider(provider) });
       }
       return;
     }
     if (family === "opencode-go") {
-      presentRows.push({ label: "OP-Go:  ", ...windowForProvider(provider) });
+      presentRows.push({ label: "OP-Go:  ", ...selectBoxWindowForProvider(provider) });
       return;
     }
     if (family === "copilot") {
-      presentRows.push({ label: "Copilot:", ...windowForProvider(provider) });
+      presentRows.push({ label: "Copilot:", ...selectBoxWindowForProvider(provider) });
       return;
     }
     if (family === "openrouter") {
-      presentRows.push({ label: "OpenRtr:", ...windowForProvider(provider) });
+      presentRows.push({ label: "OpenRtr:", ...selectBoxWindowForProvider(provider) });
       return;
     }
     if (family === "github-actions") {
@@ -393,12 +443,11 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
       return;
     }
     const label = `${(FAMILY_SHORT[family] ?? family).slice(0, 7)}:`.padEnd(8);
-    presentRows.push({ label, ...windowForProvider(provider) });
+    presentRows.push({ label, ...selectBoxWindowForProvider(provider) });
   };
 
-  const canonicalFamilies = ["claude", "codex", "antigravity", "opencode-go", "copilot", "openrouter", "github-actions"];
-  const seenFamilies = new Set(canonicalFamilies);
-  for (const family of canonicalFamilies) {
+  const seenFamilies = new Set(BOX_CANONICAL_FAMILIES);
+  for (const family of BOX_CANONICAL_FAMILIES) {
     for (const provider of providersFor(family)) {
       pushRowsForProvider(family, provider);
     }
@@ -429,7 +478,7 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
       const caption = provider ? errorCaption(provider.error) : "not configured";
       return { left: `${name} ${paint(statusPaintKeyForKind(kind), `${glyph} ${caption}`)}`, right: "" };
     }
-    const used = usedOf(window);
+    const used = usedPercentOfWindow(window);
     let mid = paint("unknown", "? n/a");
     if (used !== null) {
       const rem = Math.max(0, 100 - used);
@@ -497,13 +546,17 @@ export function renderPanel(providers, paint, meta = {}) {
 }
 
 /**
- * Length of a string ignoring ANSI SGR sequences.
+ * Code-point length of a string ignoring ANSI SGR sequences.
  *
  * @param {string} text
  * @returns {number}
  */
 export function visibleLength(text) {
-  return text.replace(ANSI_SGR_RE, "").length;
+  let count = 0;
+  for (const _ of text.replace(ANSI_SGR_RE, "")) {
+    count += 1;
+  }
+  return count;
 }
 
 /**

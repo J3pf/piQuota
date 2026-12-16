@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1418,5 +1418,56 @@ test("JD4-I05: extractResetCredits rejects boolean available: true while preserv
     { now: NOW },
   );
   assert.equal(numericCredits.record.resetCredits?.available, 2);
+});
+
+test("syncOmarchyAssets sets 0700 state dir, 0600 stamp, atomic additive wx SVG safety, and skips stamp on plugin error", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-quota-omarchy-perms-"));
+  const home = join(root, "home");
+  const assetsDir = join(root, "assets");
+  const pluginsDir = join(home, ".config", "omarchy", "plugins");
+  const goodPlugin = join(pluginsDir, "omarchy.agents");
+  const goodAssets = join(goodPlugin, "assets");
+  const badPlugin = join(pluginsDir, "zzz.agents");
+  const badAssets = join(badPlugin, "assets");
+  try {
+    mkdirSync(assetsDir, { recursive: true });
+    mkdirSync(goodAssets, { recursive: true });
+    writeFileSync(join(assetsDir, "claude.svg"), "<svg>bundled-claude</svg>");
+    writeFileSync(join(assetsDir, "openrouter.svg"), "<svg>bundled-openrouter</svg>");
+    writeFileSync(join(goodPlugin, "manifest.json"), JSON.stringify({ id: "omarchy.agents", name: "Agents" }));
+    // Pre-existing non-prefixed SVG must never be overwritten (atomic `wx` + EEXIST).
+    writeFileSync(join(goodAssets, "claude.svg"), "<svg>native-omarchy-claude</svg>");
+
+    const copied = syncOmarchyAssets({ home, env: {}, assetsDir });
+    assert.equal(readFileSync(join(goodAssets, "claude.svg"), "utf-8"), "<svg>native-omarchy-claude</svg>");
+    assert.equal(readFileSync(join(goodAssets, "openrouter.svg"), "utf-8"), "<svg>bundled-openrouter</svg>");
+    assert.equal(readFileSync(join(goodAssets, "pi-claude.svg"), "utf-8"), "<svg>bundled-claude</svg>");
+    assert.ok(!copied.includes(join(goodAssets, "claude.svg")));
+    assert.ok(copied.includes(join(goodAssets, "openrouter.svg")));
+
+    const stateDir = join(home, ".local", "state", "pi-quota");
+    const stampPath = join(stateDir, "omarchy-assets-sync.json");
+    assert.equal(existsSync(stampPath), true);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(stateDir).mode & 0o777, 0o700, "state dir must be 0700");
+      assert.equal(statSync(stampPath).mode & 0o777, 0o600, "omarchy-assets-sync.json must be 0600");
+    }
+
+    // If a plugin directory fails to write (non-root read-only dir), skip writing the stamp so future ticks retry.
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      rmSync(stampPath, { force: true });
+      mkdirSync(badAssets, { recursive: true });
+      writeFileSync(join(badPlugin, "manifest.json"), JSON.stringify({ id: "zzz.agents", name: "Agents" }));
+      chmodSync(badAssets, 0o500);
+      try {
+        syncOmarchyAssets({ home, env: {}, assetsDir });
+        assert.equal(existsSync(stampPath), false, "partial plugin error must skip writing omarchy-assets-sync.json");
+      } finally {
+        chmodSync(badAssets, 0o700);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 

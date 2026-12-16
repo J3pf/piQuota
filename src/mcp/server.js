@@ -6,18 +6,14 @@
  * output to stdout, and strictly redacts every emitted payload.
  */
 
-import { readFileSync } from "node:fs";
-
-import { withCache } from "../cache.js";
 import { explainData } from "../cli/explain.js";
 import { collectQuota } from "../engine.js";
 import { enabledFamilies, resolveFamilies } from "../families.js";
-import { attachHistoryToReport } from "../history.js";
 import { redact } from "../http.js";
 import { sanitizeReportForExport, stringValue } from "../model.js";
 import { checkIncidentsForFamilies, INCIDENT_ENDPOINTS } from "../providers/incidents.js";
 import { recommendProvider } from "../recommend.js";
-import { mergeLastGood } from "../sticky.js";
+import { loadQuotaReport, readPackageVersion } from "../report.js";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const MAX_MCP_LINE_BYTES = 256 * 1024;
@@ -31,26 +27,6 @@ const ERR_INTERNAL = -32603;
 
 const RESOURCE_QUOTA_URI = "piquota://quota/current";
 const RESOURCE_DIAGNOSTICS_URI = "piquota://diagnostics";
-
-/** @type {string | null} */
-let cachedPackageVersion = null;
-
-/**
- * Read package version from `package.json` once and cache it.
- *
- * @returns {string}
- */
-function readPackageVersion() {
-  if (cachedPackageVersion === null) {
-    try {
-      const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf-8"));
-      cachedPackageVersion = stringValue(pkg?.version) ?? "0.0.0";
-    } catch {
-      cachedPackageVersion = "0.0.0";
-    }
-  }
-  return cachedPackageVersion;
-}
 
 /**
  * Tool schemas published by `tools/list`.
@@ -287,19 +263,10 @@ function parseBooleanArg(raw, name) {
 }
 
 /**
- * True when every provider in a warm cached report already succeeded with at
- * least one rate-limit window, so `mergeLastGood` cannot restore or update anything.
- *
- * @param {{ providers?: Array<{ ok?: boolean, windows?: unknown[] }> }} report
- * @returns {boolean}
- */
-function isWarmHealthyReport(report) {
-  return Array.isArray(report?.providers) && report.providers.every((p) => p.ok && (p.windows?.length ?? 0) > 0);
-}
-
-/**
- * Default quota loader combining cache, collector, sticky last-good merge,
- * and best-effort rolling history attachment.
+ * Default quota loader delegating to the canonical `src/report.js` pipeline
+ * (`withCache -> warm-cache incident enrichment -> mergeLastGood ->
+ * attachHistoryToReport`). Always preserves active 429 backoff (`bypassBackoff:
+ * false`) even when `force: true` refreshes the local cache.
  *
  * @param {{
  *   env?: Record<string, string | undefined>,
@@ -308,11 +275,15 @@ function isWarmHealthyReport(report) {
  *   timeoutMs?: number,
  *   noCache?: boolean,
  *   noHistory?: boolean,
+ *   nowFn?: () => number,
+ *   fetchFn?: typeof fetch,
+ *   collectFn?: typeof collectQuota,
  * }} serverOptions
  * @returns {(args: { families?: string[], force?: boolean, checkIncidents?: boolean }) => Promise<any>}
  */
 function createDefaultLoadQuota(serverOptions) {
   const env = serverOptions.env ?? process.env;
+  const baseCollect = serverOptions.collectFn ?? collectQuota;
   return async ({ families, force = false, checkIncidents = false }) => {
     const hasExplicit = Array.isArray(families) && families.length > 0;
     const selected = enabledFamilies({
@@ -322,49 +293,22 @@ function createDefaultLoadQuota(serverOptions) {
     });
     const requestedFamilies = hasExplicit ? selected : undefined;
 
-    const load = async () =>
-      collectQuota({
-        families: requestedFamilies,
-        explicit: hasExplicit,
-        force,
-        checkIncidents,
-        env,
-        home: serverOptions.home,
-        timeoutMs: serverOptions.timeoutMs,
-      });
-
-    let report;
-    let cached = false;
-    if (serverOptions.noCache) {
-      report = await load();
-    } else {
-      const result = await withCache(
-        {
-          ttlMs: serverOptions.ttlMs,
-          force,
-          families: requestedFamilies,
-          requiredFamilies: requestedFamilies ? undefined : selected,
-          env,
-          home: serverOptions.home,
-        },
-        load,
-      );
-      report = result.report;
-      cached = result.cached;
-    }
-
-    if (!(cached && isWarmHealthyReport(report))) {
-      report = mergeLastGood(report, { env, home: serverOptions.home }).report;
-    }
-
-    if (serverOptions.noHistory !== true) {
-      try {
-        report = attachHistoryToReport(report, { env, home: serverOptions.home, record: !cached });
-      } catch {
-        // Rolling history is strictly best-effort and never breaks MCP responses.
-      }
-    }
-
+    const { report } = await loadQuotaReport({
+      families: requestedFamilies,
+      requiredFamilies: requestedFamilies ? undefined : selected,
+      noCache: serverOptions.noCache,
+      force,
+      bypassBackoff: false,
+      ttlMs: serverOptions.ttlMs,
+      timeoutMs: serverOptions.timeoutMs,
+      checkIncidents,
+      noHistory: serverOptions.noHistory,
+      env,
+      home: serverOptions.home,
+      now: typeof serverOptions.nowFn === "function" ? serverOptions.nowFn() : undefined,
+      fetchFn: serverOptions.fetchFn,
+      collectFn: (collectOpts) => baseCollect({ ...collectOpts, explicit: hasExplicit }),
+    });
     return report;
   };
 }
@@ -404,6 +348,8 @@ function logDiagnostic(errStream, message) {
  *   noCache?: boolean,
  *   noHistory?: boolean,
  *   nowFn?: () => number,
+ *   fetchFn?: typeof fetch,
+ *   collectFn?: typeof collectQuota,
  *   err?: NodeJS.WritableStream | ((text: string) => void),
  *   loadQuota?: (args: { families?: string[], force?: boolean, checkIncidents?: boolean }) => Promise<any>,
  *   explain?: (families: string[]) => Promise<any> | any,
@@ -419,7 +365,7 @@ export function createMcpHandler(options = {}) {
   const loadQuota = options.loadQuota ?? createDefaultLoadQuota(options);
   const explain =
     options.explain ??
-    ((families) => explainData(families, { env, home: options.home, now: nowFn() }));
+    ((families) => explainData(families, { env, home: options.home, now: nowFn(), allowBrowser: false }));
   const checkIncidents =
     options.checkIncidents ??
     ((families) => checkIncidentsForFamilies(families, { env, home: options.home, now: nowFn() }));
@@ -683,6 +629,8 @@ export function createMcpHandler(options = {}) {
  *   input?: NodeJS.ReadableStream,
  *   output?: NodeJS.WritableStream,
  *   maxLineBytes?: number,
+ *   maxPendingFrames?: number,
+ *   noHistory?: boolean,
  *   handleSignals?: boolean,
  * }} [options]
  */
@@ -710,6 +658,8 @@ export function createMcpServer(options = {}) {
  *   input?: NodeJS.ReadableStream,
  *   output?: NodeJS.WritableStream,
  *   maxLineBytes?: number,
+ *   maxPendingFrames?: number,
+ *   noHistory?: boolean,
  *   handleSignals?: boolean,
  *   handler?: ReturnType<typeof createMcpHandler>,
  * }} [options]
@@ -844,7 +794,9 @@ export function runMcpServer(options = {}) {
     const cleanup = () => {
       input.off?.("data", onData);
       input.off?.("end", onEnd);
+      input.off?.("close", onInputClose);
       input.off?.("error", onInputError);
+      input.pause?.();
       output.off?.("error", onOutputError);
       output.off?.("close", onOutputClose);
       if (handleSignals) {
@@ -1030,9 +982,16 @@ export function runMcpServer(options = {}) {
       stop(0);
     };
 
+    const onInputClose = () => {
+      if (!eofReached && !stopped) {
+        stop(0);
+      }
+    };
+
     const onOutputClose = () => {
       outputClosed = true;
       notifyFlushWaiters();
+      stop(0);
     };
 
     const onSignal = () => {
@@ -1041,6 +1000,7 @@ export function runMcpServer(options = {}) {
 
     input.on("data", onData);
     input.on("end", onEnd);
+    input.on?.("close", onInputClose);
     input.on("error", onInputError);
     output.on("error", onOutputError);
     output.on?.("close", onOutputClose);

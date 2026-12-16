@@ -3,7 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -574,6 +574,66 @@ test("JD3-001: mergeLastGood preserves fresh providerIncident on sticky restore 
     assert.deepEqual(restoredNoIncident.restored, ["claude"]);
     assert.equal(restoredNoIncident.report.providers[0].ok, true);
     assert.equal(restoredNoIncident.report.providers[0].providerIncident, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mergeLastGood survives corrupt null items in last-good.json and distinguishes expiresInMin === 0 from < 0", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-corrupt-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const healthy = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      updatedAt: new Date(baseNow).toISOString(),
+    });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        claude: {
+          results: [null, healthy],
+          entries: [null, { result: null, savedAt: baseNow }, { result: healthy, savedAt: baseNow }],
+          result: healthy,
+          savedAt: baseNow,
+        },
+        broken: null,
+      }),
+    );
+
+    // expiresInMin === 0 (sub-minute positive expiry) is NOT expired (< 0 is expired), so sticky restore succeeds.
+    const almostZero = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      ok: false,
+      windows: [],
+      error: "Claude usage request failed: HTTP 503",
+      expiresInMin: 0,
+    });
+    const restored = mergeLastGood(
+      { ...report([almostZero]), byFamily: { claude: [almostZero] } },
+      { path, now: baseNow + 60_000 },
+    );
+    assert.deepEqual(restored.restored, ["claude"]);
+    assert.equal(restored.report.providers[0].ok, true);
+    assert.equal(restored.report.providers[0].provenance, "sticky-cache");
+
+    // expiresInMin === -1 IS expired and must NOT be masked.
+    const expired = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      ok: false,
+      windows: [],
+      error: "Claude usage request failed: HTTP 503",
+      expiresInMin: -1,
+    });
+    const blocked = mergeLastGood(
+      { ...report([expired]), byFamily: { claude: [expired] } },
+      { path, now: baseNow + 120_000 },
+    );
+    assert.deepEqual(blocked.restored, []);
+    assert.equal(blocked.report.providers[0].ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

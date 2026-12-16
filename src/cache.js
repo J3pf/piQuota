@@ -7,14 +7,16 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { writeFileAtomically } from "./fs-utils.js";
-import { computeWindowPace, sanitizeReportForExport } from "./model.js";
+import { ALL_FAMILIES } from "./families.js";
+import { resolveCacheDir, writeFileAtomically } from "./fs-utils.js";
+import { asRecord, computeWindowPace, sanitizeReportForExport } from "./model.js";
+import { errorKind } from "./providers/error-kind.js";
 
 export const DEFAULT_TTL_MS = 60_000;
+export const TRANSIENT_ONLY_TTL_MS = 10_000;
 export const DEFAULT_LOCK_STALE_MS = 25_000;
 export const DEFAULT_LOCK_POLL_MS = 50;
 export const DEFAULT_LOCK_WAIT_MS = 3_000;
@@ -23,15 +25,68 @@ export const DEFAULT_LOCK_WAIT_MS = 3_000;
 const AUTO_DISCOVERED_FAMILIES = new Set(["copilot", "openrouter"]);
 
 /** Known canonical family names used to distinguish family-prefixed warnings from global warnings. */
-const KNOWN_FAMILIES = new Set([
-  "claude",
-  "codex",
-  "antigravity",
-  "opencode-go",
-  "github-actions",
-  "copilot",
-  "openrouter",
-]);
+const KNOWN_FAMILIES = new Set(ALL_FAMILIES);
+
+/**
+ * Filter non-object entries out of a provider list.
+ *
+ * @param {unknown} list
+ * @returns {import("./model.js").QuotaResult[]}
+ */
+function sanitizeProviderArray(list) {
+  if (!Array.isArray(list)) return [];
+  return /** @type {import("./model.js").QuotaResult[]} */ (
+    list.filter((item) => asRecord(item) !== null)
+  );
+}
+
+/**
+ * Filter non-object entries from `byFamily` buckets.
+ *
+ * @param {unknown} rawByFamily
+ * @returns {Record<string, import("./model.js").QuotaResult[]> | undefined}
+ */
+function sanitizeByFamily(rawByFamily) {
+  const obj = asRecord(rawByFamily);
+  if (!obj) return undefined;
+  /** @type {Record<string, import("./model.js").QuotaResult[]>} */
+  const out = {};
+  for (const [family, list] of Object.entries(obj)) {
+    if (!Array.isArray(list)) continue;
+    out[family] = sanitizeProviderArray(list);
+  }
+  return out;
+}
+
+/**
+ * Filter non-string entries out of a report's `warnings` array.
+ *
+ * @param {unknown} list
+ * @returns {string[]}
+ */
+function sanitizeWarnings(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((w) => typeof w === "string");
+}
+
+/**
+ * Normalize a cached or incoming report so corrupt `null`/primitive elements
+ * inside `providers`, `byFamily`, or `warnings` never cause `TypeError`s.
+ *
+ * @param {import("./engine.js").PiQuotaReport} report
+ * @returns {import("./engine.js").PiQuotaReport}
+ */
+function sanitizeCachedReportShape(report) {
+  const providers = sanitizeProviderArray(report.providers);
+  const byFamily = sanitizeByFamily(report.byFamily);
+  const warnings = sanitizeWarnings(report.warnings);
+  return {
+    ...report,
+    providers,
+    ...(byFamily !== undefined ? { byFamily } : {}),
+    warnings,
+  };
+}
 
 /**
  * Filter report warnings to those belonging to `allowedFamilies` plus unprefixed
@@ -68,20 +123,24 @@ function filterWarningsForFamilies(warnings, allowedFamilies, extraKnownFamilies
  * @returns {import("./engine.js").PiQuotaReport}
  */
 export function mergeReportIntoCache(existingReport, newReport) {
-  if (!existingReport || !existingReport.byFamily) return newReport;
-  const mergedByFamily = { ...existingReport.byFamily, ...newReport.byFamily };
-  const existingFamilies = Object.keys(existingReport.byFamily);
-  const newFamilies = Object.keys(newReport.byFamily || {});
+  const cleanNew = sanitizeCachedReportShape(newReport);
+  if (!existingReport || !asRecord(existingReport.byFamily)) return cleanNew;
+  const cleanExisting = sanitizeCachedReportShape(existingReport);
+  const existingByFamily = cleanExisting.byFamily ?? {};
+  const newByFamily = cleanNew.byFamily ?? {};
+  const mergedByFamily = { ...existingByFamily, ...newByFamily };
+  const existingFamilies = Object.keys(existingByFamily);
+  const newFamilies = Object.keys(newByFamily);
   const allFamilies = Array.from(new Set([...existingFamilies, ...newFamilies]));
   const providers = allFamilies.flatMap((family) => mergedByFamily[family] || []);
 
-  const keptExistingWarnings = (existingReport.warnings || []).filter((w) => {
-    const family = String(w).split(":")[0];
+  const keptExistingWarnings = cleanExisting.warnings.filter((w) => {
+    const family = w.split(":")[0];
     return !newFamilies.includes(family);
   });
   const seenPatterns = new Set();
   const warnings = [];
-  for (const w of [...(newReport.warnings || []), ...keptExistingWarnings]) {
+  for (const w of [...cleanNew.warnings, ...keptExistingWarnings]) {
     const pattern = w.replace(/\d+m ago/, "Xm ago").replace(/\d+s old/, "Xs old").replace(/\d+s\b/, "Xs");
     if (!seenPatterns.has(pattern)) {
       seenPatterns.add(pattern);
@@ -90,8 +149,8 @@ export function mergeReportIntoCache(existingReport, newReport) {
   }
 
   return {
-    ...existingReport,
-    ...newReport,
+    ...cleanExisting,
+    ...cleanNew,
     providers,
     byFamily: mergedByFamily,
     warnings,
@@ -104,9 +163,7 @@ export function mergeReportIntoCache(existingReport, newReport) {
  */
 export function resolveCachePath(options = {}) {
   if (options.path) return options.path;
-  const env = options.env ?? process.env;
-  const cacheHome = options.home ? join(options.home, ".cache") : (env.XDG_CACHE_HOME || join(homedir(), ".cache"));
-  return join(cacheHome, "pi-quota", "usage.json");
+  return join(resolveCacheDir(options), "usage.json");
 }
 
 /**
@@ -160,8 +217,9 @@ export function readCache(options = {}) {
   }
   if (!parsed || typeof parsed !== "object") return null;
   const envelope = /** @type {{ report?: import("./engine.js").PiQuotaReport, savedAt?: unknown, partial?: unknown, excludedFamilies?: unknown, familySavedAt?: unknown }} */ (parsed);
-  const report = envelope.report;
-  if (!report || !Array.isArray(report.providers)) return null;
+  const rawReport = envelope.report;
+  if (!rawReport || !asRecord(rawReport) || !Array.isArray(rawReport.providers)) return null;
+  const report = sanitizeCachedReportShape(rawReport);
 
   const savedAt = typeof envelope.savedAt === "number" ? envelope.savedAt : null;
   if (savedAt === null) return null;
@@ -376,7 +434,7 @@ export function writeCache(report, options = {}) {
 export function clearCache(options = {}) {
   const path = options.path ?? resolveCachePath(options);
   try {
-    rmSync(path, { force: true });
+    unlinkSync(path);
     return { removed: true, path };
   } catch {
     return { removed: false, path };
@@ -417,30 +475,99 @@ export function resolveFetchLockPath(options = {}) {
 }
 
 /**
- * Read the age of an existing lockfile in milliseconds, returning `null` if it
+ * Read the age and owner PID of an existing lockfile, returning `null` if it
  * no longer exists.
  *
  * @param {string} lockPath
- * @returns {number | null}
+ * @returns {{ ageMs: number, pid: number | null } | null}
  */
-function readLockAgeMs(lockPath) {
+function readLockInfo(lockPath) {
   const now = Date.now();
+  let pid = null;
   try {
     const raw = readFileSync(lockPath, { encoding: "utf-8", flag: "r" });
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)) {
-      return now - parsed.createdAt;
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+        pid = parsed.pid;
+      }
+      if (typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)) {
+        return { ageMs: now - parsed.createdAt, pid };
+      }
     }
   } catch (error) {
     if (/** @type {{ code?: string }} */ (error)?.code === "ENOENT") return null;
   }
   try {
     const stat = statSync(lockPath);
-    return now - stat.mtimeMs;
+    return { ageMs: now - stat.mtimeMs, pid };
   } catch (error) {
     if (/** @type {{ code?: string }} */ (error)?.code === "ENOENT") return null;
-    return 0;
+    return { ageMs: 0, pid };
   }
+}
+
+/**
+ * True when `pid` belongs to another process that no longer exists (`ESRCH`).
+ *
+ * @param {number | null} pid
+ * @returns {boolean}
+ */
+function isDeadLockPid(pid) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return /** @type {{ code?: string }} */ (error)?.code === "ESRCH";
+  }
+}
+
+/**
+ * @param {{ ageMs: number, pid: number | null }} info
+ * @param {number} lockStaleMs
+ * @returns {boolean}
+ */
+function isLockStale(info, lockStaleMs) {
+  return info.ageMs >= lockStaleMs || isDeadLockPid(info.pid);
+}
+
+/** @type {Set<{ acquired: boolean, lockPath: string, nonce: string }>} */
+const activeFetchLocks = new Set();
+let fetchLockExitAttached = false;
+
+function releaseAllActiveFetchLocks() {
+  for (const lock of [...activeFetchLocks]) {
+    releaseFetchLock(lock);
+  }
+  activeFetchLocks.clear();
+  detachFetchLockExitHandler();
+}
+
+function attachFetchLockExitHandler() {
+  if (fetchLockExitAttached || typeof process === "undefined" || typeof process.once !== "function") return;
+  fetchLockExitAttached = true;
+  process.once("exit", releaseAllActiveFetchLocks);
+}
+
+function detachFetchLockExitHandler() {
+  if (!fetchLockExitAttached || typeof process === "undefined" || typeof process.off !== "function") return;
+  fetchLockExitAttached = false;
+  process.off("exit", releaseAllActiveFetchLocks);
+}
+
+/**
+ * @param {string} lockPath
+ * @param {string} nonce
+ * @returns {{ acquired: true, lockPath: string, nonce: string }}
+ */
+function registerAcquiredLock(lockPath, nonce) {
+  const lock = { acquired: /** @type {const} */ (true), lockPath, nonce };
+  activeFetchLocks.add(lock);
+  attachFetchLockExitHandler();
+  return lock;
 }
 
 /**
@@ -468,7 +595,7 @@ function createLockFile(lockPath, nonce) {
 }
 
 /**
- * Try to acquire the single-flight fetch lock, evicting a stale lock once.
+ * Try to acquire the single-flight fetch lock, evicting a stale or dead-PID lock once.
  *
  * @param {string} lockPath
  * @param {number} lockStaleMs
@@ -478,18 +605,18 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
   const nonce = randomBytes(8).toString("hex");
   try {
     createLockFile(lockPath, nonce);
-    return { acquired: true, lockPath, nonce };
+    return registerAcquiredLock(lockPath, nonce);
   } catch (error) {
     if (/** @type {{ code?: string }} */ (error)?.code !== "EEXIST") {
       return { acquired: false };
     }
   }
 
-  const ageMs = readLockAgeMs(lockPath);
-  if (ageMs === null) {
+  const info = readLockInfo(lockPath);
+  if (info === null) {
     try {
       createLockFile(lockPath, nonce);
-      return { acquired: true, lockPath, nonce };
+      return registerAcquiredLock(lockPath, nonce);
     } catch (error) {
       if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
         return { acquired: false, busy: true };
@@ -498,7 +625,7 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
     }
   }
 
-  if (ageMs < lockStaleMs) {
+  if (!isLockStale(info, lockStaleMs)) {
     return { acquired: false, busy: true };
   }
 
@@ -508,22 +635,23 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
   const evictPath = `${lockPath}.evict`;
   const evictNonce = randomBytes(8).toString("hex");
   const evictStaleMs = Math.min(5_000, Math.max(50, lockStaleMs));
-  let evictAcquired = false;
+  /** @type {{ acquired: true, lockPath: string, nonce: string } | null} */
+  let evictLock = null;
   try {
     createLockFile(evictPath, evictNonce);
-    evictAcquired = true;
+    evictLock = registerAcquiredLock(evictPath, evictNonce);
   } catch (error) {
     if (/** @type {{ code?: string }} */ (error)?.code !== "EEXIST") {
       return { acquired: false };
     }
-    const evictAgeMs = readLockAgeMs(evictPath);
-    if (evictAgeMs !== null && evictAgeMs >= evictStaleMs) {
+    const evictInfo = readLockInfo(evictPath);
+    if (evictInfo !== null && isLockStale(evictInfo, evictStaleMs)) {
       try {
         rmSync(evictPath, { force: true });
       } catch {}
       try {
         createLockFile(evictPath, evictNonce);
-        evictAcquired = true;
+        evictLock = registerAcquiredLock(evictPath, evictNonce);
       } catch (retryError) {
         if (/** @type {{ code?: string }} */ (retryError)?.code === "EEXIST") {
           return { acquired: false, busy: true };
@@ -536,18 +664,18 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
   }
 
   try {
-    const currentAgeMs = readLockAgeMs(lockPath);
-    if (currentAgeMs !== null && currentAgeMs < lockStaleMs) {
+    const currentInfo = readLockInfo(lockPath);
+    if (currentInfo !== null && !isLockStale(currentInfo, lockStaleMs)) {
       return { acquired: false, busy: true };
     }
-    if (currentAgeMs !== null) {
+    if (currentInfo !== null) {
       try {
         rmSync(lockPath, { force: true });
       } catch {}
     }
     try {
       createLockFile(lockPath, nonce);
-      return { acquired: true, lockPath, nonce };
+      return registerAcquiredLock(lockPath, nonce);
     } catch (error) {
       if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
         return { acquired: false, busy: true };
@@ -555,8 +683,8 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
       return { acquired: false };
     }
   } finally {
-    if (evictAcquired) {
-      releaseFetchLock({ acquired: true, lockPath: evictPath, nonce: evictNonce });
+    if (evictLock) {
+      releaseFetchLock(evictLock);
     }
   }
 }
@@ -568,6 +696,8 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
  */
 function releaseFetchLock(lock) {
   if (!lock?.acquired || !lock.lockPath || !lock.nonce) return;
+  activeFetchLocks.delete(/** @type {{ acquired: boolean, lockPath: string, nonce: string }} */ (lock));
+  if (activeFetchLocks.size === 0) detachFetchLockExitHandler();
   try {
     const raw = readFileSync(lock.lockPath, { encoding: "utf-8", flag: "r" });
     const parsed = JSON.parse(raw);
@@ -577,6 +707,18 @@ function releaseFetchLock(lock) {
   } catch {
     // Already removed or unreadable; never unlink blindly.
   }
+}
+
+/**
+ * True when every configured (non-`notConfigured`) provider in `report` failed
+ * with a transient network/5xx error (and none are rate-limited/throttled).
+ *
+ * @param {import("./engine.js").PiQuotaReport | null | undefined} report
+ * @returns {boolean}
+ */
+function isAllTransientFailureReport(report) {
+  const active = sanitizeProviderArray(report?.providers).filter((p) => p.notConfigured !== true);
+  return active.length > 0 && active.every((p) => p.ok !== true && errorKind(p.error) === "transient");
 }
 
 /**
@@ -756,6 +898,12 @@ export async function withCache(options, loader) {
   try {
     const report = await loader();
     const writeNow = options.now ?? Date.now();
+    const effectiveTtlMs =
+      typeof options.ttlMs === "number" && Number.isFinite(options.ttlMs) ? options.ttlMs : DEFAULT_TTL_MS;
+    const cacheWriteNow =
+      isAllTransientFailureReport(report) && effectiveTtlMs > TRANSIENT_ONLY_TTL_MS
+        ? writeNow - (effectiveTtlMs - TRANSIENT_ONLY_TTL_MS)
+        : writeNow;
     const shouldMerge = isPartial || hasExclusions || Boolean(options.merge);
     const isWritePartial = isPartial || Boolean(options.partial);
     const freshExisting = shouldMerge
@@ -763,7 +911,7 @@ export async function withCache(options, loader) {
       : null;
     writeCache(report, {
       ...options,
-      now: writeNow,
+      now: cacheWriteNow,
       merge: shouldMerge,
       partial: isWritePartial,
       excludedFamilies: hasExclusions ? excludeSet : undefined,

@@ -405,3 +405,33 @@ test("JD3-I06: backward resetsAt shift never re-fires a duplicate threshold aler
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("notifyReport persists notify-state.json before async dispatch and formats resetsInSec <= 0 as resetting now", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-notify-order-"));
+  const statePath = join(dir, "notify-state.json");
+  let persistedBeforeDispatch = false;
+  let concurrentEvents = -1;
+  try {
+    const report = makeReport(85, { resetsInSec: 0 });
+    const result = await notifyReport(report, {
+      statePath,
+      now: NOW,
+      dispatch: async () => {
+        persistedBeforeDispatch = existsSync(statePath);
+        const concurrent = await notifyReport(report, {
+          statePath,
+          now: NOW + 1_000,
+          dispatch: () => {},
+        });
+        concurrentEvents = concurrent.events.length;
+      },
+    });
+    assert.equal(result.events.length, 1);
+    assert.equal(persistedBeforeDispatch, true, "notify-state.json must be written before awaiting async dispatch");
+    assert.equal(concurrentEvents, 0, "concurrent caller during dispatch must not emit duplicate alert");
+    assert.match(result.events[0].body, /resetting now/);
+    assert.doesNotMatch(result.events[0].body, /resets in now/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -282,6 +282,18 @@ export function recommendProvider(report, options = {}) {
       continue;
     }
 
+    // Disqualify any provider with an exhausted non-auxiliary window (e.g.
+    // weekly = 0% left), since it cannot serve requests even if 5h has headroom.
+    const hasExhaustedPrimaryWindow = windows.some((win) => {
+      if (!win || typeof win !== "object" || isAuxiliaryWindow(win)) return false;
+      const winRem = remainingPercentOf(win);
+      const winUsed = usedPercentOf(win);
+      return (winRem !== null && winRem <= 0) || (winUsed !== null && winUsed >= 100);
+    });
+    if (hasExhaustedPrimaryWindow) {
+      continue;
+    }
+
     let score;
     if (remainingPercent !== null) {
       score = remainingPercent;

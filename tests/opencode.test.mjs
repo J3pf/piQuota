@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createCipheriv, createHash, pbkdf2Sync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,8 +13,9 @@ import test from "node:test";
 
 import { findWorkspaceIds, htmlToText, parseGoDashboard, parseGoMeters, parsePercent, parseResetSeconds } from "../src/opencode/dashboard.js";
 import { decryptLinuxChromiumCookie, discoverCookieStores, findCookie, findCookiesInStore, findCookiesInStoreAsync, firefoxRoots, parseFirefoxProfiles, readFirefoxCookies } from "../src/browser/cookies.js";
+import { copySqliteDb, sweepStaleTempDirs } from "../src/browser/sqlite-util.js";
 import { extractWorkspaceIds, findRecentWorkspaceIds, findRecentWorkspaceIdsAsync, pathOnly, readVisitedUrls } from "../src/browser/history.js";
-import { configPaths, discoverWorkspaceId, fetchGoStatusApi, readGoPlan, resolveCookie, resolveCookieAsync, toCookieHeader, writeSecretFile } from "../src/opencode/session.js";
+import { configPaths, discoverWorkspaceId, fetchGoStatusApi, readGoPlan, resolveCookie, resolveCookieAsync, resolveWorkspaceIdFromConfig, toCookieHeader, writeSecretFile } from "../src/opencode/session.js";
 import { authOpenCode } from "../src/cli/commands/auth.js";
 import { fetchQuota as fetchOpenCodeGo } from "../src/providers/opencode-go.js";
 import { isThrottled } from "../src/providers/backoff.js";
@@ -503,7 +504,8 @@ test("config paths keep the pi-quota folder under XDG_CONFIG_HOME", () => {
   const paths = configPaths({ home, env: { XDG_CONFIG_HOME: config } });
 
   assert.equal(paths.path, join(config, "pi-quota", "opencode-cookie"));
-  assert.equal(paths.workspacePath, join(config, "pi-quota", "opencode-workspace"));
+  assert.equal(paths.workspacePath, join(home, ".local", "state", "pi-quota", "opencode-workspace"));
+  assert.equal(paths.legacyWorkspacePath, join(config, "pi-quota", "opencode-workspace"));
 
   const written = writeSecretFile(paths.path, "cookie-under-xdg");
   assert.equal(written.ok, true);
@@ -1393,5 +1395,102 @@ test("JD2-003: fetchGoStatusApi treats per-org 403 as org-scoped while short-cir
     assert.equal(calls[0], "https://opencode.ai/console/api/go/status");
   } finally {
     rmSync(homeC, { recursive: true, force: true });
+  }
+});
+
+test("copySqliteDb signal handler cleans up temp dir without calling process.exit when another listener owns SIGINT", () => {
+  const srcDir = mkdtempSync(join(tmpdir(), "pi-quota-sqlite-sig-"));
+  const srcDb = join(srcDir, "test.sqlite");
+  writeFileSync(srcDb, "sqlite-bytes");
+  const origExit = process.exit;
+  let exitCalled = false;
+  let hostHandlerCalled = false;
+  const hostHandler = () => {
+    hostHandlerCalled = true;
+  };
+  let copy = null;
+  try {
+    // @ts-ignore test spy for process.exit
+    process.exit = () => {
+      exitCalled = true;
+    };
+    process.on("SIGINT", hostHandler);
+    copy = copySqliteDb(srcDb, { prefix: "pi-quota-sigtest-", filename: "cookies.sqlite" });
+    assert.equal(existsSync(copy.dir), true);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(copy.db).mode & 0o777, 0o600, "copied SQLite DB must be chmod 0600");
+    }
+
+    process.emit("SIGINT");
+    assert.equal(hostHandlerCalled, true, "host SIGINT listener must still receive the signal");
+    assert.equal(exitCalled, false, "SQLite cleanup must never call process.exit when another listener owns SIGINT");
+    assert.equal(existsSync(copy.dir), false, "temp dir must still be cleaned up on SIGINT");
+  } finally {
+    process.off("SIGINT", hostHandler);
+    process.exit = origExit;
+    copy?.cleanup();
+    rmSync(srcDir, { recursive: true, force: true });
+  }
+});
+
+test("sweepStaleTempDirs skips symlinks and removes only stale real directories owned by current user", () => {
+  const baseDir = mkdtempSync(join(tmpdir(), "pi-quota-sweep-base-"));
+  const targetDir = mkdtempSync(join(tmpdir(), "pi-quota-sweep-target-"));
+  try {
+    const staleRealDir = join(baseDir, "pi-quota-sweep-real-old");
+    const freshRealDir = join(baseDir, "pi-quota-sweep-real-fresh");
+    const symlinkDir = join(baseDir, "pi-quota-sweep-symlink");
+    mkdirSync(staleRealDir);
+    mkdirSync(freshRealDir);
+    symlinkSync(targetDir, symlinkDir);
+
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    utimesSync(staleRealDir, oldTime, oldTime);
+    utimesSync(targetDir, oldTime, oldTime);
+
+    sweepStaleTempDirs("pi-quota-sweep-", { baseDir, maxAgeMs: 60 * 60 * 1000 });
+
+    assert.equal(existsSync(staleRealDir), false, "stale owned directory must be removed");
+    assert.equal(existsSync(freshRealDir), true, "fresh directory must be kept");
+    assert.equal(existsSync(symlinkDir), true, "symlink matching prefix must never be followed or removed");
+    assert.equal(existsSync(targetDir), true, "symlink target must remain intact");
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(targetDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveWorkspaceIdFromConfig falls back read-only to legacy config path and readGoPlan bounds HTML size to 2 MiB", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-ws-fallback-"));
+  try {
+    const paths = configPaths({ home, env: {} });
+    writeSecretFile(paths.legacyWorkspacePath, "wrk_legacy_123");
+    assert.equal(existsSync(paths.workspacePath), false);
+    assert.equal(resolveWorkspaceIdFromConfig({ home, env: {} }), "wrk_legacy_123");
+    assert.equal(existsSync(paths.workspacePath), false, "fallback read must stay strictly read-only");
+
+    // New state path wins once present.
+    writeSecretFile(paths.workspacePath, "wrk_state_456");
+    assert.equal(resolveWorkspaceIdFromConfig({ home, env: {} }), "wrk_state_456");
+
+    // Oversized HTML page (> 2 MiB) is rejected without unbounded buffering.
+    const oversized = await readGoPlan({
+      home,
+      env: {},
+      cookie: "auth=session-token",
+      workspaceId: "wrk_state_456",
+      now: NOW,
+      fetchFn: async (url) => {
+        const href = String(url);
+        if (href.includes("/console/api/")) {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("x".repeat(2 * 1024 * 1024 + 1024), { status: 200 });
+      },
+    });
+    assert.equal(oversized.ok, false);
+    assert.match(oversized.error ?? "", /exceeded size limit/i);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

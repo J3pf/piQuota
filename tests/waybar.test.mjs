@@ -213,3 +213,30 @@ test("renderWaybarJson includes window sparklines and provider resetCredits in P
   assert.match(payload.tooltip, /5h window: .* 40% ▁▂▃▄ · reset in 2h 0m/);
   assert.match(payload.tooltip, /<b>Claude \(Pi\)<\/b> · max · 1 reset credit(?!s)/);
 });
+
+test("renderWaybarJson formats resetsInSec <= 0 as resetting now instead of reset in now", () => {
+  const payload = renderWaybarJson([
+    {
+      family: "claude",
+      label: "Claude (Pi)",
+      plan: "pro",
+      primaryWindowId: "5h",
+      ok: true,
+      provenance: "live-api",
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 100,
+          remainingPercent: 0,
+          resetsInSec: 0,
+          pace: null,
+          note: null,
+        },
+      ],
+    },
+  ]);
+
+  assert.match(payload.tooltip, /5h window: .* 100% · resetting now/);
+  assert.doesNotMatch(payload.tooltip, /reset in now/);
+});

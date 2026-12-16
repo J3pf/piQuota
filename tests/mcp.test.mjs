@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -744,6 +744,133 @@ test("mcp: JD4-I02 noHistory skips creating or mutating history.json on fresh MC
     });
     assert.equal(resWithHist?.result?.isError, false);
     assert.equal(existsSync(historyPath), true, "default MCP load without noHistory must record history.json");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mcp: terminates cleanly on premature output close and premature input close", async () => {
+  const inputA = new PassThrough();
+  const outputA = new PassThrough();
+  const runA = runMcpServer({
+    input: inputA,
+    output: outputA,
+    handleSignals: false,
+    loadQuota: async () => makeSampleReport(),
+  });
+  outputA.destroy();
+  const codeA = await runA;
+  assert.equal(codeA, 0, "output close must resolve runMcpServer without hanging");
+  assert.equal(inputA.isPaused(), true, "cleanup must pause input stream");
+
+  const inputB = new PassThrough();
+  const outputB = new PassThrough();
+  const runB = runMcpServer({
+    input: inputB,
+    output: outputB,
+    handleSignals: false,
+    loadQuota: async () => makeSampleReport(),
+  });
+  inputB.destroy();
+  const codeB = await runB;
+  assert.equal(codeB, 0, "premature input close without end must resolve runMcpServer");
+});
+
+test("mcp: get_quota({ force: true }) preserves bypassBackoff: false and warm-cache checkIncidents enriches transient failures", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-quota-mcp-s2-"));
+  const home = join(root, "home");
+  const nowMs = Date.parse("2026-12-16T22:00:00.000Z");
+  try {
+    /** @type {Array<{ force?: boolean, bypassBackoff?: boolean }>} */
+    const collectCalls = [];
+    const transientReport = {
+      generatedAt: new Date(nowMs).toISOString(),
+      warnings: [],
+      providers: [
+        {
+          family: "claude",
+          label: "Claude (Pi)",
+          account: "acct",
+          plan: "pro",
+          ok: false,
+          notConfigured: false,
+          error: "Claude usage request failed: HTTP 503",
+          windows: [],
+          updatedAt: new Date(nowMs).toISOString(),
+          source: "test",
+          expiresInMin: 60,
+        },
+      ],
+      byFamily: {},
+    };
+    transientReport.byFamily = { claude: [transientReport.providers[0]] };
+
+    let incidentChecks = 0;
+    const fetchFn = async (url) => {
+      if (String(url).includes("status.anthropic.com")) {
+        incidentChecks += 1;
+        return new Response(
+          JSON.stringify({ status: { indicator: "major", description: "Elevated API errors" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const handler = createMcpHandler({
+      home,
+      env: {},
+      nowFn: () => nowMs,
+      noHistory: true,
+      fetchFn,
+      collectFn: async (opts) => {
+        collectCalls.push({ force: opts.force, bypassBackoff: opts.bypassBackoff });
+        return transientReport;
+      },
+    });
+
+    // 1. force: true refreshes cache while keeping bypassBackoff: false.
+    const forced = await handler({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: ["claude"], force: true } },
+    });
+    assert.equal(forced?.result?.isError, false);
+    assert.equal(collectCalls.length, 1);
+    assert.equal(collectCalls[0].force, true);
+    assert.equal(collectCalls[0].bypassBackoff, false, "MCP force refresh must never clear active 429 backoff");
+    assert.equal(incidentChecks, 0);
+
+    // 2. Warm cache hit with checkIncidents: true enriches cached transient failure without re-collecting.
+    const warmWithIncidents = await handler({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: ["claude"], checkIncidents: true } },
+    });
+    assert.equal(warmWithIncidents?.result?.isError, false);
+    assert.equal(collectCalls.length, 1, "warm cache hit must not re-invoke collectFn");
+    assert.equal(incidentChecks, 1, "warm cache hit with checkIncidents: true must enrich transient providerIncident");
+    assert.deepEqual(warmWithIncidents?.result?.structuredContent?.providers?.[0]?.providerIncident, {
+      indicator: "major",
+      description: "Elevated API errors",
+    });
+
+    // 3. explain_diagnostics passes allowBrowser: false so offline diagnostics never touch browser stores.
+    const firefoxProfile = join(home, ".mozilla", "firefox", "abc.default");
+    mkdirSync(firefoxProfile, { recursive: true });
+    writeFileSync(join(home, ".mozilla", "firefox", "profiles.ini"), "[Profile0]\nPath=abc.default\nIsRelative=1\nDefault=1\n");
+    writeFileSync(join(firefoxProfile, "cookies.sqlite"), "not-a-real-db");
+
+    const diag = await handler({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "explain_diagnostics", arguments: { families: ["opencode-go"] } },
+    });
+    assert.equal(diag?.result?.isError, false);
+    assert.equal(diag?.result?.structuredContent?.openCode?.cookie?.detail, "browser lookup disabled");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

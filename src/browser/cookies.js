@@ -14,45 +14,24 @@
 
 import { execFileSync } from "node:child_process";
 import { createDecipheriv, createHash, pbkdf2Sync } from "node:crypto";
-import { createRequire } from "node:module";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { copyFile, mkdtemp } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { runCommandAsync } from "../exec.js";
+import {
+  copySqliteDb,
+  copySqliteDbAsync,
+  isSqliteAvailable,
+  loadDatabaseSync,
+  openSqliteReadOnly,
+} from "./sqlite-util.js";
 
-const require = createRequire(import.meta.url);
-let cachedDatabaseSync;
-
-/**
- * Lazily load `DatabaseSync` from `node:sqlite` so Node 20.x can import this
- * module without throwing `ERR_UNKNOWN_BUILTIN_MODULE`.
- *
- * @returns {typeof import("node:sqlite").DatabaseSync | null}
- */
-function loadDatabaseSync() {
-  if (cachedDatabaseSync !== undefined) return cachedDatabaseSync;
-  try {
-    cachedDatabaseSync = require("node:sqlite").DatabaseSync ?? null;
-  } catch {
-    cachedDatabaseSync = null;
-  }
-  return cachedDatabaseSync;
-}
-
-/**
- * Whether `node:sqlite` is available in the current Node.js runtime.
- *
- * @returns {boolean}
- */
-export function isSqliteAvailable() {
-  return loadDatabaseSync() !== null;
-}
+export { isSqliteAvailable };
 
 const WINDOWS_USERS_ROOT = "/mnt/c/Users";
-const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
-let sweptStaleCookieDirs = false;
+const COOKIE_TEMP_PREFIX = "pi-quota-cookies-";
+const COOKIE_TEMP_FILENAME = "cookies.sqlite";
 
 /**
  * @typedef {Object} CookieStore
@@ -69,7 +48,7 @@ let sweptStaleCookieDirs = false;
  * Firefox roots: ~/.mozilla/firefox, plus native Windows %APPDATA% profiles,
  * plus every Windows profile reachable from WSL.
  *
- * @param {{ home?: string, appData?: string, usersRoot?: string, platform?: string }} [options]
+ * @param {{ home?: string, appData?: string, usersRoot?: string, platform?: string, env?: Record<string, string | undefined> }} [options]
  * @returns {string[]}
  */
 export function firefoxRoots(options = {}) {
@@ -174,7 +153,7 @@ export function parseFirefoxProfiles(root) {
 /**
  * Every readable cookie store, most readable first.
  *
- * @param {{ home?: string, usersRoot?: string, platform?: string, env?: Record<string, string | undefined>, secretTool?: (args: string[]) => string | null, sqliteAvailable?: boolean }} [options]
+ * @param {{ home?: string, usersRoot?: string, platform?: string, env?: Record<string, string | undefined>, secretTool?: (args: string[]) => string | null, sqliteAvailable?: boolean, inspectReadability?: boolean }} [options]
  * @returns {CookieStore[]}
  */
 export function discoverCookieStores(options = {}) {
@@ -235,7 +214,7 @@ const LINUX_CHROMIUM_BROWSERS = [
 ];
 
 /**
- * @param {{ home?: string, env?: Record<string, string | undefined>, secretTool?: (args: string[]) => string | null }} [options]
+ * @param {{ home?: string, env?: Record<string, string | undefined>, secretTool?: (args: string[]) => string | null, sqliteAvailable?: boolean, inspectReadability?: boolean }} [options]
  * @returns {CookieStore[]}
  */
 function linuxChromiumStores(options = {}) {
@@ -632,11 +611,7 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
   let status;
   try {
     copy = withCopy(dbPath);
-    try {
-      database = new DatabaseSync(copy.db, { readOnly: true });
-    } catch {
-      database = new DatabaseSync(copy.db);
-    }
+    database = openSqliteReadOnly(DatabaseSync, copy.db);
     const rows = database.prepare(
       "select encrypted_value from cookies where encrypted_value is not null and length(encrypted_value) > 0 limit 1",
     ).all();
@@ -661,65 +636,6 @@ function chromiumStoreReadability(dbPath, app, options = {}) {
   return status;
 }
 
-const activeCookieCleanups = new Set();
-let signalHandlersAttached = false;
-
-function runCookieCleanups() {
-  for (const fn of [...activeCookieCleanups]) {
-    try { fn(); } catch {}
-  }
-  activeCookieCleanups.clear();
-  detachSignalHandlers();
-}
-
-function onCookieSigInt() {
-  runCookieCleanups();
-  process.exit(130);
-}
-
-function onCookieSigTerm() {
-  runCookieCleanups();
-  process.exit(143);
-}
-
-function attachSignalHandlers() {
-  if (signalHandlersAttached || typeof process === "undefined" || typeof process.on !== "function") return;
-  signalHandlersAttached = true;
-  process.once("exit", runCookieCleanups);
-  process.once("SIGINT", onCookieSigInt);
-  process.once("SIGTERM", onCookieSigTerm);
-}
-
-function detachSignalHandlers() {
-  if (!signalHandlersAttached || typeof process === "undefined" || typeof process.off !== "function") return;
-  signalHandlersAttached = false;
-  process.off("exit", runCookieCleanups);
-  process.off("SIGINT", onCookieSigInt);
-  process.off("SIGTERM", onCookieSigTerm);
-}
-
-function sweepStaleCookieTempDirs() {
-  if (sweptStaleCookieDirs) return;
-  sweptStaleCookieDirs = true;
-  try {
-    const cutoff = Date.now() - STALE_TEMP_AGE_MS;
-    const base = tmpdir();
-    for (const entry of readdirSync(base, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith("pi-quota-cookies-")) continue;
-      const fullPath = join(base, entry.name);
-      try {
-        if (statSync(fullPath).mtimeMs < cutoff) {
-          rmSync(fullPath, { recursive: true, force: true });
-        }
-      } catch {
-        // Best-effort stale cleanup.
-      }
-    }
-  } catch {
-    // Best-effort stale cleanup.
-  }
-}
-
 /**
  * Copy a SQLite database (with its journal) to a private temp dir so the
  * browser's own file is never opened or locked by us.
@@ -728,44 +644,7 @@ function sweepStaleCookieTempDirs() {
  * @returns {{ dir: string, db: string, cleanup: () => void }}
  */
 function withCopy(dbPath) {
-  sweepStaleCookieTempDirs();
-  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cookies-"));
-  const target = join(dir, "cookies.sqlite");
-  const cleanupFn = () => {
-    activeCookieCleanups.delete(cleanupFn);
-    if (activeCookieCleanups.size === 0) detachSignalHandlers();
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best effort.
-    }
-  };
-  activeCookieCleanups.add(cleanupFn);
-  attachSignalHandlers();
-
-  try {
-    copyFileSync(dbPath, target);
-  } catch (error) {
-    cleanupFn();
-    throw error;
-  }
-
-  for (const suffix of ["-wal", "-shm"]) {
-    const source = `${dbPath}${suffix}`;
-    if (existsSync(source)) {
-      try {
-        copyFileSync(source, `${target}${suffix}`);
-      } catch {
-        // A locked or vanished sidecar is not fatal: the main database copy is usually enough.
-      }
-    }
-  }
-
-  return {
-    dir,
-    db: target,
-    cleanup: cleanupFn,
-  };
+  return copySqliteDb(dbPath, { prefix: COOKIE_TEMP_PREFIX, filename: COOKIE_TEMP_FILENAME });
 }
 
 /**
@@ -775,43 +654,8 @@ function withCopy(dbPath) {
  * @param {string} dbPath
  * @returns {Promise<{ dir: string, db: string, cleanup: () => void }>}
  */
-async function withCopyAsync(dbPath) {
-  sweepStaleCookieTempDirs();
-  const dir = await mkdtemp(join(tmpdir(), "pi-quota-cookies-"));
-  const target = join(dir, "cookies.sqlite");
-  const cleanupFn = () => {
-    activeCookieCleanups.delete(cleanupFn);
-    if (activeCookieCleanups.size === 0) detachSignalHandlers();
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best effort.
-    }
-  };
-  activeCookieCleanups.add(cleanupFn);
-  attachSignalHandlers();
-
-  try {
-    await copyFile(dbPath, target);
-  } catch (error) {
-    cleanupFn();
-    throw error;
-  }
-
-  for (const suffix of ["-wal", "-shm"]) {
-    const source = `${dbPath}${suffix}`;
-    try {
-      await copyFile(source, `${target}${suffix}`);
-    } catch {
-      // Missing, locked or vanished sidecar is not fatal.
-    }
-  }
-
-  return {
-    dir,
-    db: target,
-    cleanup: cleanupFn,
-  };
+function withCopyAsync(dbPath) {
+  return copySqliteDbAsync(dbPath, { prefix: COOKIE_TEMP_PREFIX, filename: COOKIE_TEMP_FILENAME });
 }
 
 /**
@@ -1006,11 +850,7 @@ export function readFirefoxCookies(dbPath, query) {
   let database;
   try {
     copy = withCopy(dbPath);
-    try {
-      database = new DatabaseSync(copy.db, { readOnly: true });
-    } catch {
-      database = new DatabaseSync(copy.db);
-    }
+    database = openSqliteReadOnly(DatabaseSync, copy.db);
     return queryFirefoxDatabase(database, query);
   } catch {
     return [];
@@ -1038,11 +878,7 @@ export async function readFirefoxCookiesAsync(dbPath, query) {
   let database;
   try {
     copy = await withCopyAsync(dbPath);
-    try {
-      database = new DatabaseSync(copy.db, { readOnly: true });
-    } catch {
-      database = new DatabaseSync(copy.db);
-    }
+    database = openSqliteReadOnly(DatabaseSync, copy.db);
     return queryFirefoxDatabase(database, query);
   } catch {
     return [];
@@ -1070,11 +906,7 @@ function readChromiumCookiesResult(dbPath, query) {
   let database;
   try {
     copy = withCopy(dbPath);
-    try {
-      database = new DatabaseSync(copy.db, { readOnly: true });
-    } catch {
-      database = new DatabaseSync(copy.db);
-    }
+    database = openSqliteReadOnly(DatabaseSync, copy.db);
     const { rows, metaVersion } = queryChromiumDatabase(database, query);
     return { ok: true, rows, metaVersion };
   } catch {
@@ -1099,11 +931,7 @@ async function readChromiumCookiesResultAsync(dbPath, query) {
   let database;
   try {
     copy = await withCopyAsync(dbPath);
-    try {
-      database = new DatabaseSync(copy.db, { readOnly: true });
-    } catch {
-      database = new DatabaseSync(copy.db);
-    }
+    database = openSqliteReadOnly(DatabaseSync, copy.db);
     const { rows, metaVersion } = queryChromiumDatabase(database, query);
     return { ok: true, rows, metaVersion };
   } catch {
@@ -1190,6 +1018,7 @@ export function findCookie(options) {
       continue;
     }
 
+    let resolvedV11Password;
     let sawLockedEncryptedRow = false;
     for (const row of result.rows) {
       if (row.value && row.value.length > 0) {
@@ -1197,17 +1026,25 @@ export function findCookie(options) {
         return { found: true, value: row.value, store, candidates: scanned, encryptedOnly: false };
       }
       if (row.encrypted_value?.length > 0) {
-        const value = decryptLinuxChromiumCookie(row.encrypted_value, {
+        const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
+        /** @type {{ app: string, host: string, metaVersion: number | null, password?: string | null, secretTool?: (args: string[]) => string | null }} */
+        const decryptOpts = {
           app: store.app ?? "chromium",
           host: row.host || options.host,
           metaVersion: result.metaVersion,
           secretTool: options.secretTool,
-        });
+        };
+        if (version === "v11") {
+          if (resolvedV11Password === undefined) {
+            resolvedV11Password = linuxChromiumPassword(store.app ?? "chromium", options);
+          }
+          decryptOpts.password = resolvedV11Password;
+        }
+        const value = decryptLinuxChromiumCookie(row.encrypted_value, decryptOpts);
         if (value) {
           scanned += 1;
           return { found: true, value, store, candidates: scanned, encryptedOnly: false };
         }
-        const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
         if (version !== "v10") sawLockedEncryptedRow = true;
       }
     }
@@ -1274,6 +1111,7 @@ export function findCookiesInStore(store, options) {
     return hits;
   }
 
+  let resolvedV11Password;
   let sawLockedEncryptedRow = false;
   for (const row of result.rows) {
     if (!targetNames.has(row.name) || hits[row.name]) continue;
@@ -1284,18 +1122,26 @@ export function findCookiesInStore(store, options) {
       continue;
     }
     if (row.encrypted_value?.length > 0) {
-      const value = decryptLinuxChromiumCookie(row.encrypted_value, {
+      const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
+      /** @type {{ app: string, host: string, metaVersion: number | null, password?: string | null, secretTool?: (args: string[]) => string | null }} */
+      const decryptOpts = {
         app: store.app ?? "chromium",
         host: row.host || options.host,
         metaVersion: result.metaVersion,
         secretTool: options.secretTool,
-      });
+      };
+      if (version === "v11") {
+        if (resolvedV11Password === undefined) {
+          resolvedV11Password = linuxChromiumPassword(store.app ?? "chromium", options);
+        }
+        decryptOpts.password = resolvedV11Password;
+      }
+      const value = decryptLinuxChromiumCookie(row.encrypted_value, decryptOpts);
       if (value) {
         hits[row.name] = value;
         if (Object.keys(hits).length === targetNames.size) break;
-      } else {
-        const version = Buffer.from(row.encrypted_value).subarray(0, 3).toString("ascii");
-        if (version !== "v10") sawLockedEncryptedRow = true;
+      } else if (version !== "v10") {
+        sawLockedEncryptedRow = true;
       }
     }
   }

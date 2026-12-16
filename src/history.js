@@ -9,14 +9,12 @@
  * Never throws on unreadable/corrupt history files or unwritable state dirs.
  */
 
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { writeFileAtomically } from "./fs-utils.js";
+import { resolveStateDir, writeFileAtomically } from "./fs-utils.js";
 import { redact } from "./http.js";
-import { clampPercent, finiteNumber } from "./model.js";
+import { buildGroupAccountSuffixes, clampPercent, finiteNumber } from "./model.js";
 
 const HISTORY_VERSION = 1;
 export const MAX_SAMPLES_PER_KEY = 48;
@@ -60,13 +58,7 @@ export function resolveHistoryPath(options = {}) {
   if (typeof options.historyPath === "string" && options.historyPath.trim() !== "") {
     return options.historyPath.trim();
   }
-  const env = options.env ?? process.env;
-  const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
-  const home = options.home ?? (env.HOME || homedir());
-  const stateBase =
-    explicitXdg ||
-    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(home, ".local", "state"));
-  return join(stateBase, "pi-quota", "history.json");
+  return join(resolveStateDir(options), "history.json");
 }
 
 /**
@@ -113,66 +105,6 @@ export function readHistory(options = {}) {
   } catch {
     return { version: HISTORY_VERSION, series: {} };
   }
-}
-
-/**
- * Compute deterministic, redaction-invariant account suffixes for multi-account
- * `(family, sourceKind)` groups across ALL non-`notConfigured` providers.
- *
- * Mirrors `src/notify.js:buildGroupAccountSuffixes` so raw e-mails are never
- * written to `history.json` and unsanitized/sanitized reports resolve identical
- * series keys.
- *
- * @param {import("./model.js").QuotaResult[]} providers
- * @returns {Map<number, string>}
- */
-function buildGroupAccountSuffixes(providers) {
-  /** @type {Map<string, Array<{ provider: import("./model.js").QuotaResult, providerIndex: number }>>} */
-  const groups = new Map();
-  for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
-    const provider = providers[providerIndex];
-    if (!provider || provider.notConfigured === true) continue;
-    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
-    let list = groups.get(groupKey);
-    if (!list) {
-      list = [];
-      groups.set(groupKey, list);
-    }
-    list.push({ provider, providerIndex });
-  }
-
-  /** @type {Map<number, string>} */
-  const suffixes = new Map();
-  for (const members of groups.values()) {
-    if (members.length <= 1) continue;
-    const identities = members.map(({ provider }) => {
-      const redactedAccount = typeof provider.account === "string" ? redact(provider.account).trim() : "";
-      const source = typeof provider.source === "string" ? provider.source : "";
-      const validAccount =
-        redactedAccount !== "" && redactedAccount !== "unknown" && redactedAccount !== "<email>";
-      return {
-        validAccount,
-        identity: `${redactedAccount}|${source}`,
-      };
-    });
-    const allValid = identities.every((item) => item.validAccount);
-    const allUnique = allValid && new Set(identities.map((item) => item.identity)).size === members.length;
-    if (allUnique) {
-      const hashes = identities.map((item) =>
-        createHash("sha256").update(item.identity).digest("hex").slice(0, 8),
-      );
-      if (new Set(hashes).size === members.length) {
-        for (let i = 0; i < members.length; i += 1) {
-          suffixes.set(members[i].providerIndex, hashes[i]);
-        }
-        continue;
-      }
-    }
-    for (let i = 0; i < members.length; i += 1) {
-      suffixes.set(members[i].providerIndex, `idx${i}`);
-    }
-  }
-  return suffixes;
 }
 
 /**

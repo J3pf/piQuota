@@ -219,7 +219,7 @@ test("recommendProvider: applies pace bonus/penalties, recent burn penalty, fres
   );
 });
 
-test("recommendProvider: applies weekly / non-auxiliary secondary depletion penalties while ignoring auxiliary windows", () => {
+test("recommendProvider: penalizes low weekly windows, disqualifies exhausted non-auxiliary windows, and ignores auxiliary sub-limits", () => {
   const report = {
     providers: [
       makeProvider({
@@ -238,6 +238,15 @@ test("recommendProvider: applies weekly / non-auxiliary secondary depletion pena
         windows: [
           { id: "5h", label: "5h", usedPercent: 10, remainingPercent: 90, resetsInSec: 3600 },
           { id: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0, resetsInSec: 86400 },
+        ],
+      }),
+      makeProvider({
+        family: "opencode-go",
+        label: "OpenCode Healthy 45%",
+        primaryWindowId: "5h",
+        windows: [
+          { id: "5h", label: "5h", usedPercent: 55, remainingPercent: 45, resetsInSec: 3600 },
+          { id: "weekly", label: "Weekly", usedPercent: 40, remainingPercent: 60, resetsInSec: 86400 },
         ],
       }),
       makeProvider({
@@ -260,11 +269,11 @@ test("recommendProvider: applies weekly / non-auxiliary secondary depletion pena
   assert.equal(byFamily.claude.score, 65);
   assert.match(byFamily.claude.reason, /weekly low \(12%\)/);
 
-  // 90 - 40 = 50
-  assert.equal(byFamily.codex.score, 50);
-  assert.match(byFamily.codex.reason, /weekly depleted/);
+  // Weekly-exhausted provider cannot serve requests and is disqualified rather than outranking a healthy 45% provider.
+  assert.equal(byFamily.codex, undefined);
+  assert.equal(byFamily["opencode-go"].score, 45);
 
-  // Auxiliary sub-limits do not penalize main headroom
+  // Auxiliary sub-limits do not disqualify or penalize main headroom
   assert.equal(byFamily.antigravity.score, 90);
   assert.equal(rec.best?.family, "antigravity");
 });

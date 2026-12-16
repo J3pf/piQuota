@@ -7,13 +7,13 @@
  */
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { writeFileAtomically } from "./fs-utils.js";
+import { resolveCacheDir, writeFileAtomically } from "./fs-utils.js";
 import { redact } from "./http.js";
-import { computeWindowPace, sanitizeQuotaResultForExport } from "./model.js";
+import { asRecord, computeWindowPace, sanitizeQuotaResultForExport } from "./model.js";
 import { isAuthFailure } from "./providers/backoff.js";
+import { isRecoverableError } from "./providers/error-kind.js";
 
 /** Maximum age for a sticky / last-good snapshot before it is considered stale (4 hours). */
 export const DEFAULT_MAX_STICKY_AGE_MS = 4 * 60 * 60 * 1000;
@@ -43,23 +43,15 @@ function orderedProviders(report, byFamily) {
 }
 
 /**
- * Failures that are expected to clear on their own.
+ * Failures that are expected to clear on their own (`transient` or `throttle`),
+ * delegated to the canonical `error-kind.js` classifier so `sticky.js` and
+ * renderers never drift.
  *
- * `backing off` matters: that is the message this project's own backoff layer
- * emits, and leaving it out made the "keep the last good values" path decline to
- * act exactly while a provider was throttled — the one case it exists for.
- */
-const TRANSIENT =
-  /HTTP 5\d\d|429|rate limited|throttle|backing off|timed out|timeout|ECONNRESET|socket|network|fetch failed|ENOTFOUND|ETIMEDOUT|EPIPE|ECONNREFUSED|aborted|hang up/i;
-
-/**
- * @param {string | null} error
+ * @param {string | null | undefined} error
  * @returns {boolean}
  */
 export function isTransientError(error) {
-  if (!error) return false;
-  if (isAuthFailure(error)) return false;
-  return TRANSIENT.test(error);
+  return isRecoverableError(error);
 }
 
 /**
@@ -77,9 +69,7 @@ export function isTransientError(error) {
  */
 export function resolveLastGoodPath(options = {}) {
   if (options.path) return options.path;
-  const env = options.env ?? process.env;
-  const cacheHome = options.home ? join(options.home, ".cache") : (env.XDG_CACHE_HOME || join(homedir(), ".cache"));
-  return join(cacheHome, "pi-quota", "last-good.json");
+  return join(resolveCacheDir(options), "last-good.json");
 }
 
 /**
@@ -98,8 +88,8 @@ export function resolveLastGoodPath(options = {}) {
  */
 export function readLastGood(options = {}) {
   try {
-    const parsed = JSON.parse(readFileSync(resolveLastGoodPath(options), "utf-8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
+    const parsed = JSON.parse(readFileSync(resolveLastGoodPath(options), { encoding: "utf-8", flag: "r" }));
+    return asRecord(parsed) ? /** @type {Record<string, StoredFamilyState>} */ (parsed) : {};
   } catch {
     return {};
   }
@@ -114,33 +104,46 @@ function sanitizeLastGoodState(state) {
   const sanitized = {};
   /** @type {Map<import("./model.js").QuotaResult, import("./model.js").QuotaResult>} */
   const seen = new Map();
-  /** @param {import("./model.js").QuotaResult | undefined} item */
+  /** @param {unknown} item */
   const sanitizeOne = (item) => {
-    if (!item || typeof item !== "object") return item;
-    let cached = seen.get(item);
+    const obj = asRecord(item);
+    if (!obj) return null;
+    const typed = /** @type {import("./model.js").QuotaResult} */ (/** @type {unknown} */ (obj));
+    let cached = seen.get(typed);
     if (!cached) {
-      cached = sanitizeQuotaResultForExport(item);
-      seen.set(item, cached);
+      cached = sanitizeQuotaResultForExport(typed);
+      seen.set(typed, cached);
     }
     return cached;
   };
-  for (const [family, entry] of Object.entries(state)) {
-    if (!entry || typeof entry !== "object") continue;
+  for (const [family, rawEntry] of Object.entries(state)) {
+    const entry = asRecord(rawEntry);
+    if (!entry) continue;
     const nextResults = Array.isArray(entry.results)
-      ? entry.results.map((item) => sanitizeOne(item))
+      ? entry.results
+          .map((item) => sanitizeOne(item))
+          .filter(/** @returns {r is import("./model.js").QuotaResult} */ (r) => r !== null)
       : undefined;
-    const nextResult = entry.result ? sanitizeOne(entry.result) : nextResults?.[0];
     const nextEntries = Array.isArray(entry.entries)
-      ? entry.entries.map((item) => ({
-          result: sanitizeOne(item.result),
-          savedAt: item.savedAt,
-        }))
+      ? entry.entries
+          .map((rawItem) => {
+            const item = asRecord(rawItem);
+            if (!item) return null;
+            const cleanResult = sanitizeOne(item.result);
+            if (!cleanResult) return null;
+            const savedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? item.savedAt : 0;
+            return { result: cleanResult, savedAt };
+          })
+          .filter(/** @returns {e is StoredAccountEntry} */ (e) => e !== null)
       : undefined;
+    const nextResult = sanitizeOne(entry.result) ?? nextResults?.[0] ?? nextEntries?.[0]?.result ?? null;
+    if (!nextResult) continue;
+    const savedAt = typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt) ? entry.savedAt : 0;
     sanitized[family] = {
-      ...(nextResults ? { results: nextResults } : {}),
+      ...(nextResults && nextResults.length > 0 ? { results: nextResults } : {}),
       result: nextResult,
-      savedAt: entry.savedAt,
-      ...(nextEntries ? { entries: nextEntries } : {}),
+      savedAt,
+      ...(nextEntries && nextEntries.length > 0 ? { entries: nextEntries } : {}),
     };
   }
   return sanitized;
@@ -171,15 +174,35 @@ function writeLastGood(state, options = {}) {
  * @returns {StoredAccountEntry[]}
  */
 function storedEntriesFor(stored) {
-  if (!stored || typeof stored !== "object") return [];
-  if (Array.isArray(stored.entries)) {
-    return stored.entries.filter((entry) => entry && typeof entry === "object" && entry.result);
+  const rec = asRecord(stored);
+  if (!rec) return [];
+  const defaultSavedAt = typeof rec.savedAt === "number" && Number.isFinite(rec.savedAt) ? rec.savedAt : 0;
+  if (Array.isArray(rec.entries)) {
+    return rec.entries
+      .map((rawEntry) => {
+        const entry = asRecord(rawEntry);
+        if (!entry || !asRecord(entry.result)) return null;
+        const savedAt = typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt) ? entry.savedAt : defaultSavedAt;
+        return {
+          result: /** @type {import("./model.js").QuotaResult} */ (/** @type {unknown} */ (entry.result)),
+          savedAt,
+        };
+      })
+      .filter(/** @returns {e is StoredAccountEntry} */ (e) => e !== null);
   }
-  if (Array.isArray(stored.results)) {
-    return stored.results.filter(Boolean).map((result) => ({ result, savedAt: stored.savedAt }));
+  if (Array.isArray(rec.results)) {
+    return rec.results
+      .filter((item) => asRecord(item) !== null)
+      .map((result) => ({
+        result: /** @type {import("./model.js").QuotaResult} */ (result),
+        savedAt: defaultSavedAt,
+      }));
   }
-  if (stored.result) {
-    return [{ result: stored.result, savedAt: stored.savedAt }];
+  if (asRecord(rec.result)) {
+    return [{
+      result: /** @type {import("./model.js").QuotaResult} */ (/** @type {unknown} */ (rec.result)),
+      savedAt: defaultSavedAt,
+    }];
   }
   return [];
 }
@@ -333,7 +356,7 @@ export function mergeLastGood(report, options = {}) {
       const ageMs = storedEntry ? now - storedEntry.savedAt : Infinity;
       const isStoredFresh = ageMs <= maxAgeMs;
       const hasExpiredToken =
-        fresh?.expiresInMin !== null && fresh?.expiresInMin !== undefined && fresh.expiresInMin <= 0;
+        fresh?.expiresInMin !== null && fresh?.expiresInMin !== undefined && fresh.expiresInMin < 0;
       const canRestore =
         Boolean(storedEntry?.result?.ok) &&
         (storedEntry.result.windows?.length ?? 0) > 0 &&
