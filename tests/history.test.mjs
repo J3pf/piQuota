@@ -291,3 +291,28 @@ test("readHistory and recordHistory degrade gracefully on corrupt JSON or unwrit
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("attachHistoryToReport with record: false reads history strictly read-only without writing samples", () => {
+  const dir = tempDir();
+  const historyPath = join(dir, "history.json");
+  try {
+    // Missing history.json stays missing on record: false.
+    const cold = attachHistoryToReport(makeReport(15), { historyPath, now: BASE_NOW, record: false });
+    assert.equal(cold.providers[0].windows[0].sparkline, undefined);
+    assert.deepEqual(readHistory({ historyPath }).series, {});
+
+    // Seed 2 real samples, then replay with record: false at a later timestamp -> enriches without appending.
+    recordHistory(makeReport(10), { historyPath, now: BASE_NOW });
+    recordHistory(makeReport(25), { historyPath, now: BASE_NOW + 30 * 60_000 });
+    const replayed = attachHistoryToReport(makeReport(25), {
+      historyPath,
+      now: BASE_NOW + 35 * 60_000,
+      record: false,
+    });
+    assert.equal(replayed.providers[0].windows[0].sparkline, "▂▃");
+    assert.equal(replayed.providers[0].windows[0].recentBurnPctPerHour, 30);
+    assert.equal(readHistory({ historyPath }).series["claude:pi:5h"].length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

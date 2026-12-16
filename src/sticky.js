@@ -374,7 +374,7 @@ export function mergeLastGood(report, options = {}) {
           const parsedMs = Date.parse(win.resetsAt);
           if (Number.isNaN(parsedMs)) return win;
           const updated = { ...win, resetsInSec: Math.max(0, Math.round((parsedMs - now) / 1000)) };
-          return "pace" in win ? { ...updated, pace: computeWindowPace(updated, now) } : updated;
+          return "pace" in win ? { ...updated, pace: computeWindowPace(updated, now, { env: options.env }) } : updated;
         }),
       };
       if (fresh?.providerIncident) {

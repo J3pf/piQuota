@@ -232,7 +232,7 @@ export function readCache(options = {}) {
         const parsedMs = Date.parse(win.resetsAt);
         if (!Number.isNaN(parsedMs)) {
           win.resetsInSec = Math.max(0, Math.round((parsedMs - now) / 1000));
-          win.pace = computeWindowPace(win, now);
+          win.pace = computeWindowPace(win, now, { env: options.env });
         }
       }
     }

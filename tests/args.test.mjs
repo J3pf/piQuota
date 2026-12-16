@@ -1076,7 +1076,7 @@ test("CLI piquota recommend [--json] ranks providers, --json attaches recommende
     assert.equal(jsonReport.recommended.ranked.length, 2);
     assert.equal(existsSync(historyPath), false, "--no-history must not create history.json");
 
-    // 2. piquota recommend --json ranks providers and records history when --no-history is absent.
+    // 2. piquota recommend --json ranks providers and keeps cache hits read-only for history.json.
     const recJsonRes = runCli(["recommend", "claude", "codex", "--json"], { home });
     assert.equal(recJsonRes.status, 0, `stderr was: ${recJsonRes.stderr}`);
     assert.equal(recJsonRes.stdout.includes("alice@example.com"), false, "recommend --json must redact emails");
@@ -1086,7 +1086,26 @@ test("CLI piquota recommend [--json] ranks providers, --json attaches recommende
     assert.equal(recJson.ranked[1].family, "codex");
     assert.equal(typeof recJson.generatedAt, "string");
     assert.equal(recJson.cache.used, true);
-    assert.equal(existsSync(historyPath), true, "normal run should persist rolling history.json");
+    assert.equal(existsSync(historyPath), false, "cache hit must not write duplicate samples into history.json");
+
+    // 2b. When history.json already has samples, a cache hit still enriches sparklines read-only.
+    mkdirSync(join(home, ".local", "state", "pi-quota"), { recursive: true });
+    const seedHistory = {
+      version: 1,
+      series: {
+        "claude:pi:5h": [
+          { ts: now - 30 * 60_000, used: 10 },
+          { ts: now - 5 * 60_000, used: 20 },
+        ],
+      },
+    };
+    writeFileSync(historyPath, JSON.stringify(seedHistory));
+    const cachedEnrichedRes = runCli(["claude", "codex", "--json"], { home });
+    assert.equal(cachedEnrichedRes.status, 0, `stderr was: ${cachedEnrichedRes.stderr}`);
+    const cachedEnriched = JSON.parse(cachedEnrichedRes.stdout);
+    assert.equal(typeof cachedEnriched.byFamily.claude[0].windows[0].sparkline, "string");
+    assert.equal(cachedEnriched.byFamily.claude[0].windows[0].recentBurnPctPerHour, 24);
+    assert.deepEqual(JSON.parse(readFileSync(historyPath, "utf8")).series["claude:pi:5h"].length, 2);
 
     // 3. piquota recommend text output renders cleanly with --no-color.
     const recTextRes = runCli(["recommend", "claude", "codex", "--no-color"], { home });

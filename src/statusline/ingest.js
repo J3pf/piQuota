@@ -627,7 +627,7 @@ export function readStatuslineSnapshot(family, options = {}) {
           next.resetsInSec = Math.max(0, Math.round((parsedMs - now) / 1000));
         }
       }
-      next.pace = computeWindowPace(next, now);
+      next.pace = computeWindowPace(next, now, { env: options.env });
       return next;
     })
     .filter(/** @returns {w is import("../model.js").QuotaWindow} */ (w) => w !== null);

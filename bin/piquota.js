@@ -530,7 +530,7 @@ async function main() {
     if (!args.noHistory) {
       try {
         const { attachHistoryToReport } = await import("../src/history.js");
-        report = attachHistoryToReport(report, {});
+        report = attachHistoryToReport(report, { record: !cached });
       } catch {
         // Best-effort history enrichment; never fail CLI output if state dir is unwritable.
       }

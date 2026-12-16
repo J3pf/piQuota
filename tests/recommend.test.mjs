@@ -454,3 +454,44 @@ test("renderRecommendation: renders a single warning line when no healthy provid
   const lines = renderRecommendation(rec, plainPalette());
   assert.deepEqual(lines, ["No healthy providers with remaining quota available"]);
 });
+
+test("recommendProvider: exposes numeric runsOutInSec and recentBurnPctPerHour on ranked entries", () => {
+  const rec = recommendProvider({
+    providers: [
+      makeProvider({
+        family: "claude",
+        label: "Claude Fast Burn",
+        windows: [
+          {
+            id: "5h",
+            label: "5h",
+            usedPercent: 40,
+            remainingPercent: 60,
+            resetsInSec: 10800,
+            pace: { status: "deficit", lastsUntilReset: false, runsOutInSec: 3600.4 },
+            recentBurnPctPerHour: 42.36,
+          },
+        ],
+      }),
+      makeProvider({
+        family: "codex",
+        label: "Codex Calm",
+        windows: [
+          {
+            id: "5h",
+            label: "5h",
+            usedPercent: 10,
+            remainingPercent: 90,
+            resetsInSec: 14400,
+          },
+        ],
+      }),
+    ],
+  });
+
+  const byFamily = Object.fromEntries(rec.ranked.map((item) => [item.family, item]));
+  assert.equal(byFamily.claude.runsOutInSec, 3600);
+  assert.equal(byFamily.claude.recentBurnPctPerHour, 42.4);
+  assert.equal(byFamily.codex.runsOutInSec, null);
+  assert.equal(byFamily.codex.recentBurnPctPerHour, null);
+});

@@ -352,7 +352,7 @@ function createDefaultLoadQuota(serverOptions) {
     }
 
     try {
-      report = attachHistoryToReport(report, { env, home: serverOptions.home });
+      report = attachHistoryToReport(report, { env, home: serverOptions.home, record: !cached });
     } catch {
       // Rolling history is strictly best-effort and never breaks MCP responses.
     }
@@ -706,6 +706,12 @@ export function runMcpServer(options = {}) {
     typeof options.maxLineBytes === "number" && Number.isFinite(options.maxLineBytes) && options.maxLineBytes > 0
       ? Math.floor(options.maxLineBytes)
       : MAX_MCP_LINE_BYTES;
+  const maxPendingFrames =
+    typeof options.maxPendingFrames === "number" &&
+    Number.isFinite(options.maxPendingFrames) &&
+    options.maxPendingFrames > 0
+      ? Math.floor(options.maxPendingFrames)
+      : 64;
   const handleSignals = options.handleSignals !== false;
   const handler = options.handler ?? createMcpHandler(options);
 
@@ -713,6 +719,7 @@ export function runMcpServer(options = {}) {
     let stopped = false;
     let eofReached = false;
     let draining = false;
+    let paused = false;
     let droppingOversized = false;
 
     /** @type {Buffer[]} */
@@ -756,6 +763,13 @@ export function runMcpServer(options = {}) {
       resolveRun(code);
     };
 
+    const maybeResumeInput = () => {
+      if (paused && !stopped && !eofReached && queue.length < maxPendingFrames) {
+        paused = false;
+        input.resume?.();
+      }
+    };
+
     const drain = async () => {
       if (draining || stopped) return;
       draining = true;
@@ -767,12 +781,14 @@ export function runMcpServer(options = {}) {
             writeFrame(
               errorResponse(null, ERR_PARSE, `Parse error: message exceeded ${maxLineBytes} byte limit`),
             );
+            maybeResumeInput();
             continue;
           }
           const response = await handler.handleLine(item.text);
           if (response) {
             writeFrame(response);
           }
+          maybeResumeInput();
         }
       } catch (error) {
         logDiagnostic(
@@ -783,9 +799,19 @@ export function runMcpServer(options = {}) {
         draining = false;
         if (!stopped && queue.length > 0) {
           void drain();
-        } else if (!stopped && eofReached) {
-          stop(0);
+        } else {
+          maybeResumeInput();
+          if (!stopped && eofReached) {
+            stop(0);
+          }
         }
+      }
+    };
+
+    const maybePauseInput = () => {
+      if (!paused && !stopped && !eofReached && queue.length >= maxPendingFrames) {
+        paused = true;
+        input.pause?.();
       }
     };
 
@@ -793,6 +819,7 @@ export function runMcpServer(options = {}) {
       const text = buf.toString("utf-8").replace(/\r$/, "");
       if (text.trim() === "") return;
       queue.push({ type: "line", text });
+      maybePauseInput();
     };
 
     /** @param {Buffer | string} rawChunk */
@@ -812,6 +839,7 @@ export function runMcpServer(options = {}) {
           }
           droppingOversized = false;
           queue.push({ type: "oversized" });
+          maybePauseInput();
           offset = nlIdx + 1;
           continue;
         }
@@ -822,6 +850,7 @@ export function runMcpServer(options = {}) {
             chunks = [];
             bufferedBytes = 0;
             queue.push({ type: "oversized" });
+            maybePauseInput();
           } else {
             const full =
               chunks.length === 0

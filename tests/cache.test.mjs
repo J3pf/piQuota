@@ -636,3 +636,63 @@ test("JD3-I07: stale fetch.lock eviction is serialized via .evict lock without u
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("readCache forwards options.env to computeWindowPace for PI_QUOTA_PACE_WORKDAYS", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-workdays-"));
+  const path = join(dir, "usage.json");
+  try {
+    // Weekly window spanning 7 full calendar days ending Sunday 2026-06-14T00:00:00Z.
+    // At Friday 2026-06-12T00:00:00Z: calendar elapsed = 5/7 (~71.4%), workdays elapsed = 4/5 (80%).
+    const resetsAt = "2026-06-14T00:00:00.000Z";
+    const sampleNow = Date.parse("2026-06-12T00:00:00.000Z");
+    const report = {
+      engine: "pi-quota",
+      schemaVersion: 1,
+      readOnly: true,
+      generatedAt: new Date(sampleNow - 10_000).toISOString(),
+      sources: [],
+      warnings: [],
+      providers: [
+        {
+          family: "claude",
+          label: "Claude (Pi)",
+          account: "acct",
+          plan: "pro",
+          ok: true,
+          error: null,
+          windows: [
+            {
+              id: "weekly",
+              label: "Weekly window",
+              usedPercent: 75,
+              remainingPercent: 25,
+              resetsAt,
+              resetsInSec: 2 * 86_400,
+              windowSeconds: 7 * 86_400,
+              note: null,
+            },
+          ],
+          updatedAt: new Date(sampleNow - 10_000).toISOString(),
+          expiresInMin: 60,
+        },
+      ],
+      byFamily: {},
+    };
+    report.byFamily = { claude: [report.providers[0]] };
+    writeCache(report, { path, now: sampleNow - 10_000 });
+
+    const calHit = readCache({ path, now: sampleNow, ttlMs: 60_000, env: {} });
+    assert.ok(calHit);
+    assert.equal(calHit.report.providers[0].windows[0].pace?.mode, undefined);
+
+    const workHit = readCache({ path, now: sampleNow, ttlMs: 60_000, env: { PI_QUOTA_PACE_WORKDAYS: "1" } });
+    assert.ok(workHit);
+    assert.equal(workHit.report.providers[0].windows[0].pace?.mode, "workdays");
+    assert.ok(
+      (workHit.report.providers[0].windows[0].pace?.elapsedPercent ?? 0) >
+        (calHit.report.providers[0].windows[0].pace?.elapsedPercent ?? 0),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1261,3 +1261,70 @@ test("codex (v0.17 S1): fetches resetCredits non-fatally across shapes, omits on
   assert.equal(skipped.ok, true);
   assert.equal(skipCalls.length, 1);
 });
+
+test("codex parallelizes reset-credits fetch, memoizes 404/403 only on healthy usage, and skips known-expired tokens", async () => {
+  const credential = {
+    family: "codex",
+    provider: "openai-codex",
+    access: "codex-memo-token-v1",
+    refresh: null,
+    expires: NOW + 3_600_000,
+    accountId: "acct-memo",
+    planType: "pro",
+    source: "/tmp/auth.json",
+  };
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let creditsCalls = 0;
+  const fetch404 = /** @type {typeof fetch} */ (async (url) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 20));
+    inFlight -= 1;
+    if (String(url).includes("rate-limit-reset-credits")) {
+      creditsCalls += 1;
+      return jsonResponse({ detail: "not found" }, { status: 404 });
+    }
+    return jsonResponse(codexUsageBody());
+  });
+
+  // 1st call runs usage + reset-credits in parallel and memoizes the 404 for this (fetchFn, token).
+  const first = await fetchCodex(credential, { now: NOW, fetchFn: fetch404 });
+  assert.equal(first.ok, true);
+  assert.equal(maxInFlight, 2, "usage and reset-credits should execute in parallel");
+  assert.equal(creditsCalls, 1);
+
+  // 2nd call skips reset-credits completely due to memoization.
+  const second = await fetchCodex(credential, { now: NOW, fetchFn: fetch404 });
+  assert.equal(second.ok, true);
+  assert.equal(creditsCalls, 1, "memoized 404 must suppress repeat reset-credits requests");
+
+  // Auth/WAF 403 on BOTH endpoints must NOT poison memoization for a later healthy call.
+  let failBoth = true;
+  let creditsCallsAfter403 = 0;
+  const fetch403ThenOk = /** @type {typeof fetch} */ (async (url) => {
+    const isCredits = String(url).includes("rate-limit-reset-credits");
+    if (isCredits) creditsCallsAfter403 += 1;
+    if (failBoth) return jsonResponse({ detail: "forbidden" }, { status: 403 });
+    if (isCredits) return jsonResponse({ available: 1, expirations: ["2030-01-10T00:00:00.000Z"] });
+    return jsonResponse(codexUsageBody());
+  });
+  const blocked = await fetchCodex(credential, { now: NOW, fetchFn: fetch403ThenOk });
+  assert.equal(blocked.ok, false);
+  failBoth = false;
+  const recovered = await fetchCodex(credential, { now: NOW, fetchFn: fetch403ThenOk });
+  assert.equal(recovered.ok, true);
+  assert.equal(creditsCallsAfter403, 2);
+  assert.equal(recovered.resetCredits?.available, 1);
+
+  // Known-expired token (expiresInMin <= 0) skips speculative reset-credits fetch.
+  let expiredCreditsCalls = 0;
+  const fetchExpired = /** @type {typeof fetch} */ (async (url) => {
+    if (String(url).includes("rate-limit-reset-credits")) expiredCreditsCalls += 1;
+    return jsonResponse({ detail: "unauthorized" }, { status: 401 });
+  });
+  const expiredRes = await fetchCodex(credential, { now: NOW, fetchFn: fetchExpired, expiresInMin: -5 });
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredCreditsCalls, 0);
+});

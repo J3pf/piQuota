@@ -12,6 +12,7 @@
  * would invalidate the copy Pi has stored.
  */
 
+import { createHash } from "node:crypto";
 import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, parseResetSeconds, stringValue, windowFromSeconds } from "../model.js";
 import { redact, requestJson } from "../http.js";
 import { extractChatGptAccountId } from "../auth/jwt.js";
@@ -20,6 +21,36 @@ const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const RESET_CREDITS_MAX_TIMEOUT_MS = 4_000;
 const SECONDS_EPOCH_CEILING = 1e11;
+const MAX_MEMO_KEYS = 64;
+
+/** @type {Set<string>} */
+const defaultUnsupportedResetCredits = new Set();
+/** @type {WeakMap<Function, Set<string>>} */
+const scopedUnsupportedResetCredits = new WeakMap();
+
+/**
+ * @param {typeof fetch | undefined} fetchFn
+ * @returns {Set<string>}
+ */
+function unsupportedCacheFor(fetchFn) {
+  if (typeof fetchFn !== "function") return defaultUnsupportedResetCredits;
+  let set = scopedUnsupportedResetCredits.get(fetchFn);
+  if (!set) {
+    set = new Set();
+    scopedUnsupportedResetCredits.set(fetchFn, set);
+  }
+  return set;
+}
+
+/** @param {string} token */
+function tokenKey(token) {
+  return createHash("sha256").update(token).digest("hex").slice(0, 16);
+}
+
+/** Clear in-memory reset-credits 404/403 memoization (used by tests). */
+export function clearCodexCache() {
+  defaultUnsupportedResetCredits.clear();
+}
 
 /**
  * Normalize an ISO timestamp string or Unix epoch (seconds/ms) into an ISO
@@ -224,13 +255,51 @@ export async function fetchQuota(credential, options = {}) {
   };
   if (accountId) headers["chatgpt-account-id"] = accountId;
 
-  const response = await requestJson(USAGE_URL, { headers, fetchFn: options.fetchFn, timeoutMs: options.timeoutMs });
+  const unsupported = unsupportedCacheFor(options.fetchFn);
+  const memoKey = tokenKey(credential.access);
+  const tokenKnownExpired = typeof options.expiresInMin === "number" && options.expiresInMin <= 0;
+  const shouldFetchResetCredits =
+    options.fetchResetCredits !== false && !tokenKnownExpired && !unsupported.has(memoKey);
+
+  const fetchResetCreditsSafe = async () => {
+    try {
+      const creditsResponse = await requestJson(RESET_CREDITS_URL, {
+        headers,
+        fetchFn: options.fetchFn,
+        timeoutMs: Math.min(options.timeoutMs ?? 15_000, RESET_CREDITS_MAX_TIMEOUT_MS),
+      });
+      if (creditsResponse.ok) {
+        return { credits: parseResetCredits(creditsResponse.body), status: creditsResponse.status };
+      }
+      return { credits: null, status: creditsResponse.status ?? null };
+    } catch {
+      // Non-fatal: missing/404/403/5xx/timeout/unmocked reset-credits must never degrade healthy quota.
+      return { credits: null, status: null };
+    }
+  };
+
+  const [response, resetCreditsOutcome] = shouldFetchResetCredits
+    ? await Promise.all([
+        requestJson(USAGE_URL, { headers, fetchFn: options.fetchFn, timeoutMs: options.timeoutMs }),
+        fetchResetCreditsSafe(),
+      ])
+    : [await requestJson(USAGE_URL, { headers, fetchFn: options.fetchFn, timeoutMs: options.timeoutMs }), { credits: null, status: null }];
+
   if (!response.ok) {
     const error = response.authError
       ? "Codex token expired or rejected; use any Codex model in Pi to refresh it"
       : `Codex usage request failed: ${response.error}`;
     return degradedResult({ ...base, error, now });
   }
+
+  if (resetCreditsOutcome.status === 404 || resetCreditsOutcome.status === 403) {
+    if (unsupported.size >= MAX_MEMO_KEYS) {
+      const oldest = unsupported.values().next().value;
+      if (oldest !== undefined) unsupported.delete(oldest);
+    }
+    unsupported.add(memoKey);
+  }
+  const remoteResetCredits = resetCreditsOutcome.credits;
 
   const body = record(response.body) ?? {};
   const rateLimit = record(body.rate_limit) ?? {};
@@ -323,21 +392,7 @@ export async function fetchQuota(credential, options = {}) {
     });
   }
 
-  let resetCredits = parseResetCredits(body.reset_credits ?? body.resetCredits);
-  if (!resetCredits && options.fetchResetCredits !== false) {
-    try {
-      const creditsResponse = await requestJson(RESET_CREDITS_URL, {
-        headers,
-        fetchFn: options.fetchFn,
-        timeoutMs: Math.min(options.timeoutMs ?? 15_000, RESET_CREDITS_MAX_TIMEOUT_MS),
-      });
-      if (creditsResponse.ok) {
-        resetCredits = parseResetCredits(creditsResponse.body);
-      }
-    } catch {
-      // Non-fatal: missing/404/403/5xx/timeout/unmocked reset-credits must never degrade healthy quota.
-    }
-  }
+  const resetCredits = parseResetCredits(body.reset_credits ?? body.resetCredits) ?? remoteResetCredits;
 
   return {
     ...base,

@@ -1606,13 +1606,17 @@ test("multi-account credentials within a family run in parallel and dedup fallba
     let inFlight = 0;
     let maxInFlight = 0;
     const seenTokens = [];
-    const fetchFn = /** @type {typeof fetch} */ (async (_url, init) => {
+    const fetchFn = /** @type {typeof fetch} */ (async (url, init) => {
+      const urlStr = String(url);
+      const isUsage = urlStr.includes("/wham/usage");
       const auth = String(init?.headers?.Authorization ?? "");
-      seenTokens.push(auth);
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (isUsage) {
+        seenTokens.push(auth);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+      }
       await new Promise((r) => setTimeout(r, 25));
-      inFlight -= 1;
+      if (isUsage) inFlight -= 1;
       if (auth === "Bearer pi-token-b") {
         return jsonResponse({ detail: "unauthorized" }, { status: 401 });
       }

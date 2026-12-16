@@ -483,3 +483,61 @@ test("mcp: supports createMcpHandler directly and createMcpServer wrapper", asyn
   const pingRes = await server.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" }));
   assert.deepEqual(pingRes, { jsonrpc: "2.0", id: 7, result: {} });
 });
+
+test("mcp: applies input pause/resume backpressure when queued frames reach maxPendingFrames", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const stderr = new PassThrough();
+  const outChunks = [];
+  output.on("data", (chunk) => outChunks.push(chunk));
+
+  let pauseCalls = 0;
+  let resumeCalls = 0;
+  const origPause = input.pause.bind(input);
+  const origResume = input.resume.bind(input);
+  input.pause = () => {
+    pauseCalls += 1;
+    return origPause();
+  };
+  input.resume = () => {
+    resumeCalls += 1;
+    return origResume();
+  };
+
+  const serverPromise = runMcpServer({
+    input,
+    output,
+    stderr,
+    handleSignals: false,
+    maxPendingFrames: 2,
+    handler: {
+      handleLine: async (line) => {
+        const msg = JSON.parse(line);
+        await new Promise((r) => setTimeout(r, 15));
+        return { jsonrpc: "2.0", id: msg.id, result: { ok: true } };
+      },
+    },
+  });
+
+  // Burst 4 frames in one chunk so queue depth hits maxPendingFrames (2) before drain completes.
+  const burst = [1, 2, 3, 4]
+    .map((id) => JSON.stringify({ jsonrpc: "2.0", id, method: "ping" }) + "\n")
+    .join("");
+  input.write(burst);
+  input.end();
+
+  const exitCode = await serverPromise;
+  assert.equal(exitCode, 0);
+  assert.ok(pauseCalls >= 1, `expected input.pause() under burst load, got ${pauseCalls}`);
+  assert.ok(resumeCalls >= 1, `expected input.resume() after drain, got ${resumeCalls}`);
+
+  const frames = Buffer.concat(outChunks)
+    .toString("utf-8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    frames.map((f) => f.id),
+    [1, 2, 3, 4],
+  );
+});

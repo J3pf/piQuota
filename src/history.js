@@ -382,6 +382,7 @@ export function recordHistory(report, options = {}) {
  *   env?: Record<string, string | undefined>,
  *   now?: number,
  *   persist?: boolean,
+ *   record?: boolean,
  *   maxBars?: number,
  * }} [options]
  * @returns {T}
@@ -392,7 +393,10 @@ export function attachHistoryToReport(report, options = {}) {
   const providers = Array.isArray(report.providers) ? report.providers : null;
   if (!providers) return report;
 
-  const { series } = recordHistory(report, options);
+  const series =
+    options.record === false
+      ? readHistory(resolveHistoryPath(options)).series
+      : recordHistory(report, options).series;
   const groupSuffixes = buildGroupAccountSuffixes(providers);
 
   /** @type {Map<object, import("./model.js").QuotaResult>} */
@@ -426,13 +430,33 @@ export function attachHistoryToReport(report, options = {}) {
     return nextProvider;
   });
 
+  /** @type {Map<string, import("./model.js").QuotaResult[]>} */
+  const enrichedByFamily = new Map();
+  for (const provider of enrichedProviders) {
+    if (!provider || typeof provider !== "object") continue;
+    const fam = typeof provider.family === "string" ? provider.family : "";
+    let bucket = enrichedByFamily.get(fam);
+    if (!bucket) {
+      bucket = [];
+      enrichedByFamily.set(fam, bucket);
+    }
+    bucket.push(provider);
+  }
+
   const byFamily =
     report.byFamily && typeof report.byFamily === "object"
       ? Object.fromEntries(
-          Object.entries(report.byFamily).map(([family, list]) => [
-            family,
-            Array.isArray(list) ? list.map((item) => (item && enrichedMap.get(item)) || item) : list,
-          ]),
+          Object.entries(report.byFamily).map(([family, list]) => {
+            if (!Array.isArray(list)) return [family, list];
+            const bucket = enrichedByFamily.get(family) ?? [];
+            return [
+              family,
+              list.map((item, idx) => {
+                if (!item || typeof item !== "object") return item;
+                return enrichedMap.get(item) ?? bucket[idx] ?? item;
+              }),
+            ];
+          }),
         )
       : report.byFamily;
 

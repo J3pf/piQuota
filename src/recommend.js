@@ -41,6 +41,8 @@ const ACTIVE_INCIDENT_PENALTY = 30;
  * @property {number | null} remainingPercent
  * @property {number | null} resetsInSec
  * @property {string | null} paceStatus
+ * @property {number | null} runsOutInSec
+ * @property {number | null} recentBurnPctPerHour
  * @property {string | null} provenance
  * @property {string} reason
  */
@@ -340,6 +342,9 @@ export function recommendProvider(report, options = {}) {
       incidentIndicator,
     });
 
+    const runsOutInSec = finiteNumber(pace?.runsOutInSec);
+    const roundedRecentBurn = recentBurn !== null ? Math.round(recentBurn * 10) / 10 : null;
+
     scored.push({
       index,
       entry: {
@@ -351,6 +356,8 @@ export function recommendProvider(report, options = {}) {
         remainingPercent: roundedRemaining,
         resetsInSec: resetsInSec !== null ? Math.max(0, Math.round(resetsInSec)) : null,
         paceStatus: safePaceStatus,
+        runsOutInSec: runsOutInSec !== null ? Math.max(0, Math.round(runsOutInSec)) : null,
+        recentBurnPctPerHour: roundedRecentBurn,
         provenance: safeProvenance,
         reason,
       },
