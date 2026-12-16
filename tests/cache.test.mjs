@@ -3,12 +3,12 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { readCache, withCache, writeCache } from "../src/cache.js";
+import { readCache, resolveFetchLockPath, withCache, writeCache } from "../src/cache.js";
 
 const NOW = 1_800_000_000_000;
 
@@ -452,5 +452,93 @@ test("JD2-001: explicit subset and expiry-evicted caches never drop copilot/open
     );
   } finally {
     rmSync(dir3, { recursive: true, force: true });
+  }
+});
+
+test("withCache single-flight lock coalesces concurrent misses and cleans up fetch.lock", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-lock-"));
+  const path = join(dir, "usage.json");
+  const lockPath = resolveFetchLockPath({ path });
+  try {
+    let loads = 0;
+    let lockExistedDuringLoad = false;
+    const loader = async () => {
+      loads += 1;
+      lockExistedDuringLoad = existsSync(lockPath);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return makeReport(["claude", "codex"], [], NOW);
+    };
+
+    const [first, second] = await Promise.all([
+      withCache({ path, now: NOW, ttlMs: 60_000, lockPollMs: 20, lockWaitMs: 2_000 }, loader),
+      (async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return withCache({ path, now: NOW, ttlMs: 60_000, lockPollMs: 20, lockWaitMs: 2_000 }, loader);
+      })(),
+    ]);
+
+    assert.equal(loads, 1, "sibling caller must reuse the freshly populated cache instead of stampeding loader()");
+    assert.equal(lockExistedDuringLoad, true, "fetch.lock must be held while loader runs");
+    assert.equal(first.cached, false);
+    assert.equal(second.cached, true);
+    assert.deepEqual(Object.keys(second.report.byFamily).sort(), ["claude", "codex"]);
+    assert.equal(existsSync(lockPath), false, "fetch.lock must be removed in finally");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withCache evicts stale fetch.lock, respects nonce ownership, cleans up on error, and honors lock: false", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-lock-stale-"));
+  const path = join(dir, "usage.json");
+  const lockPath = resolveFetchLockPath({ path });
+  try {
+    // 1. Stale lock (created 30s ago) is evicted immediately
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAt: Date.now() - 30_000, nonce: "stale-nonce" }));
+    let loads = 0;
+    const res = await withCache(
+      { path, now: NOW, ttlMs: 60_000, lockStaleMs: 25_000 },
+      async () => {
+        loads += 1;
+        const lockContent = JSON.parse(readFileSync(lockPath, "utf-8"));
+        assert.notEqual(lockContent.nonce, "stale-nonce", "stale lock must be replaced by fresh nonce");
+        return makeReport(["claude"], [], NOW);
+      },
+    );
+    assert.equal(loads, 1);
+    assert.equal(res.cached, false);
+    assert.equal(existsSync(lockPath), false);
+
+    // 2. Nonce ownership: if another process replaces fetch.lock while loader runs, finally must NOT unlink the newer lock
+    rmSync(path, { force: true });
+    await withCache({ path, now: NOW, ttlMs: 60_000 }, async () => {
+      writeFileSync(lockPath, JSON.stringify({ pid: 424242, createdAt: Date.now(), nonce: "foreign-owner-nonce" }));
+      return makeReport(["claude"], [], NOW);
+    });
+    assert.equal(existsSync(lockPath), true, "finally must never unlink a lock owned by a different nonce");
+    assert.equal(JSON.parse(readFileSync(lockPath, "utf-8")).nonce, "foreign-owner-nonce");
+    rmSync(lockPath, { force: true });
+
+    // 3. Loader throwing still cleans up our own fetch.lock
+    rmSync(path, { force: true });
+    await assert.rejects(
+      () =>
+        withCache({ path, now: NOW, ttlMs: 60_000 }, async () => {
+          assert.equal(existsSync(lockPath), true);
+          throw new Error("boom");
+        }),
+      /boom/,
+    );
+    assert.equal(existsSync(lockPath), false, "fetch.lock must be cleaned up even when loader throws");
+
+    // 4. lock: false bypasses lockfile creation completely
+    let sawLock = false;
+    await withCache({ path, now: NOW, ttlMs: 60_000, lock: false }, async () => {
+      sawLock = existsSync(lockPath);
+      return makeReport(["claude"], [], NOW);
+    });
+    assert.equal(sawLock, false, "lock: false must bypass fetch.lock");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -6,14 +6,18 @@
  * display identity the renderers already print.
  */
 
-import { readFileSync, rmSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { writeFileAtomically } from "./fs-utils.js";
 import { sanitizeReportForExport } from "./model.js";
 
 export const DEFAULT_TTL_MS = 60_000;
+export const DEFAULT_LOCK_STALE_MS = 25_000;
+export const DEFAULT_LOCK_POLL_MS = 50;
+export const DEFAULT_LOCK_WAIT_MS = 3_000;
 
 /** Extra families auto-discovered by collectQuota when no explicit family subset is requested. */
 const AUTO_DISCOVERED_FAMILIES = new Set(["copilot", "openrouter"]);
@@ -377,12 +381,225 @@ export function describeCache(options = {}) {
 }
 
 /**
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Resolve the single-flight lockfile path adjacent to `usage.json`.
+ *
+ * @param {{ env?: Record<string, string | undefined>, home?: string, path?: string }} [options]
+ * @returns {string}
+ */
+export function resolveFetchLockPath(options = {}) {
+  const cachePath = options.path ?? resolveCachePath(options);
+  return join(dirname(cachePath), "fetch.lock");
+}
+
+/**
+ * Read the age of an existing lockfile in milliseconds, returning `null` if it
+ * no longer exists.
+ *
+ * @param {string} lockPath
+ * @returns {number | null}
+ */
+function readLockAgeMs(lockPath) {
+  const now = Date.now();
+  try {
+    const raw = readFileSync(lockPath, { encoding: "utf-8", flag: "r" });
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)) {
+      return now - parsed.createdAt;
+    }
+  } catch (error) {
+    if (/** @type {{ code?: string }} */ (error)?.code === "ENOENT") return null;
+  }
+  try {
+    const stat = statSync(lockPath);
+    return now - stat.mtimeMs;
+  } catch (error) {
+    if (/** @type {{ code?: string }} */ (error)?.code === "ENOENT") return null;
+    return 0;
+  }
+}
+
+/**
+ * Atomically create the exclusive lockfile with `{ pid, createdAt, nonce }`.
+ *
+ * @param {string} lockPath
+ * @param {string} nonce
+ */
+function createLockFile(lockPath, nonce) {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const fd = openSync(lockPath, "wx", 0o600);
+  let wrote = false;
+  try {
+    const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce });
+    writeSync(fd, payload, null, "utf-8");
+    wrote = true;
+  } finally {
+    closeSync(fd);
+    if (!wrote) {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Try to acquire the single-flight fetch lock, evicting a stale lock once.
+ *
+ * @param {string} lockPath
+ * @param {number} lockStaleMs
+ * @returns {{ acquired: boolean, lockPath?: string, nonce?: string, busy?: boolean }}
+ */
+function tryAcquireFetchLock(lockPath, lockStaleMs) {
+  const nonce = randomBytes(8).toString("hex");
+  try {
+    createLockFile(lockPath, nonce);
+    return { acquired: true, lockPath, nonce };
+  } catch (error) {
+    if (/** @type {{ code?: string }} */ (error)?.code !== "EEXIST") {
+      return { acquired: false };
+    }
+  }
+
+  const ageMs = readLockAgeMs(lockPath);
+  if (ageMs === null || ageMs >= lockStaleMs) {
+    if (ageMs !== null && ageMs >= lockStaleMs) {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {}
+    }
+    try {
+      createLockFile(lockPath, nonce);
+      return { acquired: true, lockPath, nonce };
+    } catch (error) {
+      if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
+        return { acquired: false, busy: true };
+      }
+      return { acquired: false };
+    }
+  }
+
+  return { acquired: false, busy: true };
+}
+
+/**
+ * Release a lockfile only if its stored nonce still matches ours.
+ *
+ * @param {{ acquired: boolean, lockPath?: string, nonce?: string } | null | undefined} lock
+ */
+function releaseFetchLock(lock) {
+  if (!lock?.acquired || !lock.lockPath || !lock.nonce) return;
+  try {
+    const raw = readFileSync(lock.lockPath, { encoding: "utf-8", flag: "r" });
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.nonce === lock.nonce) {
+      rmSync(lock.lockPath, { force: true });
+    }
+  } catch {
+    // Already removed or unreadable; never unlink blindly.
+  }
+}
+
+/**
+ * Check whether the cache on disk currently satisfies the requested query.
+ *
+ * @param {Parameters<typeof withCache>[0]} options
+ * @param {{
+ *   requested: string[] | undefined,
+ *   isPartial: boolean,
+ *   excludeSet: Set<string>,
+ *   hasExclusions: boolean,
+ *   required: string[] | null,
+ *   hasRequired: boolean,
+ * }} query
+ * @param {number} now
+ * @returns {{ report: import("./engine.js").PiQuotaReport, cached: true, ageMs: number } | null}
+ */
+function findMatchingCacheHit(options, query, now) {
+  const existingHit = readCache({ ...options, now });
+  if (!existingHit) return null;
+
+  const cachedByFamily = existingHit.report.byFamily ?? {};
+  const cachedFamilies = Object.keys(cachedByFamily);
+
+  if (query.isPartial && query.requested) {
+    const allPresent = query.requested.every((fam) => fam in cachedByFamily);
+    if (!allPresent) return null;
+    const requestedSet = new Set(query.requested);
+    const filteredReport = {
+      ...existingHit.report,
+      providers: existingHit.report.providers.filter((p) => requestedSet.has(p.family)),
+      byFamily: Object.fromEntries(
+        Object.entries(cachedByFamily).filter(([fam]) => requestedSet.has(fam)),
+      ),
+      warnings: filterWarningsForFamilies(existingHit.report.warnings, requestedSet, cachedFamilies),
+    };
+    const requestedTimestamps = query.requested
+      .map((fam) => existingHit.familySavedAt?.[fam])
+      .filter((ts) => typeof ts === "number");
+    const ageMs =
+      requestedTimestamps.length > 0
+        ? now - Math.min(...requestedTimestamps)
+        : existingHit.ageMs;
+    return { report: filteredReport, cached: true, ageMs };
+  }
+
+  const hasAllRequired = !query.hasRequired || (query.required ?? []).every((fam) => fam in cachedByFamily);
+  const existingExcluded = existingHit.excludedFamilies ?? [];
+  const exclusionsCompatible = existingExcluded.every((fam) => query.excludeSet.has(fam));
+  const canUseHit = !existingHit.partial && hasAllRequired && exclusionsCompatible;
+  if (!canUseHit) return null;
+
+  if (query.hasRequired || query.hasExclusions) {
+    const allowedSet =
+      query.hasRequired && query.required
+        ? new Set([...query.required, ...AUTO_DISCOVERED_FAMILIES])
+        : new Set(cachedFamilies);
+    for (const excluded of query.excludeSet) allowedSet.delete(excluded);
+    const filteredByFamily = Object.fromEntries(
+      Object.entries(cachedByFamily).filter(([fam]) => allowedSet.has(fam)),
+    );
+    const filteredReport = {
+      ...existingHit.report,
+      providers: existingHit.report.providers.filter((p) => allowedSet.has(p.family)),
+      byFamily: filteredByFamily,
+      warnings: filterWarningsForFamilies(existingHit.report.warnings, allowedSet, cachedFamilies),
+    };
+    const ageFamilies = query.hasRequired && query.required ? query.required : Object.keys(filteredByFamily);
+    const requiredTimestamps = ageFamilies
+      .map((fam) => existingHit.familySavedAt?.[fam])
+      .filter((ts) => typeof ts === "number");
+    const ageMs =
+      requiredTimestamps.length > 0
+        ? now - Math.min(...requiredTimestamps)
+        : existingHit.ageMs;
+    return { report: filteredReport, cached: true, ageMs };
+  }
+  return { report: existingHit.report, cached: true, ageMs: existingHit.ageMs };
+}
+
+/**
  * Read-through helper: return a fresh cached report or refresh it.
+ *
+ * Uses a cross-process single-flight lockfile (`<cacheDir>/fetch.lock`) on
+ * cache misses so concurrent CLI/bar/TUI callers wait briefly for the sibling
+ * refresh instead of stampeding upstream quota endpoints.
  *
  * @param {{
  *   ttlMs?: number,
  *   now?: number,
  *   force?: boolean,
+ *   lock?: boolean,
+ *   lockStaleMs?: number,
+ *   lockPollMs?: number,
+ *   lockWaitMs?: number,
  *   path?: string,
  *   families?: string[],
  *   requiredFamilies?: string[],
@@ -410,83 +627,78 @@ export async function withCache(options, loader) {
       ? options.requiredFamilies.filter((fam) => !excludeSet.has(fam))
       : null;
   const hasRequired = Array.isArray(required) && required.length > 0;
+  const query = { requested, isPartial, excludeSet, hasExclusions, required, hasRequired };
 
   if (!options.force) {
-    const existingHit = readCache({ ...options, now });
-    if (existingHit) {
-      const cachedByFamily = existingHit.report.byFamily ?? {};
-      const cachedFamilies = Object.keys(cachedByFamily);
-      if (isPartial) {
-        const allPresent = requested.every((fam) => fam in cachedByFamily);
-        if (allPresent) {
-          const requestedSet = new Set(requested);
-          const filteredReport = {
-            ...existingHit.report,
-            providers: existingHit.report.providers.filter((p) => requestedSet.has(p.family)),
-            byFamily: Object.fromEntries(
-              Object.entries(cachedByFamily).filter(([fam]) => requestedSet.has(fam)),
-            ),
-            warnings: filterWarningsForFamilies(existingHit.report.warnings, requestedSet, cachedFamilies),
-          };
-          const requestedTimestamps = requested
-            .map((fam) => existingHit.familySavedAt?.[fam])
-            .filter((ts) => typeof ts === "number");
-          const ageMs =
-            requestedTimestamps.length > 0
-              ? now - Math.min(...requestedTimestamps)
-              : existingHit.ageMs;
-          return { report: filteredReport, cached: true, ageMs };
-        }
-      } else {
-        const hasAllRequired = !hasRequired || required.every((fam) => fam in cachedByFamily);
-        const existingExcluded = existingHit.excludedFamilies ?? [];
-        const exclusionsCompatible = existingExcluded.every((fam) => excludeSet.has(fam));
-        const canUseHit = !existingHit.partial && hasAllRequired && exclusionsCompatible;
-        if (canUseHit) {
-          if (hasRequired || hasExclusions) {
-            const allowedSet = hasRequired
-              ? new Set([...required, ...AUTO_DISCOVERED_FAMILIES])
-              : new Set(cachedFamilies);
-            for (const excluded of excludeSet) allowedSet.delete(excluded);
-            const filteredByFamily = Object.fromEntries(
-              Object.entries(cachedByFamily).filter(([fam]) => allowedSet.has(fam)),
-            );
-            const filteredReport = {
-              ...existingHit.report,
-              providers: existingHit.report.providers.filter((p) => allowedSet.has(p.family)),
-              byFamily: filteredByFamily,
-              warnings: filterWarningsForFamilies(existingHit.report.warnings, allowedSet, cachedFamilies),
-            };
-            const ageFamilies = hasRequired ? required : Object.keys(filteredByFamily);
-            const requiredTimestamps = ageFamilies
-              .map((fam) => existingHit.familySavedAt?.[fam])
-              .filter((ts) => typeof ts === "number");
-            const ageMs =
-              requiredTimestamps.length > 0
-                ? now - Math.min(...requiredTimestamps)
-                : existingHit.ageMs;
-            return { report: filteredReport, cached: true, ageMs };
+    const initialHit = findMatchingCacheHit(options, query, now);
+    if (initialHit) return initialHit;
+  }
+
+  const useLock = !options.force && options.lock !== false;
+  /** @type {{ acquired: boolean, lockPath?: string, nonce?: string, busy?: boolean } | null} */
+  let lock = null;
+
+  if (useLock) {
+    const lockPath = resolveFetchLockPath(options);
+    const lockStaleMs =
+      typeof options.lockStaleMs === "number" && Number.isFinite(options.lockStaleMs) && options.lockStaleMs > 0
+        ? options.lockStaleMs
+        : DEFAULT_LOCK_STALE_MS;
+    const lockPollMs =
+      typeof options.lockPollMs === "number" && Number.isFinite(options.lockPollMs) && options.lockPollMs > 0
+        ? options.lockPollMs
+        : DEFAULT_LOCK_POLL_MS;
+    const lockWaitMs =
+      typeof options.lockWaitMs === "number" && Number.isFinite(options.lockWaitMs) && options.lockWaitMs >= 0
+        ? options.lockWaitMs
+        : DEFAULT_LOCK_WAIT_MS;
+
+    lock = tryAcquireFetchLock(lockPath, lockStaleMs);
+    if (!lock.acquired && lock.busy) {
+      const deadline = Date.now() + lockWaitMs;
+      while (Date.now() < deadline) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleepMs(Math.min(lockPollMs, remaining));
+        const polledHit = findMatchingCacheHit(options, query, options.now ?? Date.now());
+        if (polledHit) return polledHit;
+        const retry = tryAcquireFetchLock(lockPath, lockStaleMs);
+        if (retry.acquired) {
+          lock = retry;
+          const postAcquireHit = findMatchingCacheHit(options, query, options.now ?? Date.now());
+          if (postAcquireHit) {
+            releaseFetchLock(lock);
+            return postAcquireHit;
           }
-          return { report: existingHit.report, cached: true, ageMs: existingHit.ageMs };
+          break;
         }
+        if (!retry.busy) break;
+      }
+      if (!lock.acquired) {
+        const finalHit = findMatchingCacheHit(options, query, options.now ?? Date.now());
+        if (finalHit) return finalHit;
       }
     }
   }
 
-  const report = await loader();
-  const writeNow = options.now ?? Date.now();
-  const shouldMerge = isPartial || hasExclusions || Boolean(options.merge);
-  const isWritePartial = isPartial || Boolean(options.partial);
-  const freshExisting = shouldMerge
-    ? readCache({ ...options, now: writeNow, ignoreTtl: false })
-    : null;
-  writeCache(report, {
-    ...options,
-    now: writeNow,
-    merge: shouldMerge,
-    partial: isWritePartial,
-    excludedFamilies: hasExclusions ? excludeSet : undefined,
-    existingHit: freshExisting,
-  });
-  return { report, cached: false, ageMs: 0 };
+  try {
+    const report = await loader();
+    const writeNow = options.now ?? Date.now();
+    const shouldMerge = isPartial || hasExclusions || Boolean(options.merge);
+    const isWritePartial = isPartial || Boolean(options.partial);
+    const freshExisting = shouldMerge
+      ? readCache({ ...options, now: writeNow, ignoreTtl: false })
+      : null;
+    writeCache(report, {
+      ...options,
+      now: writeNow,
+      merge: shouldMerge,
+      partial: isWritePartial,
+      excludedFamilies: hasExclusions ? excludeSet : undefined,
+      existingHit: freshExisting,
+    });
+    return { report, cached: false, ageMs: 0 };
+  } finally {
+    releaseFetchLock(lock);
+  }
 }

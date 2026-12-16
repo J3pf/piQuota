@@ -12,6 +12,7 @@ import test from "node:test";
 import { collectQuota, enabledFamilies } from "../src/engine.js";
 import { backoffKey, backoffState, clearBackoff, readBackoff, recordBackoff, resolveBackoffDir, resolveBackoffPath } from "../src/providers/backoff.js";
 import { clearCache, readCache, withCache, writeCache } from "../src/cache.js";
+import { parseAgyStatusline, parseClaudeStatusline, writeStatuslineSnapshot } from "../src/statusline/ingest.js";
 import {
   agyUsageBody,
   antigravityUsageBody,
@@ -1721,6 +1722,222 @@ test("JD2-I04: concurrent sibling 200 under force or expired backoff never clear
       "sibling 200 with expired prior backoff must not erase sibling 429 backoff",
     );
     assert.equal(stateAfterExpired.secondsLeft, 360);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectQuota short-circuits claude and antigravity from fresh statusline snapshots with zero HTTP/CLI calls and respects overrides", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-engine-sl-"));
+  const statuslineDir = join(dir, "statusline");
+  try {
+    const claudeSnap = parseClaudeStatusline(
+      {
+        subscription_type: "max_5x",
+        rate_limits: {
+          five_hour: { used_percentage: 33, resets_at: Math.floor((NOW + 7200_000) / 1000) },
+          seven_day: { used_percentage: 12, resets_at: Math.floor((NOW + 4 * 86_400_000) / 1000) },
+        },
+      },
+      NOW,
+    );
+    const agySnap = parseAgyStatusline(
+      {
+        groups: [
+          {
+            displayName: "Gemini Models",
+            buckets: [
+              { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.91, resetTime: new Date(NOW + 9000_000).toISOString() },
+            ],
+          },
+        ],
+      },
+      NOW,
+    );
+    assert.ok(claudeSnap && agySnap);
+    assert.equal(writeStatuslineSnapshot("claude", claudeSnap, { statuslineDir, now: NOW }).ok, true);
+    assert.equal(writeStatuslineSnapshot("antigravity", agySnap, { statuslineDir, now: NOW }).ok, true);
+
+    // 1. Fresh statusline hits: zero HTTP calls, zero `agy` subprocess spawns
+    const { fetchFn, calls } = fullRoutes();
+    let spawnCount = 0;
+    const runCommand = () => {
+      spawnCount += 1;
+      return { status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null };
+    };
+    const slReport = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude", "antigravity"],
+      statuslineDir,
+      now: NOW + 30_000,
+      fetchFn,
+      runCommand,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(calls.length, 0, "fresh statusline must make zero HTTP requests");
+    assert.equal(spawnCount, 0, "fresh statusline must not spawn agy CLI");
+    assert.equal(slReport.byFamily.claude[0].provenance, "statusline");
+    assert.equal(slReport.byFamily.claude[0].windows[0].usedPercent, 33);
+    assert.equal(slReport.byFamily.antigravity[0].provenance, "statusline");
+    assert.equal(slReport.byFamily.antigravity[0].windows[0].remainingPercent, 91);
+
+    // 2. force: true bypasses statusline and hits live API
+    const forced = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude"],
+      statuslineDir,
+      now: NOW + 30_000,
+      force: true,
+      fetchFn,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(forced.byFamily.claude[0].provenance, "live-api");
+
+    // 3. useStatusline: false bypasses statusline
+    const disabled = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude"],
+      statuslineDir,
+      useStatusline: false,
+      now: NOW + 30_000,
+      fetchFn,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(disabled.byFamily.claude[0].provenance, "live-api");
+
+    // 4. Source pins (`PI_QUOTA_CLAUDE_SOURCE=pi` and `PI_QUOTA_ANTIGRAVITY_SOURCE=pi`) bypass statusline
+    const pinned = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude", "antigravity"],
+      statuslineDir,
+      now: NOW + 30_000,
+      fetchFn,
+      env: { PI_QUOTA_CLAUDE_SOURCE: "pi", PI_QUOTA_ANTIGRAVITY_SOURCE: "pi" },
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(pinned.byFamily.claude[0].provenance, "live-api");
+    assert.equal(pinned.byFamily.antigravity[0].provenance, "live-api");
+
+    // 5. Hermetic guard: explicit `paths` without `home` or `statuslineDir` ignores ambient XDG_STATE_HOME
+    const xdgState = join(dir, "xdg-state");
+    writeStatuslineSnapshot("claude", claudeSnap, { env: { XDG_STATE_HOME: xdgState }, now: NOW });
+    const hermetic = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude"],
+      now: NOW + 10_000,
+      fetchFn,
+      env: { XDG_STATE_HOME: xdgState },
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(hermetic.byFamily.claude[0].provenance, "live-api", "explicit paths without home/statuslineDir must remain hermetic");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectQuota lazily checks public statuspages only when checkIncidents: true and a provider fails transiently", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-engine-incidents-"));
+  const authPath = join(dir, "auth.json");
+  try {
+    writeFileSync(
+      authPath,
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "sk-ant-oat01-FAKE", expires: NOW + 3600_000 },
+        "openai-codex": { type: "oauth", access: "eyJFAKE.eyJFAKE.SIG", expires: NOW + 3600_000 },
+        "github-copilot": { type: "oauth", refresh: "ghu_FAKE", access: "tid=1" },
+      }),
+    );
+
+    const makeRoutes = () =>
+      routedFetch([
+        ["api.anthropic.com", () => jsonResponse({ error: "down" }, { status: 503 })],
+        ["chatgpt.com", () => jsonResponse({ error: "unauthorized" }, { status: 401 })],
+        ["api.github.com/copilot_internal/user", () => jsonResponse({ error: "bad gateway" }, { status: 502 })],
+        [
+          "status.anthropic.com/api/v2/status.json",
+          () => jsonResponse({ status: { indicator: "major", description: "Elevated Claude API errors" } }),
+        ],
+        [
+          "www.githubstatus.com/api/v2/status.json",
+          () => jsonResponse({ status: { indicator: "minor", description: "GitHub API Degraded" } }),
+        ],
+        [
+          "status.openai.com/api/v2/status.json",
+          () => jsonResponse({ status: { indicator: "critical", description: "Should not be queried for 401" } }),
+        ],
+      ]);
+
+    const ghFailing = () => ({ status: null, timedOut: true, stdout: "", stderr: "", error: "ETIMEDOUT" });
+
+    // 1. Without checkIncidents: zero statuspage requests even when providers fail transiently
+    const r1 = makeRoutes();
+    const withoutCheck = await collectQuota({
+      paths: [authPath],
+      claudeCodePaths: [],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      families: ["claude", "codex", "copilot", "github-actions"],
+      now: NOW,
+      home: dir,
+      fetchFn: r1.fetchFn,
+      runCommand: ghFailing,
+      env: { PI_QUOTA_GITHUB_ACTIONS: "1", PI_QUOTA_COPILOT: "1" },
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(r1.calls.some((c) => c.url.includes("status.json")), false);
+    assert.equal(withoutCheck.byFamily.claude[0].providerIncident, undefined);
+
+    // 2. With checkIncidents: true -> checks claude + deduped GitHub (copilot + github-actions), skips 401 codex!
+    const r2 = makeRoutes();
+    const withCheck = await collectQuota({
+      paths: [authPath],
+      claudeCodePaths: [],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      families: ["claude", "codex", "copilot", "github-actions"],
+      now: NOW,
+      home: dir,
+      checkIncidents: true,
+      fetchFn: r2.fetchFn,
+      runCommand: ghFailing,
+      env: { PI_QUOTA_GITHUB_ACTIONS: "1", PI_QUOTA_COPILOT: "1" },
+      stores: [],
+      allowBrowser: false,
+    });
+
+    const statusCalls = r2.calls.filter((c) => c.url.includes("status.json")).map((c) => c.url);
+    assert.deepEqual(
+      statusCalls.sort(),
+      ["https://status.anthropic.com/api/v2/status.json", "https://www.githubstatus.com/api/v2/status.json"],
+      "must dedupe shared GitHub status URL and skip non-transient 401 codex",
+    );
+    assert.deepEqual(withCheck.byFamily.claude[0].providerIncident, {
+      indicator: "major",
+      description: "Elevated Claude API errors",
+    });
+    assert.deepEqual(withCheck.byFamily.copilot[0].providerIncident, {
+      indicator: "minor",
+      description: "GitHub API Degraded",
+    });
+    assert.deepEqual(withCheck.byFamily["github-actions"][0].providerIncident, {
+      indicator: "minor",
+      description: "GitHub API Degraded",
+    });
+    assert.equal(withCheck.byFamily.codex[0].providerIncident, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

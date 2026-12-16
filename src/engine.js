@@ -29,6 +29,8 @@ import {
   recordBackoff,
   retryAfterFromError,
 } from "./providers/backoff.js";
+import { errorKind } from "./providers/error-kind.js";
+import { checkIncidentsForFamilies } from "./providers/incidents.js";
 import { fetchQuota as fetchClaude } from "./providers/claude.js";
 import { fetchQuota as fetchCodex } from "./providers/codex.js";
 import { fetchQuota as fetchAntigravity } from "./providers/antigravity.js";
@@ -37,6 +39,7 @@ import { fetchQuota as fetchOpenCodeGo } from "./providers/opencode-go.js";
 import { fetchQuota as fetchCopilot } from "./providers/copilot.js";
 import { fetchQuota as fetchOpenRouter } from "./providers/openrouter.js";
 import { fetchQuota as fetchGithubActions } from "./providers/github-actions.js";
+import { readStatuslineSnapshot } from "./statusline/ingest.js";
 
 import { FAMILIES, enabledFamilies } from "./families.js";
 
@@ -322,6 +325,10 @@ function providerFor(credential) {
  *   stores?: import("./browser/cookies.js").CookieStore[],
  *   allowBrowser?: boolean,
  *   claudeCodePaths?: string[] | null,
+ *   useStatusline?: boolean,
+ *   statuslineDir?: string,
+ *   statuslineTtlMs?: number,
+ *   checkIncidents?: boolean,
  * }} [options]
  * @returns {Promise<PiQuotaReport>}
  */
@@ -363,6 +370,13 @@ export async function collectQuota(options = {}) {
     paths: options.claudeCodePaths ?? [],
     unavailable: /** @type {string | null} */ (null),
   };
+
+  // Keep unit tests hermetic: when explicit Pi `paths` are passed without an
+  // isolated `home` or `statuslineDir`, never read the host's statusline store.
+  const canReadStatusline =
+    !options.force &&
+    options.useStatusline !== false &&
+    (!Array.isArray(options.paths) || Boolean(options.home) || Boolean(options.statuslineDir));
 
   /** @type {Record<string, import("./model.js").QuotaResult[]>} */
   const byFamily = {};
@@ -427,6 +441,21 @@ export async function collectQuota(options = {}) {
       // CLI fallback discovery (`~/.codex/auth.json`, `agy` PATH scan) is
       // deferred lazily until Pi is absent, stale, or returns an auth failure.
       if (family === "claude") {
+        if (canReadStatusline && normalizeClaudeSourceMode(env.PI_QUOTA_CLAUDE_SOURCE) !== "pi") {
+          const snapshot = readStatuslineSnapshot("claude", {
+            env,
+            home: options.home,
+            statuslineDir: options.statuslineDir,
+            ttlMs: options.statuslineTtlMs,
+            now,
+          });
+          if (snapshot) {
+            claudeSource.mode = "claude-code";
+            byFamily[family] = [snapshot];
+            familyWarnings[family] = familyWarnList;
+            return;
+          }
+        }
         const claude = await resolveClaudeCredentialsAsync({
           credentials: loaded.credentials,
           env,
@@ -502,6 +531,20 @@ export async function collectQuota(options = {}) {
         }
       } else if (family === "antigravity") {
         const antigravitySource = resolveAgySource({ env });
+        if (canReadStatusline && (antigravitySource === "auto" || antigravitySource === "agy")) {
+          const snapshot = readStatuslineSnapshot("antigravity", {
+            env,
+            home: options.home,
+            statuslineDir: options.statuslineDir,
+            ttlMs: options.statuslineTtlMs,
+            now,
+          });
+          if (snapshot) {
+            byFamily[family] = [snapshot];
+            familyWarnings[family] = familyWarnList;
+            return;
+          }
+        }
         const piAntigravityCredentials = loaded.credentials.filter((credential) => credential.family === "antigravity");
         let agyLoaded = false;
         /** @type {import("./auth/pi-auth.js").PiCredential | null} */
@@ -835,6 +878,38 @@ export async function collectQuota(options = {}) {
   }
 
   const providers = families.flatMap((family) => byFamily[family] ?? []);
+
+  // Lazily check public Statuspage.io incident status only when explicitly
+  // requested and at least one provider failed with a transient error.
+  if (options.checkIncidents === true) {
+    const transientProviders = providers.filter(
+      (provider) => !provider.ok && errorKind(provider.error) === "transient",
+    );
+    if (transientProviders.length > 0) {
+      const transientFamilies = Array.from(new Set(transientProviders.map((provider) => provider.family)));
+      const incidentTimeoutMs =
+        typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+          ? Math.min(options.timeoutMs, 4_000)
+          : 4_000;
+      try {
+        const incidents = await checkIncidentsForFamilies(transientFamilies, {
+          now,
+          env,
+          home: options.home,
+          fetchFn: options.fetchFn,
+          timeoutMs: incidentTimeoutMs,
+        });
+        for (const provider of transientProviders) {
+          const incident = incidents[provider.family];
+          if (incident) {
+            provider.providerIncident = incident;
+          }
+        }
+      } catch {
+        // Incident checks are strictly best-effort and never fail quota collection.
+      }
+    }
+  }
 
   // Stamp the primary window so the terminal, the Pi TUI and external JSON
   // consumers all agree on which window represents a provider, with no duplicated rules.
