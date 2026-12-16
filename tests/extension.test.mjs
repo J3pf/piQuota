@@ -1888,3 +1888,13 @@ test("extension clamps env timers, honours PI_QUOTA_OMARCHY_SYNC=0, redacts stde
   }
 });
 
+test("quota-panel errorKind stays in parity with src/providers/error-kind.js for 403 rate limits and transient OAuth refresh failures", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+  assert.equal(module.errorKind("GitHub API rate limit exceeded (403)"), "throttle");
+  assert.equal(module.errorKind("HTTP 403: API rate limit exceeded"), "throttle");
+  assert.equal(module.errorKind("Antigravity access token refresh failed: timed out after 15000ms"), "transient");
+  assert.equal(module.errorKind("Antigravity access token refresh failed: HTTP 503"), "transient");
+  assert.equal(module.errorKind("Antigravity access token refresh failed: invalid_grant"), "auth");
+  assert.equal(module.errorKind("Antigravity access token refresh failed: revoked"), "auth");
+});
+

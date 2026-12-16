@@ -104,7 +104,7 @@ Codex JWT **payload** only (signature never verified, token never disclosed):
 | `OPENCODE_GO_AUTH_COOKIE`, `OPENCODE_GO_WORKSPACE_ID` | supply the opencode.ai session directly (fallback) |
 | `PI_QUOTA_COPILOT`, `PI_QUOTA_OPENROUTER` | force-enable GitHub Copilot or OpenRouter even when absent from `auth.json` |
 | `PI_QUOTA_GITHUB_ACTIONS` | opt-in (`1`/`true`/`yes`/`on`) to include GitHub Actions org minutes in default runs |
-| `PI_QUOTA_GITHUB_ORG` | GitHub organization queried for Actions billing usage (default `KoralisSoft`) |
+| `PI_QUOTA_GITHUB_ORG` | GitHub organization queried for Actions billing usage (defaults to the authenticated `gh api /user` login when unset) |
 | `PI_QUOTA_GITHUB_ACTIONS_MINUTES` | positive integer monthly Actions allowance override (required for unsupported plans) |
 | `PI_QUOTA_GITHUB_ACTIONS_REPOS` | optional comma-separated repository names used only to filter attribution |
 | `PI_QUOTA_STATUSLINE_TTL_SEC` | freshness TTL in seconds for passive statusline snapshots under `~/.local/state/pi-quota/statusline/` (default `180`) |

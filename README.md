@@ -143,7 +143,7 @@ the `read:org`, `repo`, and `workflow` scopes may be required.
 | Variable | Default | Effect |
 |---|---|---|
 | `PI_QUOTA_GITHUB_ACTIONS` | off | Enables the family for default runs; truthy values are `1`, `true`, `yes`, and `on`. |
-| `PI_QUOTA_GITHUB_ORG` | `KoralisSoft` | Organization queried for its plan and usage. |
+| `PI_QUOTA_GITHUB_ORG` | authenticated `gh` user login | Organization or account queried for its plan and usage (falls back to `gh api /user` login when unset). |
 | `PI_QUOTA_GITHUB_ACTIONS_MINUTES` | plan-derived | Positive integer monthly allowance override; unsupported plans require this setting. |
 | `PI_QUOTA_GITHUB_ACTIONS_REPOS` | empty | Optional comma-separated repo names used only to filter attribution; quota remains org-wide. |
 
@@ -636,7 +636,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 519 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 521 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store

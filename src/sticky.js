@@ -237,7 +237,12 @@ function hasDistinctNonEmailAccount(account) {
 function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
   if (storedEntries.length === 0) return -1;
   const sanitizedAccount = typeof fresh?.account === "string" ? redact(fresh.account) : fresh?.account;
+  const sanitizedSource = typeof fresh?.source === "string" ? redact(fresh.source) : fresh?.source;
   const hasDistinctAccount = hasDistinctNonEmailAccount(sanitizedAccount);
+
+  /** @param {StoredAccountEntry | undefined} entry */
+  const storedSourceOf = (entry) =>
+    typeof entry?.result?.source === "string" ? redact(entry.result.source) : entry?.result?.source;
 
   /** @param {StoredAccountEntry | undefined} entry */
   const hasConflictingDistinctAccount = (entry) => {
@@ -251,7 +256,7 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
       (entry, i) =>
         !usedIndices.has(i) &&
         entry.result?.account === sanitizedAccount &&
-        entry.result?.source === fresh.source &&
+        storedSourceOf(entry) === sanitizedSource &&
         entry.result?.sourceKind === fresh.sourceKind,
     );
     if (exactMatch >= 0) return exactMatch;
@@ -263,16 +268,20 @@ function matchStoredEntryIndex(storedEntries, fresh, index, usedIndices) {
   }
 
   /** @param {StoredAccountEntry | undefined} entry */
-  const hasMatchingStore = (entry) =>
-    entry?.result?.sourceKind === fresh?.sourceKind &&
-    (!fresh?.source || !entry?.result?.source || entry.result.source === fresh.source);
+  const hasMatchingStore = (entry) => {
+    const storedSource = storedSourceOf(entry);
+    return (
+      entry?.result?.sourceKind === fresh?.sourceKind &&
+      (!sanitizedSource || !storedSource || storedSource === sanitizedSource)
+    );
+  };
 
-  if (fresh?.source) {
+  if (sanitizedSource) {
     const sourceMatch = storedEntries.findIndex(
       (entry, i) =>
         !usedIndices.has(i) &&
         !hasConflictingDistinctAccount(entry) &&
-        entry.result?.source === fresh.source &&
+        storedSourceOf(entry) === sanitizedSource &&
         entry.result?.sourceKind === fresh.sourceKind,
     );
     if (sourceMatch >= 0) return sourceMatch;

@@ -27,7 +27,7 @@ jobs:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
 
-      - name: Type-check extension
+      - name: Guard against focused .only tests
         run: npm run test:check-only
 
       - name: Run tests

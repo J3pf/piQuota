@@ -666,7 +666,7 @@ export function buildGroupAccountSuffixes(providers) {
     if (members.length <= 1) continue;
     const identities = members.map(({ provider }) => {
       const redactedAccount = typeof provider.account === "string" ? redact(provider.account).trim() : "";
-      const source = typeof provider.source === "string" ? provider.source : "";
+      const source = typeof provider.source === "string" ? redact(provider.source).trim() : "";
       const validAccount =
         redactedAccount !== "" && redactedAccount !== "unknown" && redactedAccount !== "<email>";
       return {

@@ -638,3 +638,78 @@ test("mergeLastGood survives corrupt null items in last-good.json and distinguis
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("transient Antigravity OAuth refresh allows sticky recovery and buildGroupAccountSuffixes stays redaction-invariant on email paths", async () => {
+  const { fetchQuota: fetchAntigravity } = await import("../src/providers/antigravity.js");
+  const { buildGroupAccountSuffixes, sanitizeReportForExport } = await import("../src/model.js");
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-agy-refresh-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const healthyAgy = provider({
+      family: "antigravity",
+      label: "Antigravity (Pi)",
+      account: "user-1…",
+      source: "/Users/alice@corp.com/.pi/agent/auth.json",
+      updatedAt: new Date(baseNow).toISOString(),
+    });
+    mergeLastGood(
+      { ...report([healthyAgy]), byFamily: { antigravity: [healthyAgy] } },
+      { path, now: baseNow },
+    );
+
+    const degraded = await fetchAntigravity(
+      {
+        family: "antigravity",
+        provider: "google-antigravity",
+        access: "expired-access",
+        refresh: "valid-google-refresh",
+        expiresAtMs: baseNow - 60_000,
+        accountId: "user-1",
+        identity: "user-1",
+        source: "/Users/alice@corp.com/.pi/agent/auth.json",
+        sourceKind: "pi",
+      },
+      {
+        now: baseNow + 60_000,
+        home: dir,
+        fetchFn: async () => {
+          throw new Error("timed out after 15000ms");
+        },
+      },
+    );
+    assert.equal(degraded.ok, false);
+    assert.match(degraded.error ?? "", /Antigravity access token refresh failed:/);
+    assert.equal(degraded.expiresInMin, null, "transient OAuth refresh failure must clear negative expiresInMin");
+
+    const restored = mergeLastGood(
+      { ...report([degraded]), byFamily: { antigravity: [degraded] } },
+      { path, now: baseNow + 60_000 },
+    );
+    assert.deepEqual(restored.restored, ["antigravity"]);
+    assert.equal(restored.report.providers[0].ok, true);
+    assert.equal(restored.report.providers[0].provenance, "sticky-cache");
+
+    // Multi-account suffixes remain identical before and after sanitizeReportForExport even on email-bearing source paths.
+    const rawProviders = [
+      provider({ family: "claude", account: "acct-a", source: "/Users/alice@corp.com/.pi/agent/auth.json" }),
+      provider({ family: "claude", account: "acct-b", source: "/Users/alice@corp.com/.pi/agent/auth.json" }),
+    ];
+    const sanitized = sanitizeReportForExport({
+      engine: "pi-quota",
+      schemaVersion: 1,
+      readOnly: true,
+      generatedAt: new Date(baseNow).toISOString(),
+      sources: ["/Users/alice@corp.com/.pi/agent/auth.json"],
+      warnings: [],
+      providers: rawProviders,
+      byFamily: { claude: rawProviders },
+    });
+    assert.deepEqual(
+      [...buildGroupAccountSuffixes(rawProviders).entries()],
+      [...buildGroupAccountSuffixes(sanitized.providers).entries()],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -22,6 +22,7 @@ import { join } from "node:path";
 
 import { expiresInMinutes } from "../auth/pi-auth.js";
 import { resolveStateDir, writeFileAtomically } from "../fs-utils.js";
+import { isRecoverableError } from "./error-kind.js";
 import {
   asRecord,
   buildWindow,
@@ -349,17 +350,26 @@ export async function fetchQuota(credential, options = {}) {
     options.refresh !== false &&
     Boolean(credential.refresh)
   ) {
+    const error = `Antigravity access token refresh failed: ${freshness.error}`;
     return degradedResult({
       ...base,
-      error: `Antigravity access token refresh failed: ${freshness.error}`,
+      // When refresh failed transiently (network/timeout/5xx), leave expiresInMin null so
+      // sticky last-good recovery is not blocked by the unrefreshed local token timestamp.
+      expiresInMin: isRecoverableError(error) ? null : base.expiresInMin,
+      error,
       now,
     });
   }
   if (!account.access) {
     const error = freshness.error
-      ? `Antigravity access token unusable: ${freshness.error}`
+      ? `Antigravity access token refresh failed: ${freshness.error}`
       : "Antigravity access token is missing from the Pi store";
-    return degradedResult({ ...base, error, now });
+    return degradedResult({
+      ...base,
+      expiresInMin: freshness.error && isRecoverableError(error) ? null : base.expiresInMin,
+      error,
+      now,
+    });
   }
 
   const cachedInfo = readCachedProjectInfo(credential.identity, options);
