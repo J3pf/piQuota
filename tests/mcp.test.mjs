@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PassThrough } from "node:stream";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 
 import {
   createMcpHandler,
@@ -9,6 +14,7 @@ import {
   MCP_PROTOCOL_VERSION,
   runMcpServer,
 } from "../src/mcp/server.js";
+import { parseClaudeStatusline, writeStatuslineSnapshot } from "../src/statusline/ingest.js";
 
 function makeSampleReport() {
   const providers = [
@@ -540,4 +546,205 @@ test("mcp: applies input pause/resume backpressure when queued frames reach maxP
     frames.map((f) => f.id),
     [1, 2, 3, 4],
   );
+});
+
+test("mcp: JD4-001 waits for output backpressure and pending writes to flush before resolving on EOF", async () => {
+  const input = new PassThrough();
+  const err = new PassThrough();
+  /** @type {Buffer[]} */
+  const flushedChunks = [];
+  let completedWrites = 0;
+  let drainEvents = 0;
+
+  const slowOutput = new Writable({
+    highWaterMark: 32,
+    write(chunk, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      setTimeout(() => {
+        flushedChunks.push(buf);
+        completedWrites += 1;
+        callback();
+      }, 15);
+    },
+  });
+  slowOutput.on("drain", () => {
+    drainEvents += 1;
+  });
+
+  const largePadding = "A".repeat(4096);
+  const serverPromise = runMcpServer({
+    input,
+    output: slowOutput,
+    err,
+    handleSignals: false,
+    handler: {
+      handleLine: async (line) => {
+        const msg = JSON.parse(line);
+        return {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { seq: msg.id, payload: `${largePadding}-${msg.id}` },
+        };
+      },
+    },
+  });
+
+  const ids = [1, 2, 3, 4, 5];
+  for (const id of ids) {
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "ping" })}\n`);
+  }
+  input.end();
+
+  const exitCode = await serverPromise;
+  assert.equal(exitCode, 0);
+  assert.ok(drainEvents >= 1, `expected stdout backpressure drain event, got ${drainEvents}`);
+  assert.equal(completedWrites, ids.length, "runMcpServer must wait for all pending writes to flush before resolving");
+
+  const raw = Buffer.concat(flushedChunks).toString("utf-8");
+  const lines = raw.split("\n").filter((line) => line.length > 0);
+  assert.equal(lines.length, ids.length);
+  const frames = lines.map((line) => JSON.parse(line));
+  assert.deepEqual(
+    frames.map((frame) => frame.id),
+    ids,
+  );
+  for (const frame of frames) {
+    assert.equal(frame.result.payload, `${largePadding}-${frame.id}`);
+  }
+});
+
+test("mcp: JD4-I01 rejects unknown tool argument keys with JSON-RPC -32602 and redacted key names", async () => {
+  const requests = [
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { family: ["claude"] } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "recommend_provider", arguments: { force: true } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "explain_diagnostics", arguments: { "alice@example.com": true } },
+    }) + "\n",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "check_incidents", arguments: { checkIncidents: true } },
+    }) + "\n",
+  ];
+
+  const { exitCode, frames, outRaw } = await runStdioSession(requests, {
+    loadQuota: async () => {
+      throw new Error("loadQuota must not run when unknown argument keys are supplied");
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(frames.length, 4);
+
+  assert.equal(frames[0].id, 1);
+  assert.equal(frames[0].error.code, -32602);
+  assert.match(frames[0].error.message, /unknown argument "family" for tool "get_quota"/);
+
+  assert.equal(frames[1].id, 2);
+  assert.equal(frames[1].error.code, -32602);
+  assert.match(frames[1].error.message, /unknown argument "force" for tool "recommend_provider"/);
+
+  assert.equal(frames[2].id, 3);
+  assert.equal(frames[2].error.code, -32602);
+  assert.match(frames[2].error.message, /unknown argument "<email>" for tool "explain_diagnostics"/);
+  assert.equal(outRaw.includes("alice@example.com"), false);
+
+  assert.equal(frames[3].id, 4);
+  assert.equal(frames[3].error.code, -32602);
+  assert.match(frames[3].error.message, /unknown argument "checkIncidents" for tool "check_incidents"/);
+});
+
+test("mcp: JD4-I02 noHistory skips creating or mutating history.json on fresh MCP quota loads", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-quota-mcp-nohist-"));
+  try {
+    const home = join(root, "home");
+    const cacheHome = join(root, "cache");
+    const stateHome = join(root, "state");
+    const authPath = join(root, "auth.json");
+    writeFileSync(authPath, "{}");
+
+    const env = {
+      HOME: home,
+      XDG_CACHE_HOME: cacheHome,
+      XDG_STATE_HOME: stateHome,
+      PI_QUOTA_AUTH_PATH: authPath,
+    };
+
+    const nowMs = Date.now();
+    const parsed = parseClaudeStatusline(
+      {
+        rate_limits: {
+          five_hour: {
+            used_percentage: 25,
+            resets_at: new Date(nowMs + 7200_000).toISOString(),
+          },
+        },
+      },
+      nowMs,
+    );
+    assert.ok(parsed);
+    const written = writeStatuslineSnapshot("claude", parsed, { env, now: nowMs });
+    assert.equal(written.ok, true);
+
+    const historyPath = join(stateHome, "pi-quota", "history.json");
+    assert.equal(existsSync(historyPath), false);
+
+    // 1. Direct handler with noHistory: true skips history.json creation.
+    const handlerNoHist = createMcpHandler({ env, noCache: true, noHistory: true });
+    const resNoHist = await handlerNoHist({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: ["claude"] } },
+    });
+    assert.equal(resNoHist?.result?.isError, false);
+    assert.equal(resNoHist?.result?.structuredContent?.providers?.[0]?.ok, true);
+    assert.equal(existsSync(historyPath), false, "noHistory: true must not create history.json");
+
+    // 2. CLI `piquota mcp --no-history --no-cache` forwards args.noHistory and keeps history.json absent.
+    const cliPath = fileURLToPath(new URL("../bin/piquota.js", import.meta.url));
+    const cliStdout = execFileSync(process.execPath, [cliPath, "mcp", "--no-history", "--no-cache"], {
+      env: { ...env, PATH: process.env.PATH },
+      input:
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "get_quota", arguments: { families: ["claude"] } },
+        }) + "\n",
+      encoding: "utf-8",
+    });
+    const cliFrame = JSON.parse(cliStdout.trim());
+    assert.equal(cliFrame.id, 2);
+    assert.equal(cliFrame.result.isError, false);
+    assert.equal(cliFrame.result.structuredContent?.providers?.[0]?.ok, true);
+    assert.equal(existsSync(historyPath), false, "piquota mcp --no-history must not create history.json");
+
+    // 3. Control: without noHistory, the exact same fresh load creates history.json.
+    const handlerWithHist = createMcpHandler({ env, noCache: true });
+    const resWithHist = await handlerWithHist({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "get_quota", arguments: { families: ["claude"] } },
+    });
+    assert.equal(resWithHist?.result?.isError, false);
+    assert.equal(existsSync(historyPath), true, "default MCP load without noHistory must record history.json");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -130,6 +130,11 @@ export const MCP_TOOLS = Object.freeze([
   }),
 ]);
 
+/** @type {Map<string, Set<string>>} */
+const TOOL_ALLOWED_KEYS = new Map(
+  MCP_TOOLS.map((tool) => [tool.name, new Set(Object.keys(tool.inputSchema.properties ?? {}))]),
+);
+
 /**
  * Resource descriptors published by `resources/list`.
  */
@@ -302,6 +307,7 @@ function isWarmHealthyReport(report) {
  *   ttlMs?: number,
  *   timeoutMs?: number,
  *   noCache?: boolean,
+ *   noHistory?: boolean,
  * }} serverOptions
  * @returns {(args: { families?: string[], force?: boolean, checkIncidents?: boolean }) => Promise<any>}
  */
@@ -351,10 +357,12 @@ function createDefaultLoadQuota(serverOptions) {
       report = mergeLastGood(report, { env, home: serverOptions.home }).report;
     }
 
-    try {
-      report = attachHistoryToReport(report, { env, home: serverOptions.home, record: !cached });
-    } catch {
-      // Rolling history is strictly best-effort and never breaks MCP responses.
+    if (serverOptions.noHistory !== true) {
+      try {
+        report = attachHistoryToReport(report, { env, home: serverOptions.home, record: !cached });
+      } catch {
+        // Rolling history is strictly best-effort and never breaks MCP responses.
+      }
     }
 
     return report;
@@ -394,6 +402,7 @@ function logDiagnostic(errStream, message) {
  *   ttlMs?: number,
  *   timeoutMs?: number,
  *   noCache?: boolean,
+ *   noHistory?: boolean,
  *   nowFn?: () => number,
  *   err?: NodeJS.WritableStream | ((text: string) => void),
  *   loadQuota?: (args: { families?: string[], force?: boolean, checkIncidents?: boolean }) => Promise<any>,
@@ -422,6 +431,16 @@ export function createMcpHandler(options = {}) {
    * @param {Record<string, unknown>} rawArgs
    */
   async function invokeTool(name, rawArgs) {
+    const allowedKeys = TOOL_ALLOWED_KEYS.get(name);
+    if (!allowedKeys) {
+      throw new InvalidParamsError(`Invalid params: unknown tool "${name}"`);
+    }
+    for (const key of Object.keys(rawArgs)) {
+      if (!allowedKeys.has(key)) {
+        throw new InvalidParamsError(`Invalid params: unknown argument "${redact(key)}" for tool "${name}"`);
+      }
+    }
+
     /** @type {string[] | undefined} */
     let families;
     /** @type {boolean} */
@@ -440,8 +459,6 @@ export function createMcpHandler(options = {}) {
       families = parseFamiliesArg(rawArgs.families);
     } else if (name === "check_incidents") {
       families = parseFamiliesArg(rawArgs.families);
-    } else {
-      throw new InvalidParamsError(`Invalid params: unknown tool "${name}"`);
     }
 
     try {
@@ -721,6 +738,14 @@ export function runMcpServer(options = {}) {
     let draining = false;
     let paused = false;
     let droppingOversized = false;
+    let finishingEof = false;
+    let outputClosed = false;
+    let pendingWrites = 0;
+
+    /** @type {Set<() => void>} */
+    const flushWaiters = new Set();
+    /** @type {Set<() => void>} */
+    const stopWaiters = new Set();
 
     /** @type {Buffer[]} */
     let chunks = [];
@@ -729,11 +754,77 @@ export function runMcpServer(options = {}) {
     /** @type {Array<{ type: "line", text: string } | { type: "oversized" }>} */
     const queue = [];
 
-    const writeFrame = (frame) => {
-      if (stopped || !frame) return;
+    const notifyFlushWaiters = () => {
+      if (pendingWrites === 0 || stopped || outputClosed) {
+        for (const resolve of flushWaiters) {
+          resolve();
+        }
+        flushWaiters.clear();
+      }
+    };
+
+    const flushOutput = () => {
+      if (stopped || outputClosed || pendingWrites === 0) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        flushWaiters.add(() => resolve(undefined));
+      });
+    };
+
+    const waitForDrain = async () => {
+      if (stopped || outputClosed || typeof output.once !== "function") return;
+      /** @type {() => void} */
+      let finish = () => {};
       try {
-        output.write(`${JSON.stringify(frame)}\n`);
+        await new Promise((resolve) => {
+          let settled = false;
+          finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve(undefined);
+          };
+          stopWaiters.add(finish);
+          output.once("drain", finish);
+          output.once("error", finish);
+          output.once("close", finish);
+        });
+      } finally {
+        output.off?.("drain", finish);
+        output.off?.("error", finish);
+        output.off?.("close", finish);
+        stopWaiters.delete(finish);
+      }
+    };
+
+    const writeFrame = async (frame) => {
+      if (stopped || outputClosed || !frame) return;
+      const payload = `${JSON.stringify(frame)}\n`;
+      let settled = false;
+      const markDone = () => {
+        if (settled) return;
+        settled = true;
+        pendingWrites = Math.max(0, pendingWrites - 1);
+        notifyFlushWaiters();
+      };
+      pendingWrites += 1;
+      let ok = true;
+      try {
+        ok = output.write(payload, (error) => {
+          markDone();
+          if (error) {
+            if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+              stop(0);
+              return;
+            }
+            logDiagnostic(
+              errStream,
+              `piquota mcp output write failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`,
+            );
+          }
+        });
       } catch (error) {
+        markDone();
         if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
           stop(0);
           return;
@@ -742,6 +833,11 @@ export function runMcpServer(options = {}) {
           errStream,
           `piquota mcp output write failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`,
         );
+        return;
+      }
+
+      if (ok === false && !stopped && !outputClosed) {
+        await waitForDrain();
       }
     };
 
@@ -750,6 +846,7 @@ export function runMcpServer(options = {}) {
       input.off?.("end", onEnd);
       input.off?.("error", onInputError);
       output.off?.("error", onOutputError);
+      output.off?.("close", onOutputClose);
       if (handleSignals) {
         process.off("SIGINT", onSignal);
         process.off("SIGTERM", onSignal);
@@ -759,8 +856,25 @@ export function runMcpServer(options = {}) {
     const stop = (code = 0) => {
       if (stopped) return;
       stopped = true;
+      for (const wake of stopWaiters) {
+        wake();
+      }
+      stopWaiters.clear();
+      notifyFlushWaiters();
       cleanup();
       resolveRun(code);
+    };
+
+    const finishOnEof = async () => {
+      if (stopped || finishingEof) return;
+      finishingEof = true;
+      try {
+        await flushOutput();
+      } finally {
+        if (!stopped) {
+          stop(0);
+        }
+      }
     };
 
     const maybeResumeInput = () => {
@@ -778,7 +892,7 @@ export function runMcpServer(options = {}) {
           const item = queue.shift();
           if (!item) continue;
           if (item.type === "oversized") {
-            writeFrame(
+            await writeFrame(
               errorResponse(null, ERR_PARSE, `Parse error: message exceeded ${maxLineBytes} byte limit`),
             );
             maybeResumeInput();
@@ -786,7 +900,7 @@ export function runMcpServer(options = {}) {
           }
           const response = await handler.handleLine(item.text);
           if (response) {
-            writeFrame(response);
+            await writeFrame(response);
           }
           maybeResumeInput();
         }
@@ -802,7 +916,7 @@ export function runMcpServer(options = {}) {
         } else {
           maybeResumeInput();
           if (!stopped && eofReached) {
-            stop(0);
+            void finishOnEof();
           }
         }
       }
@@ -896,7 +1010,7 @@ export function runMcpServer(options = {}) {
       if (queue.length > 0) {
         void drain();
       } else if (!draining) {
-        stop(0);
+        void finishOnEof();
       }
     };
 
@@ -916,6 +1030,11 @@ export function runMcpServer(options = {}) {
       stop(0);
     };
 
+    const onOutputClose = () => {
+      outputClosed = true;
+      notifyFlushWaiters();
+    };
+
     const onSignal = () => {
       stop(0);
     };
@@ -924,6 +1043,7 @@ export function runMcpServer(options = {}) {
     input.on("end", onEnd);
     input.on("error", onInputError);
     output.on("error", onOutputError);
+    output.on?.("close", onOutputClose);
     if (handleSignals) {
       process.on("SIGINT", onSignal);
       process.on("SIGTERM", onSignal);

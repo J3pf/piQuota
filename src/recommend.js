@@ -410,7 +410,9 @@ export function renderRecommendation(rec, paint = plainPalette()) {
     const scoreText = item.score.toFixed(1).padStart(5);
     const resetSuffix =
       item.resetsInSec !== null && Number.isFinite(item.resetsInSec)
-        ? ` · resets in ${humanDuration(item.resetsInSec)}`
+        ? item.resetsInSec <= 0
+          ? " · resetting now"
+          : ` · resets in ${humanDuration(item.resetsInSec)}`
         : "";
     lines.push(
       `  ${apply("dim", rankNum)} ${apply(key, glyph)} ${i === 0 ? apply("bold", safeLabel) : safeLabel}  ${apply(key, scoreText)}  ${apply("dim", `${redact(item.reason)}${resetSuffix}`)}`,

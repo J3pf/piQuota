@@ -371,6 +371,7 @@ async function main() {
       ttlMs: args.ttlMs,
       timeoutMs: args.timeoutMs,
       noCache: args.noCache,
+      noHistory: args.noHistory,
     });
   }
 

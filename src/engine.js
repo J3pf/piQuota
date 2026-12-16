@@ -19,7 +19,7 @@ import {
 import { loadAgyCredential, resolveAgySource } from "./auth/agy-auth.js";
 import { loadClaudeCodeCredential, loadClaudeCodeCredentialAsync } from "./auth/claude-code-auth.js";
 import { redact } from "./http.js";
-import { degradedResult, displayIdentity, selectPrimaryWindow } from "./model.js";
+import { computeWindowPace, degradedResult, displayIdentity, selectPrimaryWindow } from "./model.js";
 import {
   backoffKey,
   backoffState,
@@ -914,6 +914,13 @@ export async function collectQuota(options = {}) {
   // Stamp the primary window so the terminal, the Pi TUI and external JSON
   // consumers all agree on which window represents a provider, with no duplicated rules.
   for (const provider of providers) {
+    if (options.env !== undefined && Array.isArray(provider.windows)) {
+      for (const win of provider.windows) {
+        if (win && typeof win === "object" && "pace" in win) {
+          win.pace = computeWindowPace(win, now, { env });
+        }
+      }
+    }
     provider.primaryWindowId = selectPrimaryWindow(provider.windows ?? [])?.id ?? null;
   }
 

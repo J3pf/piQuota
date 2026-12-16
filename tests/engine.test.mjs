@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { collectQuota, enabledFamilies } from "../src/engine.js";
+import { fetchQuota as fetchCodex } from "../src/providers/codex.js";
 import { backoffKey, backoffState, clearBackoff, readBackoff, recordBackoff, resolveBackoffDir, resolveBackoffPath } from "../src/providers/backoff.js";
 import { clearCache, readCache, withCache, writeCache } from "../src/cache.js";
 import { parseAgyStatusline, parseClaudeStatusline, writeStatuslineSnapshot } from "../src/statusline/ingest.js";
@@ -1944,6 +1945,117 @@ test("collectQuota lazily checks public statuspages only when checkIncidents: tr
     });
     assert.equal(withCheck.byFamily.codex[0].providerIncident, undefined);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD4-002: collectQuota and fetchCodex honor options.env PI_QUOTA_PACE_WORKDAYS without ambient process.env leakage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-pace-env-"));
+  const prevWorkdays = process.env.PI_QUOTA_PACE_WORKDAYS;
+  try {
+    // Wednesday 2026-10-14 12:00 UTC; weekly window resets Saturday 2026-10-17 12:00 UTC (3 days remaining).
+    const testNow = Date.parse("2026-10-14T12:00:00.000Z");
+    const weeklyResetSec = Math.floor(Date.parse("2026-10-17T12:00:00.000Z") / 1000);
+    const shortResetSec = Math.floor((testNow + 3 * 3600 * 1000) / 1000);
+
+    const authPath = join(dir, "auth.json");
+    writeFileSync(
+      authPath,
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "sk-ant-oat01-FAKE-pace", expires: testNow + 3_600_000 },
+        "openai-codex": { type: "oauth", access: "codex-access-FAKE-pace", expires: testNow + 3_600_000 },
+      }),
+    );
+
+    const { fetchFn } = routedFetch([
+      [
+        "api.anthropic.com",
+        () =>
+          jsonResponse({
+            five_hour: { utilization: 30, resets_at: new Date(shortResetSec * 1000).toISOString() },
+            seven_day: { utilization: 45, resets_at: new Date(weeklyResetSec * 1000).toISOString() },
+          }),
+      ],
+      [
+        "wham/usage",
+        () =>
+          jsonResponse({
+            plan_type: "plus",
+            rate_limit: {
+              primary_window: { used_percent: 30, limit_window_seconds: 18000, reset_at: shortResetSec },
+              secondary_window: { used_percent: 45, limit_window_seconds: 604800, reset_at: weeklyResetSec },
+            },
+          }),
+      ],
+    ]);
+
+    // 1. Ambient process.env unset, explicit options.env enables workdays -> live weekly pace uses workdays mode.
+    delete process.env.PI_QUOTA_PACE_WORKDAYS;
+    const workdaysReport = await collectQuota({
+      paths: [authPath],
+      claudeCodePaths: [],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      families: ["claude", "codex"],
+      now: testNow,
+      home: dir,
+      fetchFn,
+      env: { PI_QUOTA_PACE_WORKDAYS: "1" },
+      stores: [],
+      allowBrowser: false,
+    });
+    const claudeWeeklyWork = workdaysReport.byFamily.claude[0].windows.find((w) => w.id === "weekly");
+    const codexWeeklyWork = workdaysReport.byFamily.codex[0].windows.find((w) => w.id === "weekly");
+    assert.equal(claudeWeeklyWork?.pace?.mode, "workdays");
+    assert.equal(codexWeeklyWork?.pace?.mode, "workdays");
+
+    // 2. Ambient process.env has PI_QUOTA_PACE_WORKDAYS=1, explicit env: {} must NOT leak ambient setting.
+    process.env.PI_QUOTA_PACE_WORKDAYS = "1";
+    const isolatedReport = await collectQuota({
+      paths: [authPath],
+      claudeCodePaths: [],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      families: ["claude", "codex"],
+      now: testNow,
+      home: dir,
+      fetchFn,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    const claudeWeeklyCal = isolatedReport.byFamily.claude[0].windows.find((w) => w.id === "weekly");
+    const codexWeeklyCal = isolatedReport.byFamily.codex[0].windows.find((w) => w.id === "weekly");
+    assert.equal(claudeWeeklyCal?.pace?.mode, undefined);
+    assert.equal(codexWeeklyCal?.pace?.mode, undefined);
+
+    // 3. Direct fetchCodex(cred, { env }) also honors explicit env without ambient leakage.
+    const directCred = {
+      family: "codex",
+      provider: "openai-codex",
+      access: "codex-access-FAKE-pace",
+      refresh: null,
+      expires: testNow + 3_600_000,
+      accountId: "acct_pace",
+      planType: "plus",
+      source: authPath,
+    };
+    const directWorkdays = await fetchCodex(directCred, {
+      now: testNow,
+      fetchFn,
+      fetchResetCredits: false,
+      env: { PI_QUOTA_PACE_WORKDAYS: "1" },
+    });
+    assert.equal(directWorkdays.windows.find((w) => w.id === "weekly")?.pace?.mode, "workdays");
+
+    const directCalendar = await fetchCodex(directCred, {
+      now: testNow,
+      fetchFn,
+      fetchResetCredits: false,
+      env: {},
+    });
+    assert.equal(directCalendar.windows.find((w) => w.id === "weekly")?.pace?.mode, undefined);
+  } finally {
+    if (prevWorkdays === undefined) delete process.env.PI_QUOTA_PACE_WORKDAYS;
+    else process.env.PI_QUOTA_PACE_WORKDAYS = prevWorkdays;
     rmSync(dir, { recursive: true, force: true });
   }
 });

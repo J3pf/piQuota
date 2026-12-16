@@ -1390,3 +1390,33 @@ test("buildRecord and buildRecords pass sanitized resetCredits through to Omarch
   assert.equal("resetCredits" in multi[0].record.accounts[1], false);
 });
 
+test("JD4-I05: extractResetCredits rejects boolean available: true while preserving numeric available counts", () => {
+  const boolCredits = buildRecord(
+    provider({
+      family: "codex",
+      label: "Codex (Pi)",
+      resetCredits: /** @type {any} */ ({
+        available: true,
+        nextExpiresAt: "2026-10-20T00:00:00.000Z",
+        expirations: ["2026-10-20T00:00:00.000Z"],
+      }),
+    }),
+    { now: NOW },
+  );
+  assert.equal("resetCredits" in boolCredits.record, false);
+
+  const numericCredits = buildRecord(
+    provider({
+      family: "codex",
+      label: "Codex (Pi)",
+      resetCredits: {
+        available: 2,
+        nextExpiresAt: "2026-10-20T00:00:00.000Z",
+        expirations: ["2026-10-20T00:00:00.000Z"],
+      },
+    }),
+    { now: NOW },
+  );
+  assert.equal(numericCredits.record.resetCredits?.available, 2);
+});
+

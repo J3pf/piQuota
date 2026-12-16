@@ -87,6 +87,8 @@ export function parseResetCredits(raw) {
   if (!raw || typeof raw !== "object") return null;
 
   const obj = Array.isArray(raw) ? null : record(raw);
+  if (obj?.available === false) return null;
+
   const rawItems = Array.isArray(raw)
     ? raw
     : Array.isArray(obj?.items)
@@ -106,8 +108,10 @@ export function parseResetCredits(raw) {
     for (const entry of rawItems) {
       if (typeof entry === "string" || typeof entry === "number") {
         const ts = parseExpirationTimestamp(entry);
-        if (ts) expirationSet.add(ts);
-        activeCount += 1;
+        if (ts) {
+          expirationSet.add(ts);
+          activeCount += 1;
+        }
         continue;
       }
       const item = record(entry);
@@ -143,15 +147,22 @@ export function parseResetCredits(raw) {
     }
   }
 
-  const explicitCount = obj
-    ? finiteNumber(
-        obj.available ??
-          obj.available_credits ??
-          obj.availableCredits ??
-          obj.count ??
-          (!Array.isArray(obj.credits) ? obj.credits : undefined),
-      )
-    : null;
+  let explicitCount = /** @type {number | null} */ (null);
+  if (obj) {
+    for (const candidate of [
+      obj.available,
+      obj.available_credits,
+      obj.availableCredits,
+      obj.count,
+      !Array.isArray(obj.credits) ? obj.credits : undefined,
+    ]) {
+      const n = finiteNumber(candidate);
+      if (n !== null) {
+        explicitCount = n;
+        break;
+      }
+    }
+  }
 
   const available =
     explicitCount !== null
@@ -191,7 +202,7 @@ function record(value) {
  * @param {Record<string, unknown>} window
  * @param {string} fallbackId
  * @param {number} now
- * @param {{ id?: string, label?: string }} [overrides]
+ * @param {{ id?: string, label?: string, env?: Record<string, string | undefined> }} [overrides]
  * @returns {import("../model.js").QuotaWindow | null}
  */
 function windowFromRateLimit(window, fallbackId, now, overrides = {}) {
@@ -222,12 +233,13 @@ function windowFromRateLimit(window, fallbackId, now, overrides = {}) {
     resetsAt: resets.resetsAt,
     windowSeconds,
     now,
+    env: overrides.env,
   });
 }
 
 /**
  * @param {import("../auth/pi-auth.js").PiCredential} credential
- * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, expiresInMin?: number | null, fetchResetCredits?: boolean }} [options]
+ * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, expiresInMin?: number | null, fetchResetCredits?: boolean, env?: Record<string, string | undefined> }} [options]
  * @returns {Promise<import("../model.js").QuotaResult>}
  */
 export async function fetchQuota(credential, options = {}) {
@@ -310,11 +322,11 @@ export async function fetchQuota(credential, options = {}) {
   const primary = record(rateLimit.primary_window);
   const secondary = record(rateLimit.secondary_window);
   if (primary) {
-    const window = windowFromRateLimit(primary, "5h", now);
+    const window = windowFromRateLimit(primary, "5h", now, { env: options.env });
     if (window) windows.push(window);
   }
   if (secondary) {
-    const window = windowFromRateLimit(secondary, "weekly", now);
+    const window = windowFromRateLimit(secondary, "weekly", now, { env: options.env });
     if (window) windows.push(window);
   }
 
@@ -324,6 +336,7 @@ export async function fetchQuota(credential, options = {}) {
     const window = windowFromRateLimit(codeReviewPrimary, "code-review", now, {
       id: "code-review",
       label: "Code review",
+      env: options.env,
     });
     if (window) windows.push(window);
   }
@@ -357,6 +370,7 @@ export async function fetchQuota(credential, options = {}) {
         const window = windowFromRateLimit(rawWin, fallbackId, now, {
           id,
           label: `${safeName} · ${kindTag}`,
+          env: options.env,
         });
         if (window) {
           usedIds.add(id);

@@ -19,6 +19,7 @@
  */
 
 import { redact } from "../http.js";
+import { finiteNumber } from "../model.js";
 import { errorKind } from "../providers/error-kind.js";
 
 export const RECORD_PREFIX = "pi-";
@@ -284,8 +285,8 @@ function extractResetCredits(provider) {
   if (!provider?.ok || !provider.resetCredits || typeof provider.resetCredits !== "object") {
     return undefined;
   }
-  const rawAvailable = Number(provider.resetCredits.available);
-  const available = Number.isFinite(rawAvailable) ? Math.floor(rawAvailable) : 0;
+  const rawAvailable = finiteNumber(provider.resetCredits.available);
+  const available = rawAvailable !== null ? Math.floor(rawAvailable) : 0;
   if (available <= 0) {
     return undefined;
   }

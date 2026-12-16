@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { fetchQuota as fetchClaude } from "../src/providers/claude.js";
-import { fetchQuota as fetchCodex } from "../src/providers/codex.js";
+import { fetchQuota as fetchCodex, parseResetCredits } from "../src/providers/codex.js";
 import { fetchQuota as fetchAntigravity } from "../src/providers/antigravity.js";
 import { fetchQuota as fetchOpenCodeGo } from "../src/providers/opencode-go.js";
 import { fetchQuota as fetchCopilot } from "../src/providers/copilot.js";
@@ -1327,4 +1327,36 @@ test("codex parallelizes reset-credits fetch, memoizes 404/403 only on healthy u
   const expiredRes = await fetchCodex(credential, { now: NOW, fetchFn: fetchExpired, expiresInMin: -5 });
   assert.equal(expiredRes.ok, false);
   assert.equal(expiredCreditsCalls, 0);
+});
+
+test("JD4-I03: parseResetCredits handles boolean available flags and ignores invalid primitive items", () => {
+  // 1. Boolean available: true must not shadow numeric count/items.
+  assert.deepEqual(parseResetCredits({ available: true, count: 2 }), {
+    available: 2,
+    nextExpiresAt: null,
+    expirations: [],
+  });
+
+  // 2. Boolean available: false returns null immediately even when items/count are present.
+  assert.equal(
+    parseResetCredits({
+      available: false,
+      count: 3,
+      items: [{ expires_at: "2030-01-10T00:00:00.000Z", status: "available" }],
+    }),
+    null,
+  );
+
+  // 3. Primitive items without a valid expiration timestamp must not increment activeCount.
+  assert.deepEqual(
+    parseResetCredits({
+      items: ["not-a-timestamp", 42, "2030-01-10T00:00:00.000Z", ""],
+    }),
+    {
+      available: 1,
+      nextExpiresAt: "2030-01-10T00:00:00.000Z",
+      expirations: ["2030-01-10T00:00:00.000Z"],
+    },
+  );
+  assert.equal(parseResetCredits({ items: ["garbage", 123] }), null);
 });

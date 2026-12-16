@@ -495,3 +495,25 @@ test("recommendProvider: exposes numeric runsOutInSec and recentBurnPctPerHour o
   assert.equal(byFamily.codex.runsOutInSec, null);
   assert.equal(byFamily.codex.recentBurnPctPerHour, null);
 });
+
+test("JD4-I04: renderRecommendation renders resetsInSec <= 0 as 'resetting now' instead of 'resets in now'", () => {
+  const rec = recommendProvider({
+    providers: [
+      makeProvider({
+        family: "claude",
+        label: "Claude Resetting",
+        windows: [{ id: "5h", label: "5h", usedPercent: 20, remainingPercent: 80, resetsInSec: 0 }],
+      }),
+      makeProvider({
+        family: "codex",
+        label: "Codex Positive",
+        windows: [{ id: "5h", label: "5h", usedPercent: 30, remainingPercent: 70, resetsInSec: 7200 }],
+      }),
+    ],
+  });
+
+  const lines = renderRecommendation(rec, plainPalette());
+  assert.match(lines[1], /· resetting now/);
+  assert.equal(lines[1].includes("resets in now"), false);
+  assert.match(lines[2], /· resets in 2h 0m/);
+});
