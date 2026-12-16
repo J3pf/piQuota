@@ -125,7 +125,7 @@ export function renderWaybarJson(providers, meta = {}) {
       provider.resetCredits &&
       typeof provider.resetCredits.available === "number" &&
       Number.isFinite(provider.resetCredits.available) &&
-      provider.resetCredits.available > 0
+      Math.floor(provider.resetCredits.available) > 0
     ) {
       const count = Math.floor(provider.resetCredits.available);
       headerParts.push(escapePango(`${count} reset ${count === 1 ? "credit" : "credits"}`));

@@ -285,7 +285,8 @@ function extractResetCredits(provider) {
     return undefined;
   }
   const rawAvailable = Number(provider.resetCredits.available);
-  if (!Number.isFinite(rawAvailable) || rawAvailable <= 0) {
+  const available = Number.isFinite(rawAvailable) ? Math.floor(rawAvailable) : 0;
+  if (available <= 0) {
     return undefined;
   }
   const parseIso = (value) => {
@@ -298,7 +299,7 @@ function extractResetCredits(provider) {
     : [];
   const nextExpiresAt = parseIso(provider.resetCredits.nextExpiresAt) ?? expirations[0] ?? null;
   return {
-    available: Math.floor(rawAvailable),
+    available,
     nextExpiresAt,
     expirations,
   };

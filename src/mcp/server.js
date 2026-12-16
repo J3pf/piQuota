@@ -195,16 +195,20 @@ function redactDeep(value, seen = new WeakSet()) {
     return /** @type {T} */ (null);
   }
   seen.add(value);
-  if (Array.isArray(value)) {
-    return /** @type {T} */ (value.map((item) => redactDeep(item, seen)));
+  try {
+    if (Array.isArray(value)) {
+      return /** @type {T} */ (value.map((item) => redactDeep(item, seen)));
+    }
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined) continue;
+      out[key] = redactDeep(entry, seen);
+    }
+    return /** @type {T} */ (out);
+  } finally {
+    seen.delete(value);
   }
-  /** @type {Record<string, unknown>} */
-  const out = {};
-  for (const [key, entry] of Object.entries(value)) {
-    if (entry === undefined) continue;
-    out[key] = redactDeep(entry, seen);
-  }
-  return /** @type {T} */ (out);
 }
 
 /**

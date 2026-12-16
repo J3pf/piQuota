@@ -199,7 +199,7 @@ export function renderProviderLines(provider, paint, contentWidth = MAX_WIDTH) {
     provider.resetCredits &&
     typeof provider.resetCredits.available === "number" &&
     Number.isFinite(provider.resetCredits.available) &&
-    provider.resetCredits.available > 0
+    Math.floor(provider.resetCredits.available) > 0
   ) {
     const count = Math.floor(provider.resetCredits.available);
     meta.push(`${count} reset ${count === 1 ? "credit" : "credits"}`);

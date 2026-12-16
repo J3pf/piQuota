@@ -11,14 +11,7 @@ import {
 } from "../src/mcp/server.js";
 
 function makeSampleReport() {
-  return {
-    engine: "pi-quota",
-    schemaVersion: 1,
-    readOnly: true,
-    generatedAt: "2026-12-16T21:00:00.000Z",
-    sources: ["/home/tester/.pi/agent/auth.json"],
-    warnings: ["claude: token for alice@example.com failed with Bearer sk-ant-api03-verysecret99999"],
-    providers: [
+  const providers = [
       {
         family: "claude",
         label: "Claude (Claude Code CLI)",
@@ -87,8 +80,19 @@ function makeSampleReport() {
           },
         ],
       },
-    ],
-    byFamily: {},
+    ];
+  return {
+    engine: "pi-quota",
+    schemaVersion: 1,
+    readOnly: true,
+    generatedAt: "2026-12-16T21:00:00.000Z",
+    sources: ["/home/tester/.pi/agent/auth.json"],
+    warnings: ["claude: token for alice@example.com failed with Bearer sk-ant-api03-verysecret99999"],
+    providers,
+    byFamily: {
+      claude: [providers[0]],
+      antigravity: [providers[1]],
+    },
   };
 }
 
@@ -253,12 +257,18 @@ test("mcp: handles initialize, silent notifications/initialized, ping, tools/lis
   assert.deepEqual(frames[3].result.structuredContent, quotaPayload);
   assert.equal(quotaPayload.providers[0].account, "<email>");
   assert.equal(quotaPayload.providers[0].windows[0].note, "owner <email>");
+  assert.equal(quotaPayload.byFamily.claude[0].family, "claude");
+  assert.equal(quotaPayload.byFamily.claude[0].account, "<email>");
+  assert.equal(quotaPayload.byFamily.antigravity[0].family, "antigravity");
 
   // 5. tools/call -> recommend_provider
   assert.equal(frames[4].result.isError, false);
   const recPayload = frames[4].result.structuredContent;
   assert.equal(recPayload.best.family, "antigravity");
   assert.equal(recPayload.best.score, 94);
+  assert.equal(recPayload.ranked.length, 2);
+  assert.deepEqual(recPayload.ranked[0], recPayload.best);
+  assert.equal(recPayload.ranked[1].family, "claude");
   assert.equal(recPayload.summary, "Use Antigravity (agy CLI) — 94% left, on pace");
 
   // 6. tools/call -> explain_diagnostics

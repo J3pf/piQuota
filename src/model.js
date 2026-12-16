@@ -668,6 +668,7 @@ export function sanitizeQuotaResultForExport(result) {
   if ("resetCredits" in result) {
     if (result.resetCredits && typeof result.resetCredits === "object") {
       const available = finiteNumber(result.resetCredits.available);
+      const floored = available !== null ? Math.floor(available) : 0;
       const expirations = Array.isArray(result.resetCredits.expirations)
         ? result.resetCredits.expirations
             .map(sanitizeIsoTimestamp)
@@ -675,9 +676,9 @@ export function sanitizeQuotaResultForExport(result) {
         : [];
       const nextExpiresAt = sanitizeIsoTimestamp(result.resetCredits.nextExpiresAt) ?? expirations[0] ?? null;
       sanitized.resetCredits =
-        available !== null && available > 0
+        floored > 0
           ? {
-              available: Math.floor(available),
+              available: floored,
               nextExpiresAt,
               expirations,
             }
