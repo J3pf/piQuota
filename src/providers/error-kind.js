@@ -32,37 +32,39 @@ export const ERROR_KINDS = ["transient", "throttle", "expired", "auth", "missing
 
 /** @typedef {"transient" | "throttle" | "expired" | "auth" | "missing" | "unknown"} ErrorKind */
 
+const EXPIRED_RE =
+  /token expired|token -\d+m|expires in -\d+|sign-in expired|API key expired|re-authenticate|expired or rejected|rejected by .*zen|rejected; run \/login|reconnect OpenCode in Pi/i;
+const THROTTLE_RE = /HTTP 429|rate limit(?:ed)?|backing off|throttle/i;
+const TRANSIENT_RE =
+  /HTTP 5\d\d|timed out|timeout|ECONNRESET|socket|network|fetch failed|ENOTFOUND|ETIMEDOUT|EPIPE|ECONNREFUSED|aborted|hang up/i;
+const EXPLICIT_AUTH_RE =
+  /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|revoked|token rejected|not signed in|API key rejected|access token unusable/i;
+const REFRESH_FAILED_RE = /access token refresh failed/i;
+const MISSING_RE =
+  /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i;
+
 /**
  * @param {string | null | undefined} error
  * @returns {ErrorKind}
  */
 export function errorKind(error) {
   if (!error || typeof error !== "string") return "unknown";
-  if (
-    /token expired|token -\d+m|expires in -\d+|sign-in expired|API key expired|re-authenticate|expired or rejected|rejected by .*zen|rejected; run \/login|reconnect OpenCode in Pi/i.test(
-      error,
-    )
-  ) {
+  if (EXPIRED_RE.test(error)) {
     return "expired";
   }
-  if (/HTTP 429|rate limited|backing off|throttle/i.test(error)) {
+  if (THROTTLE_RE.test(error)) {
     return "throttle";
   }
-  if (
-    /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|token rejected|not signed in|API key rejected|access token refresh failed|access token unusable/i.test(
-      error,
-    )
-  ) {
+  if (EXPLICIT_AUTH_RE.test(error)) {
     return "auth";
   }
-  if (
-    /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i.test(
-      error,
-    )
-  ) {
+  if (REFRESH_FAILED_RE.test(error)) {
+    return TRANSIENT_RE.test(error) ? "transient" : "auth";
+  }
+  if (MISSING_RE.test(error)) {
     return "missing";
   }
-  if (/HTTP 5\d\d|timed out|timeout|ECONNRESET|socket|network|fetch failed|ENOTFOUND|ETIMEDOUT|EPIPE|ECONNREFUSED|aborted|hang up/i.test(error)) {
+  if (TRANSIENT_RE.test(error)) {
     return "transient";
   }
   return "unknown";

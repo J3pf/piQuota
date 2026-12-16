@@ -9,21 +9,20 @@
  * any token.
  */
 
-import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, stringValue } from "../model.js";
+import {
+  asRecord,
+  buildWindow,
+  calendarMonthSeconds,
+  clampPercent,
+  degradedResult,
+  displayIdentity,
+  finiteNumber,
+  parseReset,
+  stringValue,
+} from "../model.js";
 import { requestJson } from "../http.js";
 
 const COPILOT_USER_URL = "https://api.github.com/copilot_internal/user";
-const THIRTY_DAYS_SEC = 30 * 86_400;
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
 
 /**
  * @param {Record<string, unknown>} snapshot
@@ -34,6 +33,7 @@ function record(value) {
  * @returns {import("../model.js").QuotaWindow | null}
  */
 function windowFromSnapshot(snapshot, id, label, resetIso, now) {
+  const monthSeconds = calendarMonthSeconds(now);
   if (snapshot.unlimited === true) {
     return buildWindow({
       id,
@@ -41,7 +41,7 @@ function windowFromSnapshot(snapshot, id, label, resetIso, now) {
       usedPercent: 0,
       remainingPercent: 100,
       resetsAt: resetIso,
-      windowSeconds: THIRTY_DAYS_SEC,
+      windowSeconds: monthSeconds,
       note: "unlimited",
       now,
     });
@@ -67,7 +67,7 @@ function windowFromSnapshot(snapshot, id, label, resetIso, now) {
     usedPercent: usedPct,
     remainingPercent: remainingPct,
     resetsAt: resetIso,
-    windowSeconds: THIRTY_DAYS_SEC,
+    windowSeconds: monthSeconds,
     note,
     now,
   });
@@ -118,20 +118,20 @@ export async function fetchQuota(credential, options = {}) {
     return degradedResult({ ...base, error, now });
   }
 
-  const body = record(response.body) ?? {};
+  const body = asRecord(response.body) ?? {};
   const plan = stringValue(body.copilot_plan) ?? stringValue(body.sku) ?? credential.planType ?? null;
   const resetRaw = body.quota_reset_date_utc ?? body.quota_reset_date ?? null;
   const resets = parseReset(resetRaw, now);
-  const snapshots = record(body.quota_snapshots) ?? {};
+  const snapshots = asRecord(body.quota_snapshots) ?? {};
 
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
-  const premium = record(snapshots.premium_interactions);
+  const premium = asRecord(snapshots.premium_interactions);
   if (premium) {
     const win = windowFromSnapshot(premium, "monthly", "Premium requests", resets.resetsAt, now);
     if (win) windows.push(win);
   }
-  const chat = record(snapshots.chat);
+  const chat = asRecord(snapshots.chat);
   if (chat && (windows.length === 0 || chat.unlimited !== true)) {
     const win = windowFromSnapshot(chat, "chat", "Chat", resets.resetsAt, now);
     if (win) windows.push(win);

@@ -16,33 +16,22 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, stringValue } from "../model.js";
+import {
+  asRecord,
+  buildWindow,
+  clampPercent,
+  degradedResult,
+  displayIdentity,
+  finiteNumber,
+  remainingTimeoutMs,
+  stringValue,
+} from "../model.js";
 import { requestJson } from "../http.js";
 import { readGoPlan, resolveCookieAsync } from "../opencode/session.js";
 
 const ZEN_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const ZEN_MODELS_URL = "https://opencode.ai/zen/v1/models";
 const DEFAULT_TIMEOUT_MS = 15_000;
-
-/**
- * @param {number} deadlineMs
- * @param {number} fallbackMs
- * @returns {number}
- */
-function remainingTimeoutMs(deadlineMs, fallbackMs) {
-  if (!Number.isFinite(deadlineMs)) return fallbackMs;
-  return Math.max(0, Math.floor(deadlineMs - Date.now()));
-}
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
 
 /**
  * Resolve an OpenCode Go API key from Pi's credential, `$OPENCODE_API_KEY`, or
@@ -66,9 +55,9 @@ function resolveOpenCodeApiKey(credential, options = {}) {
   const cliAuthPath = join(dataHome, "opencode", "auth.json");
   if (!existsSync(cliAuthPath)) return null;
   try {
-    const parsed = record(JSON.parse(readFileSync(cliAuthPath, { encoding: "utf-8", flag: "r" })));
+    const parsed = asRecord(JSON.parse(readFileSync(cliAuthPath, { encoding: "utf-8", flag: "r" })));
     for (const keyName of ["opencode-go", "opencode", "zen"]) {
-      const entry = record(parsed?.[keyName]);
+      const entry = asRecord(parsed?.[keyName]);
       const token = stringValue(entry?.key ?? entry?.access ?? entry?.apiKey);
       if (token) return token;
     }
@@ -90,7 +79,7 @@ function resolveOpenCodeApiKey(credential, options = {}) {
  * @returns {import("../model.js").QuotaWindow | null}
  */
 function parseGoApiWindow(rawWindow, id, label, windowSeconds, fallbackResetAt, now) {
-  const win = record(rawWindow);
+  const win = asRecord(rawWindow);
   if (!win) return null;
 
   let usedPct = clampPercent(win.usagePercent ?? win.usedPercent ?? win.percent ?? win.utilization);
@@ -163,8 +152,8 @@ async function fetchGoUsageByKey(key, options) {
     };
   }
 
-  const body = record(response.body) ?? {};
-  const usage = record(body.usage) ?? body;
+  const body = asRecord(response.body) ?? {};
+  const usage = asRecord(body.usage) ?? body;
   const renewsAt =
     usage.renewsAt ?? usage.endsAt ?? usage.resetsAt ?? body.renewsAt ?? body.endsAt ?? body.resetsAt ?? null;
 
@@ -204,7 +193,7 @@ async function describeZenKey(key, fetchFn, timeoutMs) {
     timeoutMs,
   });
   if (response.ok) {
-    const body = record(response.body);
+    const body = asRecord(response.body);
     const models = Array.isArray(body?.data) ? body.data.length : 0;
     return `Pi OpenCode key is valid (${models} Zen models visible)`;
   }
@@ -218,6 +207,7 @@ async function describeZenKey(key, fetchFn, timeoutMs) {
  *   now?: number,
  *   fetchFn?: typeof fetch,
  *   timeoutMs?: number,
+ *   deadlineMs?: number,
  *   expiresInMin?: number | null,
  *   env?: Record<string, string | undefined>,
  *   home?: string,

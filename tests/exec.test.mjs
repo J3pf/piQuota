@@ -3,7 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,27 +46,50 @@ test("runCommandAsync kills grandchild processes in the detached process group o
   }
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-exec-pgid-"));
   const pidFile = join(dir, "grandchild.pid");
+  const pidTmp = `${pidFile}.tmp`;
   try {
     const script = [
       'const { spawn } = require("node:child_process");',
-      'const { writeFileSync } = require("node:fs");',
+      'const { renameSync, writeFileSync } = require("node:fs");',
       'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });',
-      `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      `writeFileSync(${JSON.stringify(pidTmp)}, String(child.pid));`,
+      `renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)});`,
       "setInterval(() => {}, 1000);",
     ].join(" ");
 
-    const result = await runCommandAsync(process.execPath, ["-e", script], { timeoutMs: 250, killGraceMs: 150 });
+    const runPromise = runCommandAsync(process.execPath, ["-e", script], { timeoutMs: 1_200, killGraceMs: 150 });
+
+    // Poll for grandchild PID file (up to 2s) instead of relying on a fixed sleep.
+    let grandchildPid = 0;
+    const pollDeadline = Date.now() + 2_000;
+    while (Date.now() < pollDeadline) {
+      if (existsSync(pidFile)) {
+        const parsed = Number(readFileSync(pidFile, "utf-8").trim());
+        if (Number.isInteger(parsed) && parsed > 0) {
+          grandchildPid = parsed;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, "grandchild PID file was not written within 2s");
+
+    const result = await runPromise;
     assert.equal(result.timedOut, true);
 
-    const grandchildPid = Number(readFileSync(pidFile, "utf-8").trim());
-    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
-    // Allow brief kernel reap time then confirm grandchild is gone.
-    await new Promise((r) => setTimeout(r, 80));
+    // Poll briefly for kernel reap instead of a fixed 80ms sleep.
     let alive = true;
-    try {
-      process.kill(grandchildPid, 0);
-    } catch (err) {
-      alive = /** @type {{ code?: string }} */ (err)?.code !== "ESRCH";
+    const reapDeadline = Date.now() + 1_000;
+    while (Date.now() < reapDeadline) {
+      try {
+        process.kill(grandchildPid, 0);
+      } catch (err) {
+        if (/** @type {{ code?: string }} */ (err)?.code === "ESRCH") {
+          alive = false;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20));
     }
     if (alive) {
       try {

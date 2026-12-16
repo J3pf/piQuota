@@ -54,7 +54,7 @@ test("collectQuota reports all five registered families when GitHub Actions is e
     now: NOW,
     fetchFn,
     runCommand,
-    env: { PI_QUOTA_GITHUB_ACTIONS: "1", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    env: { PI_QUOTA_GITHUB_ACTIONS: "1", PI_QUOTA_GITHUB_ORG: "KoralisSoft", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
     stores: [],
     allowBrowser: false,
   });
@@ -2056,6 +2056,109 @@ test("JD4-002: collectQuota and fetchCodex honor options.env PI_QUOTA_PACE_WORKD
   } finally {
     if (prevWorkdays === undefined) delete process.env.PI_QUOTA_PACE_WORKDAYS;
     else process.env.PI_QUOTA_PACE_WORKDAYS = prevWorkdays;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sanitizeReportForExport redacts email-bearing source, sources[], and claudeSource.{paths,unavailable}", async () => {
+  const { sanitizeReportForExport } = await import("../src/model.js");
+  const raw = {
+    engine: "pi-quota",
+    schemaVersion: 1,
+    readOnly: true,
+    generatedAt: new Date(NOW).toISOString(),
+    sources: ["/Users/alice@corp.com/.pi/agent/auth.json"],
+    claudeSource: {
+      mode: "claude-code",
+      paths: ["/Users/bob@corp.com/.claude/.credentials.json"],
+      unavailable: "cannot read /Users/bob@corp.com/.claude/.credentials.json with Bearer secret-token-123",
+    },
+    warnings: ["warn for carol@corp.com"],
+    providers: [
+      {
+        family: "claude",
+        label: "Claude (Pi)",
+        account: "alice@corp.com",
+        plan: "pro",
+        windows: [],
+        error: null,
+        ok: true,
+        updatedAt: new Date(NOW).toISOString(),
+        source: "/Users/alice@corp.com/.pi/agent/auth.json",
+        expiresInMin: 60,
+      },
+    ],
+    byFamily: {},
+  };
+  raw.byFamily.claude = [raw.providers[0]];
+
+  const clean = sanitizeReportForExport(raw);
+  const serialized = JSON.stringify(clean);
+  assert.equal(serialized.includes("alice@corp.com"), false);
+  assert.equal(serialized.includes("bob@corp.com"), false);
+  assert.equal(serialized.includes("carol@corp.com"), false);
+  assert.equal(serialized.includes("secret-token-123"), false);
+  assert.equal(clean.sources[0], "/Users/<email>/.pi/agent/auth.json");
+  assert.equal(clean.providers[0].source, "/Users/<email>/.pi/agent/auth.json");
+  assert.equal(clean.claudeSource.paths[0], "/Users/<email>/.claude/.credentials.json");
+  assert.match(clean.claudeSource.unavailable ?? "", /<email>/);
+  assert.match(clean.claudeSource.unavailable ?? "", /Bearer <redacted>/);
+});
+
+test("collectQuota: agy-cli active backoff falls back to Pi OAuth in auto mode, and bypassBackoff: false preserves 429 backoff", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-agy-backoff-fb-"));
+  const fakeAgy = join(dir, "agy");
+  writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n");
+  try {
+    // 1. Active backoff on antigravity:agy-cli must still fall back to Pi OAuth in auto mode.
+    recordBackoff(backoffKey("antigravity", "agy-cli"), { retryAfterSec: 300, now: NOW, home: dir });
+    let agySpawned = 0;
+    const { fetchFn } = routedFetch([["cloudcode", () => jsonResponse(antigravityUsageBody())]]);
+    const report = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["antigravity"],
+      agyBin: fakeAgy,
+      now: NOW + 1_000,
+      home: dir,
+      fetchFn,
+      runCommand: async () => {
+        agySpawned += 1;
+        return { status: 1, stdout: "", stderr: "should not spawn backed-off agy", error: null };
+      },
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(agySpawned, 0, "backed-off agy-cli must not be spawned");
+    assert.equal(report.byFamily.antigravity[0].ok, true, "must fall back to Pi OAuth while agy-cli is backed off");
+    assert.equal(report.byFamily.antigravity[0].sourceKind, "pi");
+    assert.equal(backoffState(backoffKey("antigravity", "agy-cli"), { now: NOW + 1_000, home: dir }).active, true);
+
+    // 2. force: true with bypassBackoff: false preserves active 429 backoff without calling upstream.
+    recordBackoff(backoffKey("claude", "pi"), { retryAfterSec: 300, now: NOW, home: dir });
+    let claudeCalls = 0;
+    const preserved = await collectQuota({
+      paths: [FIXTURE],
+      claudeCodePaths: [],
+      families: ["claude"],
+      now: NOW + 1_000,
+      home: dir,
+      force: true,
+      bypassBackoff: false,
+      fetchFn: async () => {
+        claudeCalls += 1;
+        return jsonResponse(claudeUsageBody());
+      },
+      env: {},
+      stores: [],
+      allowBrowser: false,
+    });
+    assert.equal(claudeCalls, 0, "bypassBackoff: false must not call throttled upstream even when force: true");
+    assert.equal(preserved.byFamily.claude[0].ok, false);
+    assert.match(preserved.byFamily.claude[0].error ?? "", /backing off/);
+    assert.equal(backoffState(backoffKey("claude", "pi"), { now: NOW + 1_000, home: dir }).active, true);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -135,7 +135,11 @@ async function readBoundedText(response, maxBytes) {
 export async function requestJson(url, options = {}) {
   const fetchFn = options.fetchFn ?? fetch;
   const controller = new AbortController();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rawTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs =
+    typeof rawTimeoutMs === "number" && Number.isFinite(rawTimeoutMs)
+      ? Math.min(Math.max(1, Math.floor(rawTimeoutMs)), 2_147_483_647)
+      : DEFAULT_TIMEOUT_MS;
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
@@ -213,7 +217,7 @@ export async function requestJson(url, options = {}) {
       return {
         ok: false,
         status: response.status,
-        text: redact(raw.slice(0, MAX_ERROR_BODY_BYTES)),
+        text: redact(raw).slice(0, MAX_ERROR_BODY_BYTES),
         error: "response was not valid JSON",
       };
     }

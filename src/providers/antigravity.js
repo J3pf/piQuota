@@ -18,11 +18,21 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { writeFileAtomically } from "../fs-utils.js";
-import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, stringValue, windowFromName } from "../model.js";
+import { expiresInMinutes } from "../auth/pi-auth.js";
+import { resolveStateDir, writeFileAtomically } from "../fs-utils.js";
+import {
+  asRecord,
+  buildWindow,
+  clampPercent,
+  degradedResult,
+  displayIdentity,
+  finiteNumber,
+  remainingTimeoutMs,
+  stringValue,
+  windowFromName,
+} from "../model.js";
 import { requestJson } from "../http.js";
 import { describeOAuthClient, ensureFreshAccessToken, resolveOAuthClient } from "./antigravity-oauth.js";
 
@@ -33,26 +43,6 @@ const CLOUD_CODE_BASES = [
 const DEFAULT_TIMEOUT_MS = 15_000;
 const CLI_USER_AGENT =
   "antigravity/cli/1.1.13 (aidev_client; os_type=linux; arch=amd64; cl=964361259; auth_method=consumer)";
-
-/**
- * @param {number} deadlineMs
- * @param {number} fallbackMs
- * @returns {number}
- */
-function remainingTimeoutMs(deadlineMs, fallbackMs) {
-  if (!Number.isFinite(deadlineMs)) return fallbackMs;
-  return Math.max(0, Math.floor(deadlineMs - Date.now()));
-}
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
 
 /**
  * Non-reversible cache key so raw email identities are never written to disk.
@@ -77,10 +67,7 @@ function resolveProjectCachePath(options = {}) {
   if (options.fetchFn && !options.home && !env.PI_QUOTA_STATE_DIR) {
     return null;
   }
-  const stateHome = options.home
-    ? join(options.home, ".local", "state")
-    : (stringValue(env.XDG_STATE_HOME) ?? join(homedir(), ".local", "state"));
-  const baseDir = stringValue(env.PI_QUOTA_STATE_DIR) ?? join(stateHome, "pi-quota");
+  const baseDir = resolveStateDir({ env, home: options.home, stateDirEnvVar: "PI_QUOTA_STATE_DIR" });
   return join(baseDir, "antigravity-projects.json");
 }
 
@@ -108,7 +95,7 @@ function readCachedProjectInfo(identity, options = {}) {
         ? cached.data
         : null;
     if (!parsed) {
-      parsed = record(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" })));
+      parsed = asRecord(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" })));
       if (!parsed) return { projectId: null, base: null };
       projectInfoMemCache.set(cachePath, {
         mtimeMs: st.mtimeMs,
@@ -120,7 +107,7 @@ function readCachedProjectInfo(identity, options = {}) {
     }
     const raw = parsed[cacheKeyForIdentity(identity)] ?? parsed[identity];
     if (typeof raw === "string") return { projectId: stringValue(raw), base: null };
-    const entry = record(raw);
+    const entry = asRecord(raw);
     return {
       projectId: stringValue(entry?.projectId),
       base: stringValue(entry?.base),
@@ -145,20 +132,20 @@ function writeCachedProjectInfo(identity, info, options = {}) {
     let current = {};
     if (existsSync(cachePath)) {
       try {
-        current = record(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" }))) ?? {};
+        current = asRecord(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" }))) ?? {};
       } catch {
         current = {};
       }
     }
     const key = cacheKeyForIdentity(identity);
     const rawExisting = current[key] ?? current[identity];
-    const existing = record(rawExisting);
+    const existing = asRecord(rawExisting);
     const prevProjectId = typeof rawExisting === "string" ? stringValue(rawExisting) : stringValue(existing?.projectId);
     const prevBase = stringValue(existing?.base);
     const nextProjectId = info.projectId ?? prevProjectId ?? null;
     const nextBase = info.base ?? prevBase ?? null;
     const hasLegacyKey = key !== identity && Object.prototype.hasOwnProperty.call(current, identity);
-    if (!hasLegacyKey && record(current[key]) && prevProjectId === nextProjectId && prevBase === nextBase) return;
+    if (!hasLegacyKey && asRecord(current[key]) && prevProjectId === nextProjectId && prevBase === nextBase) return;
     if (hasLegacyKey) delete current[identity];
     current[key] = { projectId: nextProjectId, base: nextBase };
     writeFileAtomically(cachePath, `${JSON.stringify(current, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
@@ -209,10 +196,10 @@ async function resolveProjectId(access, base, fetchFn, timeoutMs) {
       error: response.error ?? `HTTP ${response.status}`,
     };
   }
-  const body = record(response.body);
+  const body = asRecord(response.body);
   const project = body?.cloudaicompanionProject;
   if (typeof project === "string" && project) return { projectId: project, status: response.status, authError: false, error: null };
-  const projectRecord = record(project);
+  const projectRecord = asRecord(project);
   return {
     projectId: stringValue(projectRecord?.id) ?? stringValue(projectRecord?.name),
     status: response.status,
@@ -353,7 +340,7 @@ export async function fetchQuota(credential, options = {}) {
     enabled: options.refresh,
   });
   if (account.expiresAtMs !== null) {
-    base.expiresInMin = Math.round((account.expiresAtMs - now) / 60000);
+    base.expiresInMin = expiresInMinutes(account.expiresAtMs, now);
   }
   if (
     account.expiresAtMs !== null &&
@@ -446,14 +433,14 @@ export async function fetchQuota(credential, options = {}) {
 
     authFailed = false;
 
-    const body = record(response.body) ?? {};
+    const body = asRecord(response.body) ?? {};
     const parsedGroups = (Array.isArray(body.groups) ? body.groups : [])
-      .map((rawGroup) => record(rawGroup))
+      .map((rawGroup) => asRecord(rawGroup))
       .filter((group) => Array.isArray(group?.buckets) && group.buckets.length > 0)
       .map((group) => ({
         groupName: stringValue(group?.displayName) ?? "Models",
         buckets: (Array.isArray(group?.buckets) ? group.buckets : [])
-          .map((rawBucket) => record(rawBucket))
+          .map((rawBucket) => asRecord(rawBucket))
           .filter(/** @returns {b is Record<string, unknown>} */ (b) => b !== null),
       }));
 

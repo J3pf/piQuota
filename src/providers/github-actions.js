@@ -8,35 +8,75 @@
  */
 
 import { runCommandAsync as defaultRunCommand } from "../exec.js";
-import { buildWindow, degradedResult, windowFromSeconds } from "../model.js";
+import {
+  asRecord,
+  buildWindow,
+  calendarMonthSeconds,
+  degradedResult,
+  remainingTimeoutMs,
+  stringValue,
+  windowFromSeconds,
+} from "../model.js";
 import { redact } from "../http.js";
 
 const FAMILY = "github-actions";
 const LABEL = "GitHub Actions";
 const SOURCE = "gh CLI";
-const DEFAULT_ORG = "KoralisSoft";
 const ALLOWANCES = { free: 2000, pro: 3000, team: 3000, enterprise_cloud: 50000 };
-const MONTHLY_WINDOW_SECONDS = 30 * 24 * 60 * 60;
+const MAX_ORG_CONCURRENCY = 3;
 
-/** @param {unknown} value */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
+/**
+ * Run async work over `items` with at most `concurrency` in flight, preserving order.
+ *
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} concurrency
+ * @param {(item: T, index: number) => Promise<R>} worker
+ * @returns {Promise<R[]>}
+ */
+async function mapWithConcurrency(items, concurrency, worker) {
+  /** @type {R[]} */
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current], current);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 /**
  * @param {string} path
- * @param {{ runCommand: typeof defaultRunCommand | typeof import("../exec.js").runCommand, timeoutMs: number, env: Record<string, string | undefined> }} options
- * @returns {Promise<{ ok: true, body: unknown } | { ok: false, error: string, notFound?: boolean }>}
+ * @param {{
+ *   runCommand: typeof defaultRunCommand | typeof import("../exec.js").runCommand,
+ *   timeoutMs: number,
+ *   deadlineMs?: number,
+ *   env: Record<string, string | undefined>,
+ * }} options
+ * @returns {Promise<{ ok: true, body: unknown } | { ok: false, error: string, notFound?: boolean, missingCli?: boolean, authError?: boolean }>}
  */
 async function requestGhJson(path, options) {
+  const stepTimeoutMs =
+    typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+      ? remainingTimeoutMs(options.deadlineMs, options.timeoutMs)
+      : options.timeoutMs;
+  if (stepTimeoutMs <= 0) {
+    return {
+      ok: false,
+      error: `GitHub Actions gh CLI timed out after ${options.timeoutMs}ms; retry or increase --timeout.`,
+    };
+  }
+
   let result;
   try {
     result = await options.runCommand(
       "gh",
       ["api", "-H", "Accept: application/vnd.github+json", path],
-      { timeoutMs: options.timeoutMs, env: options.env },
+      { timeoutMs: stepTimeoutMs, env: options.env },
     );
   } catch (error) {
     return {
@@ -54,6 +94,7 @@ async function requestGhJson(path, options) {
     }
     return {
       ok: false,
+      missingCli: true,
       error: "GitHub Actions requires the gh CLI, but it is not installed or could not start; install it from https://cli.github.com/ and try again.",
     };
   }
@@ -70,12 +111,20 @@ async function requestGhJson(path, options) {
     if (/\b401\b|not logged|authentication|unauthorized/.test(lower)) {
       return {
         ok: false,
+        authError: true,
         error: `GitHub gh CLI is not authenticated (${detail}); run \`gh auth login\` and confirm \`gh auth status\` succeeds.`,
+      };
+    }
+    if (/rate limit|secondary rate limit|abuse detection/i.test(lower)) {
+      return {
+        ok: false,
+        error: `GitHub API rate limit exceeded (403) (${detail})`,
       };
     }
     if (/\b403\b|forbidden|resource not accessible/.test(lower)) {
       return {
         ok: false,
+        authError: true,
         error: `GitHub denied organization billing access (${detail}); run \`gh auth refresh -h github.com -s read:org,repo,workflow\` and verify you can view the organization's billing usage.`,
       };
     }
@@ -136,7 +185,7 @@ function sumIncludedMinutes(items, quantityField) {
   let total = 0;
   let count = 0;
   for (const item of items) {
-    const row = record(item);
+    const row = asRecord(item);
     if (!row) continue;
     const product = typeof row.product === "string" ? row.product.trim().toLowerCase() : "";
     const unitType = typeof row.unitType === "string" ? row.unitType.trim().toLowerCase() : "";
@@ -161,7 +210,7 @@ function repoAttributions(items, repoFilter) {
   const allowed = new Set(repoFilter);
   const totals = new Map();
   for (const item of items) {
-    const row = record(item);
+    const row = asRecord(item);
     if (!row) continue;
     const product = typeof row.product === "string" ? row.product.trim().toLowerCase() : "";
     const unitType = typeof row.unitType === "string" ? row.unitType.trim().toLowerCase() : "";
@@ -201,7 +250,9 @@ function nextMonthReset(now) {
  *   overrideAllowance?: number,
  *   runCommand: typeof defaultRunCommand,
  *   timeoutMs: number,
+ *   deadlineMs: number,
  *   repoFilter: string[],
+ *   knownUser?: Record<string, unknown> | null,
  * }} options
  * @returns {Promise<{
  *   ok: true,
@@ -213,18 +264,20 @@ function nextMonthReset(now) {
  *   remainingPercent: number,
  *   reset: { at: string, inSeconds: number },
  *   window: { id: string, label: string },
+ *   monthSeconds: number,
  *   note: string,
  * } | { ok: false, error: string }>}
  */
-async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, repoFilter }) {
+async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, deadlineMs, repoFilter, knownUser }) {
   const encodedOrg = encodeURIComponent(org);
   const current = new Date(now);
   const year = current.getUTCFullYear();
   const month = current.getUTCMonth() + 1;
+  const reqOpts = { runCommand, timeoutMs, deadlineMs, env };
   const fetchBillingPair = (basePath) =>
     Promise.all([
-      requestGhJson(`${basePath}/settings/billing/usage/summary?product=Actions`, { runCommand, timeoutMs, env }),
-      requestGhJson(`${basePath}/settings/billing/usage?year=${year}&month=${month}`, { runCommand, timeoutMs, env }),
+      requestGhJson(`${basePath}/settings/billing/usage/summary?product=Actions`, reqOpts),
+      requestGhJson(`${basePath}/settings/billing/usage?year=${year}&month=${month}`, reqOpts),
     ]);
 
   let allowance;
@@ -232,7 +285,21 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
   let summary;
   let detailed;
 
-  if (overrideAllowance !== undefined) {
+  if (knownUser) {
+    if (overrideAllowance !== undefined) {
+      allowance = overrideAllowance;
+    } else {
+      const rawPlan = asRecord(knownUser.plan)?.name;
+      const normalizedPlan = typeof rawPlan === "string" ? rawPlan.toLowerCase() : "";
+      const planAllowance = ALLOWANCES[normalizedPlan];
+      if (!planAllowance) {
+        return { ok: false, error: `GitHub account plan is missing or unsupported; set PI_QUOTA_GITHUB_ACTIONS_MINUTES to a positive monthly allowance (supported plans: free, pro, team, enterprise_cloud).` };
+      }
+      allowance = planAllowance;
+      plan = normalizedPlan;
+    }
+    [summary, detailed] = await fetchBillingPair(`/users/${encodedOrg}`);
+  } else if (overrideAllowance !== undefined) {
     allowance = overrideAllowance;
     [summary, detailed] = await fetchBillingPair(`/organizations/${encodedOrg}`);
     if (!summary.ok && summary.notFound) {
@@ -245,9 +312,9 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
     // Speculatively parallelize `/orgs/<org>` with organization billing calls
     // so healthy organization lookups complete in a single round-trip.
     const [orgResp, orgSummary, orgDetailed] = await Promise.all([
-      requestGhJson(`/orgs/${encodedOrg}`, { runCommand, timeoutMs, env }),
-      requestGhJson(`/organizations/${encodedOrg}/settings/billing/usage/summary?product=Actions`, { runCommand, timeoutMs, env }),
-      requestGhJson(`/organizations/${encodedOrg}/settings/billing/usage?year=${year}&month=${month}`, { runCommand, timeoutMs, env }),
+      requestGhJson(`/orgs/${encodedOrg}`, reqOpts),
+      requestGhJson(`/organizations/${encodedOrg}/settings/billing/usage/summary?product=Actions`, reqOpts),
+      requestGhJson(`/organizations/${encodedOrg}/settings/billing/usage?year=${year}&month=${month}`, reqOpts),
     ]);
 
     let accountResp = orgResp;
@@ -258,7 +325,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
       if (!orgResp.notFound) {
         return { ok: false, error: orgResp.error };
       }
-      const userResp = await requestGhJson(`/users/${encodedOrg}`, { runCommand, timeoutMs, env });
+      const userResp = await requestGhJson(`/users/${encodedOrg}`, reqOpts);
       if (!userResp.ok) {
         return { ok: false, error: orgResp.error };
       }
@@ -266,8 +333,8 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
       isUser = true;
     }
 
-    const organizationBody = record(accountResp.body);
-    const rawPlan = record(organizationBody?.plan)?.name;
+    const organizationBody = asRecord(accountResp.body);
+    const rawPlan = asRecord(organizationBody?.plan)?.name;
     const normalizedPlan = typeof rawPlan === "string" ? rawPlan.toLowerCase() : "";
     const planAllowance = ALLOWANCES[normalizedPlan];
     if (!planAllowance) {
@@ -285,7 +352,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
   }
 
   if (!summary.ok) return { ok: false, error: summary.error };
-  const summaryBody = record(summary.body);
+  const summaryBody = asRecord(summary.body);
   if (!summaryBody || !Array.isArray(summaryBody.usageItems)) {
     return { ok: false, error: "GitHub Actions usage summary was empty or malformed; verify organization billing access and the GitHub API response shape." };
   }
@@ -293,7 +360,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
 
   // Per-repo attribution is optional enrichment for `note`; degrade gracefully
   // when `/settings/billing/usage` fails or has an unexpected shape while summary succeeded.
-  const detailedBody = detailed.ok ? record(detailed.body) : null;
+  const detailedBody = detailed.ok ? asRecord(detailed.body) : null;
   const attributions = detailedBody && Array.isArray(detailedBody.usageItems)
     ? (repoAttributions(detailedBody.usageItems, repoFilter) ?? [])
     : [];
@@ -301,7 +368,8 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
   const usedPercent = Math.min(100, Math.max(0, Math.round((usage.total / allowance) * 100 * 100) / 100));
   const remainingPercent = Math.min(100, Math.max(0, Math.round((100 - usedPercent) * 100) / 100));
   const reset = nextMonthReset(now);
-  const window = windowFromSeconds(MONTHLY_WINDOW_SECONDS);
+  const monthSeconds = calendarMonthSeconds(now);
+  const window = windowFromSeconds(monthSeconds);
   const left = Math.max(0, allowance - usage.total);
   const multipleReposExist = attributions.length > 1;
   const topRepos = repoFilter.length > 0 || multipleReposExist
@@ -319,6 +387,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
     remainingPercent,
     reset,
     window,
+    monthSeconds,
     note,
   };
 }
@@ -329,6 +398,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
  *   now?: number,
  *   env?: Record<string, string | undefined>,
  *   timeoutMs?: number,
+ *   deadlineMs?: number,
  *   runCommand?: typeof defaultRunCommand,
  * }} [options]
  * @returns {Promise<import("../model.js").QuotaResult>}
@@ -337,17 +407,29 @@ export async function fetchQuota(credential, options = {}) {
   void credential;
   const now = options.now ?? Date.now();
   const env = options.env ?? process.env;
-  const envOrgs = env.PI_QUOTA_GITHUB_ORG?.trim();
-  const orgList = envOrgs
-    ? envOrgs.split(",").map((s) => redact(s.trim())).filter(Boolean)
-    : [DEFAULT_ORG];
-  const orgs = orgList.length > 0 ? orgList : [DEFAULT_ORG];
-
-  const primaryOrg = orgs.join(", ");
-  const base = { family: FAMILY, label: LABEL, account: primaryOrg, plan: null, source: SOURCE };
-  const fail = (error) => degradedResult({ ...base, error: redact(error), now });
   const runCommand = options.runCommand ?? defaultRunCommand;
-  const timeoutMs = options.timeoutMs ?? 15_000;
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : 15_000;
+  const deadlineMs =
+    typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+      ? options.deadlineMs
+      : Date.now() + timeoutMs;
+
+  const envOrgs = env.PI_QUOTA_GITHUB_ORG?.trim();
+  const explicitOrgs = envOrgs
+    ? envOrgs.split(",").map((s) => redact(s.trim())).filter(Boolean)
+    : [];
+
+  const base = {
+    family: FAMILY,
+    label: LABEL,
+    account: explicitOrgs.length > 0 ? explicitOrgs.join(", ") : "gh CLI",
+    plan: null,
+    source: SOURCE,
+  };
+  const fail = (error, extra = {}) => degradedResult({ ...base, ...extra, error: redact(error), now });
 
   try {
     let overrideAllowance;
@@ -360,6 +442,36 @@ export async function fetchQuota(credential, options = {}) {
       overrideAllowance = numericOverride;
     }
 
+    let orgs = explicitOrgs;
+    /** @type {Record<string, unknown> | null} */
+    let knownUser = null;
+
+    if (orgs.length === 0) {
+      const userResp = await requestGhJson("/user", { runCommand, timeoutMs, deadlineMs, env });
+      if (!userResp.ok) {
+        if (userResp.missingCli) {
+          return fail(userResp.error, { notConfigured: true });
+        }
+        if (userResp.authError || /timed out|rate limit/i.test(userResp.error)) {
+          return fail(userResp.error);
+        }
+        return fail(
+          `GitHub Actions organization is not configured and authenticated gh user could not be resolved (${userResp.error}); set PI_QUOTA_GITHUB_ORG.`,
+          { notConfigured: true },
+        );
+      }
+      const userBody = asRecord(userResp.body);
+      const login = stringValue(userBody?.login);
+      if (!login) {
+        return fail(
+          "GitHub Actions organization is not configured and `gh api /user` returned no login; set PI_QUOTA_GITHUB_ORG.",
+          { notConfigured: true },
+        );
+      }
+      orgs = [redact(login)];
+      knownUser = userBody;
+    }
+
     const repoFilter = (env.PI_QUOTA_GITHUB_ACTIONS_REPOS ?? "")
       .split(",")
       .map((name) => name.trim())
@@ -367,8 +479,17 @@ export async function fetchQuota(credential, options = {}) {
 
     if (orgs.length === 1) {
       const org = orgs[0];
-      const res = await fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, repoFilter });
-      if (!res.ok) return fail(res.error);
+      const res = await fetchOrgQuota(org, {
+        now,
+        env,
+        overrideAllowance,
+        runCommand,
+        timeoutMs,
+        deadlineMs,
+        repoFilter,
+        knownUser,
+      });
+      if (!res.ok) return fail(res.error, { account: org });
       return {
         ...base,
         account: org,
@@ -380,7 +501,7 @@ export async function fetchQuota(credential, options = {}) {
           remainingPercent: res.remainingPercent,
           resetsAt: res.reset.at,
           resetsInSec: res.reset.inSeconds,
-          windowSeconds: MONTHLY_WINDOW_SECONDS,
+          windowSeconds: res.monthSeconds,
           note: res.note,
           now,
         })],
@@ -395,8 +516,10 @@ export async function fetchQuota(credential, options = {}) {
     const plans = [];
     const errors = [];
     const failedOrgs = [];
-    const orgResults = await Promise.all(
-      orgs.map((org) => fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, repoFilter })),
+    const orgResults = await mapWithConcurrency(
+      orgs,
+      MAX_ORG_CONCURRENCY,
+      (org) => fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, deadlineMs, repoFilter }),
     );
     for (let i = 0; i < orgs.length; i++) {
       const org = orgs[i];
@@ -415,7 +538,7 @@ export async function fetchQuota(credential, options = {}) {
         remainingPercent: res.remainingPercent,
         resetsAt: res.reset.at,
         resetsInSec: res.reset.inSeconds,
-        windowSeconds: MONTHLY_WINDOW_SECONDS,
+        windowSeconds: res.monthSeconds,
         note: `${org}: ${res.note}`,
         now,
       }));

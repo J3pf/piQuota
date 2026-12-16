@@ -7,12 +7,11 @@
  */
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { writeFileAtomically } from "../fs-utils.js";
+import { resolveCacheDir, writeFileAtomically } from "../fs-utils.js";
 import { redact, requestJson } from "../http.js";
-import { finiteNumber, stringValue } from "../model.js";
+import { asRecord, finiteNumber, stringValue } from "../model.js";
 
 /** Public Statuspage.io v2 endpoints keyed by canonical family name. */
 export const INCIDENT_ENDPOINTS = Object.freeze({
@@ -25,18 +24,11 @@ export const INCIDENT_ENDPOINTS = Object.freeze({
 /** Incident status cache TTL (5 minutes). */
 export const DEFAULT_INCIDENT_TTL_MS = 5 * 60_000;
 
+/** Negative cache TTL for failed Statuspage probes (60 seconds). */
+export const DEFAULT_NEGATIVE_INCIDENT_TTL_MS = 60_000;
+
 /** Default short timeout for statuspage checks (4 seconds). */
 export const DEFAULT_INCIDENT_TIMEOUT_MS = 4_000;
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
 
 /**
  * Return the public Statuspage.io v2 URL for `family`, or `null` if none is registered.
@@ -60,11 +52,7 @@ export function resolveIncidentsCachePath(options = {}) {
   if (stringValue(options.cachePath)) {
     return /** @type {string} */ (stringValue(options.cachePath));
   }
-  const env = options.env ?? process.env;
-  const cacheHome = options.home
-    ? join(options.home, ".cache")
-    : (stringValue(env.XDG_CACHE_HOME) ?? join(homedir(), ".cache"));
-  return join(cacheHome, "pi-quota", "incidents.json");
+  return join(resolveCacheDir({ env: options.env, home: options.home }), "incidents.json");
 }
 
 /**
@@ -77,7 +65,7 @@ export function resolveIncidentsCachePath(options = {}) {
  * @returns {import("../model.js").ProviderIncident | null}
  */
 export function parseStatuspageBody(body) {
-  const status = record(record(body)?.status);
+  const status = asRecord(asRecord(body)?.status);
   if (!status) return null;
   const indicator = stringValue(status.indicator)?.toLowerCase() ?? null;
   if (!indicator || indicator === "none") return null;
@@ -89,7 +77,7 @@ export function parseStatuspageBody(body) {
 }
 
 /**
- * @typedef {{ checkedAt: number, incident: import("../model.js").ProviderIncident | null }} CachedIncidentEntry
+ * @typedef {{ checkedAt: number, incident: import("../model.js").ProviderIncident | null, failed?: boolean }} CachedIncidentEntry
  */
 
 /**
@@ -100,22 +88,26 @@ export function parseStatuspageBody(body) {
  */
 function readIncidentsCache(cachePath) {
   try {
-    const parsed = record(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" })));
+    const parsed = asRecord(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" })));
     if (!parsed) return {};
     /** @type {Record<string, CachedIncidentEntry>} */
     const clean = {};
     for (const [url, rawEntry] of Object.entries(parsed)) {
-      const entry = record(rawEntry);
+      const entry = asRecord(rawEntry);
       const checkedAt = finiteNumber(entry?.checkedAt);
       if (checkedAt === null) continue;
-      const rawIncident = record(entry?.incident);
+      const rawIncident = asRecord(entry?.incident);
       const indicator = stringValue(rawIncident?.indicator);
       const description = stringValue(rawIncident?.description);
       const incident =
         indicator && indicator.toLowerCase() !== "none"
           ? { indicator: redact(indicator), description: redact(description ?? indicator) }
           : null;
-      clean[url] = { checkedAt, incident };
+      clean[url] = {
+        checkedAt,
+        incident,
+        ...(entry?.failed === true ? { failed: true } : {}),
+      };
     }
     return clean;
   } catch {
@@ -145,6 +137,7 @@ function writeIncidentsCache(cachePath, state) {
  * @param {{
  *   now?: number,
  *   ttlMs?: number,
+ *   negativeTtlMs?: number,
  *   timeoutMs?: number,
  *   fetchFn?: typeof fetch,
  *   env?: Record<string, string | undefined>,
@@ -160,6 +153,10 @@ export async function checkIncidentsForFamilies(families, options = {}) {
     typeof options.ttlMs === "number" && Number.isFinite(options.ttlMs) && options.ttlMs > 0
       ? options.ttlMs
       : DEFAULT_INCIDENT_TTL_MS;
+  const negativeTtlMs =
+    typeof options.negativeTtlMs === "number" && Number.isFinite(options.negativeTtlMs) && options.negativeTtlMs > 0
+      ? options.negativeTtlMs
+      : DEFAULT_NEGATIVE_INCIDENT_TTL_MS;
   const timeoutMs =
     typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? options.timeoutMs
@@ -199,7 +196,8 @@ export async function checkIncidentsForFamilies(families, options = {}) {
 
   for (const url of urlToFamilies.keys()) {
     const cached = cacheState[url];
-    if (cached && now - cached.checkedAt <= ttlMs) {
+    const effectiveTtl = cached?.failed ? Math.min(ttlMs, negativeTtlMs) : ttlMs;
+    if (cached && now - cached.checkedAt >= 0 && now - cached.checkedAt <= effectiveTtl) {
       resolvedByUrl.set(url, cached.incident);
     } else {
       urlsToFetch.push(url);
@@ -219,6 +217,8 @@ export async function checkIncidentsForFamilies(families, options = {}) {
           });
           if (!response.ok) {
             resolvedByUrl.set(url, null);
+            cacheState[url] = { checkedAt: now, incident: null, failed: true };
+            cacheDirty = true;
             return;
           }
           const incident = parseStatuspageBody(response.body);
@@ -227,6 +227,8 @@ export async function checkIncidentsForFamilies(families, options = {}) {
           cacheDirty = true;
         } catch {
           resolvedByUrl.set(url, null);
+          cacheState[url] = { checkedAt: now, incident: null, failed: true };
+          cacheDirty = true;
         }
       }),
     );

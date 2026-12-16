@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { errorKind, errorCaption, errorGlyph, isRecoverableError, ERROR_KINDS } from "../src/providers/error-kind.js";
-import { isAuthFailure } from "../src/providers/backoff.js";
+import { isAuthFailure, isThrottled } from "../src/providers/backoff.js";
 import { isTransientError } from "../src/sticky.js";
 
 test("errorKind: missing-credential messages from every provider classify as 'missing'", () => {
@@ -124,7 +124,7 @@ test("isAuthFailure recognizes OpenCode Zen rejection and API key expiry pattern
     "credential rejected by zen",
     "reconnect OpenCode in Pi to continue",
     "OpenRouter API key expired",
-    "access token refresh failed",
+    "access token refresh failed: invalid_grant",
     "access token unusable",
     "access token is missing",
   ]) {
@@ -135,6 +135,43 @@ test("isAuthFailure recognizes OpenCode Zen rejection and API key expiry pattern
   assert.equal(errorKind("credential rejected by zen"), "expired");
   assert.equal(errorKind("reconnect OpenCode in Pi"), "expired");
   assert.equal(errorKind("access token refresh failed"), "auth");
+  assert.equal(errorKind("access token refresh failed: HTTP 400: invalid_grant"), "auth");
   assert.equal(errorKind("access token unusable"), "auth");
   assert.equal(errorKind("access token is missing"), "missing");
+});
+
+test("errorKind and backoff classify transient OAuth refresh failures and 403 rate limits accurately", () => {
+  for (const transientRefresh of [
+    "Antigravity access token refresh failed: token refresh failed: timed out after 15000ms",
+    "Antigravity access token refresh failed: fetch failed: ENOTFOUND oauth2.googleapis.com",
+    "Antigravity access token refresh failed: HTTP 503",
+    "access token refresh failed (socket closed)",
+  ]) {
+    assert.equal(errorKind(transientRefresh), "transient", `expected transient: ${transientRefresh}`);
+    assert.equal(isRecoverableError(transientRefresh), true, `expected recoverable: ${transientRefresh}`);
+    assert.equal(isAuthFailure(transientRefresh), false, `must not be auth failure: ${transientRefresh}`);
+    assert.equal(isTransientError(transientRefresh), true, `sticky must treat as transient: ${transientRefresh}`);
+  }
+
+  for (const oauthRejection of [
+    "Antigravity access token refresh failed: token refresh failed: HTTP 400: invalid_grant",
+    "Antigravity access token refresh failed: token refresh failed: HTTP 401",
+    "Antigravity access token refresh failed: token refresh failed: revoked",
+    "Antigravity access token refresh failed: token refresh failed: HTTP 400: Bad Request",
+  ]) {
+    assert.equal(errorKind(oauthRejection), "auth", `expected auth: ${oauthRejection}`);
+    assert.equal(isRecoverableError(oauthRejection), false, `must not be recoverable: ${oauthRejection}`);
+    assert.equal(isAuthFailure(oauthRejection), true, `expected auth failure: ${oauthRejection}`);
+  }
+
+  for (const rateLimit403 of [
+    "GitHub API rate limit exceeded (403)",
+    "HTTP 403: API rate limit exceeded",
+    "Antigravity access token refresh failed: rate limited (HTTP 429)",
+  ]) {
+    assert.equal(errorKind(rateLimit403), "throttle", `expected throttle: ${rateLimit403}`);
+    assert.equal(isThrottled(rateLimit403), true, `expected throttled: ${rateLimit403}`);
+    assert.equal(isAuthFailure(rateLimit403), false, `403 rate limit must not be auth failure: ${rateLimit403}`);
+    assert.equal(isRecoverableError(rateLimit403), true, `403 rate limit must be recoverable: ${rateLimit403}`);
+  }
 });

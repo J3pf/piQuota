@@ -8,7 +8,17 @@
 
 import { createHash } from "node:crypto";
 
-import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, stringValue } from "../model.js";
+import {
+  asRecord,
+  buildWindow,
+  calendarMonthSeconds,
+  clampPercent,
+  degradedResult,
+  displayIdentity,
+  finiteNumber,
+  parseReset,
+  stringValue,
+} from "../model.js";
 import { requestJson } from "../http.js";
 
 const KEY_URL = "https://openrouter.ai/api/v1/key";
@@ -73,20 +83,10 @@ function parseLimitReset(limitReset, now) {
   }
   if (normalized === "monthly") {
     const next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
-    return { resetsAt: next.toISOString(), windowSeconds: 30 * 86_400, labelSuffix: "monthly" };
+    return { resetsAt: next.toISOString(), windowSeconds: calendarMonthSeconds(now), labelSuffix: "monthly" };
   }
   const explicit = parseReset(limitReset, now);
   return { resetsAt: explicit.resetsAt, windowSeconds: null, labelSuffix: null };
-}
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
 }
 
 /**
@@ -162,8 +162,8 @@ export async function fetchQuota(credential, options = {}) {
     return degradedResult({ ...base, error, now });
   }
 
-  const keyBody = record(keyResp.body) ?? {};
-  const data = record(keyBody.data) ?? keyBody;
+  const keyBody = asRecord(keyResp.body) ?? {};
+  const data = asRecord(keyBody.data) ?? keyBody;
   const limit = finiteNumber(data.limit);
   const limitRemaining = finiteNumber(data.limit_remaining);
   const usage = finiteNumber(data.usage);
@@ -215,7 +215,7 @@ export async function fetchQuota(credential, options = {}) {
       nextMeta.creditsForbidden = false;
     }
 
-    const creditsData = creditsResp?.ok ? record(record(creditsResp.body)?.data) : null;
+    const creditsData = creditsResp?.ok ? asRecord(asRecord(creditsResp.body)?.data) : null;
     const totalCredits = creditsData ? finiteNumber(creditsData.total_credits) : null;
     const totalUsage = creditsData ? finiteNumber(creditsData.total_usage) : null;
 

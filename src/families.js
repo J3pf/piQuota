@@ -5,8 +5,13 @@
  * cache hits without eagerly loading the quota collection engine or providers.
  */
 
+import { isTruthyFlag } from "./model.js";
+
 /** Canonical family order used by every surface. */
 export const FAMILIES = ["claude", "codex", "antigravity", "opencode-go", "github-actions"];
+
+/** Complete set of canonical families including auto-enabled optional providers. */
+export const ALL_FAMILIES = Object.freeze([...FAMILIES, "copilot", "openrouter"]);
 
 /** Accepted positional aliases mapped to canonical family identifiers. */
 export const FAMILY_ALIASES = {
@@ -30,11 +35,6 @@ export const FAMILY_ALIASES = {
   gh: "github-actions",
   actions: "github-actions",
 };
-
-/** @param {string | undefined} value */
-function isTruthyFlag(value) {
-  return typeof value === "string" && /^(1|true|yes|on)$/i.test(value.trim());
-}
 
 /**
  * Return the ordered families enabled for a run.

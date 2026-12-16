@@ -13,6 +13,7 @@ import {
   checkIncidentsForFamilies,
   checkProviderIncident,
   DEFAULT_INCIDENT_TTL_MS,
+  DEFAULT_NEGATIVE_INCIDENT_TTL_MS,
   incidentEndpointFor,
   parseStatuspageBody,
   resolveIncidentsCachePath,
@@ -117,30 +118,50 @@ test("checkIncidentsForFamilies sends zero auth headers, deduplicates GitHub URL
   }
 });
 
-test("checkProviderIncident degrades gracefully on network errors, HTTP 500, and corrupt cache", async () => {
+test("checkProviderIncident degrades gracefully with 60s negative cache on failed probes and ignores corrupt cache", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-quota-incidents-err-"));
   try {
     const cachePath = resolveIncidentsCachePath({ home: dir });
+    let failCalls = 0;
     const failingFetch = /** @type {typeof fetch} */ (async () => {
+      failCalls += 1;
       throw new Error("ECONNRESET");
     });
 
     const netErr = await checkProviderIncident("claude", { home: dir, now: NOW, fetchFn: failingFetch });
     assert.equal(netErr, null);
+    assert.equal(failCalls, 1);
 
-    // Failed fetch must not have written a stale negative cache entry: next working fetch succeeds
-    const okFetch = routedFetch([
-      [
-        "status.anthropic.com/api/v2/status.json",
-        () => jsonResponse({ status: { indicator: "critical", description: "Major Outage" } }),
-      ],
-    ]).fetchFn;
-    const recovered = await checkProviderIncident("claude", { home: dir, now: NOW + 1_000, fetchFn: okFetch });
+    // Within the 60s negative cache TTL, a repeat call short-circuits without hitting the network.
+    let recoveryCalls = 0;
+    const okFetch = /** @type {typeof fetch} */ (async () => {
+      recoveryCalls += 1;
+      return jsonResponse({ status: { indicator: "critical", description: "Major Outage" } });
+    });
+    const duringNegativeTtl = await checkProviderIncident("claude", {
+      home: dir,
+      now: NOW + 30_000,
+      fetchFn: okFetch,
+    });
+    assert.equal(duringNegativeTtl, null);
+    assert.equal(recoveryCalls, 0, "negative cache must suppress repeat probes for 60s");
+
+    // After the 60s negative cache TTL expires, the next probe hits network and recovers.
+    const recovered = await checkProviderIncident("claude", {
+      home: dir,
+      now: NOW + DEFAULT_NEGATIVE_INCIDENT_TTL_MS + 1_000,
+      fetchFn: okFetch,
+    });
+    assert.equal(recoveryCalls, 1);
     assert.deepEqual(recovered, { indicator: "critical", description: "Major Outage" });
 
     // Corrupt cache file is ignored gracefully
     writeFileSync(cachePath, "{not-valid-json");
-    const afterCorrupt = await checkProviderIncident("claude", { home: dir, now: NOW + 2_000, fetchFn: okFetch });
+    const afterCorrupt = await checkProviderIncident("claude", {
+      home: dir,
+      now: NOW + DEFAULT_NEGATIVE_INCIDENT_TTL_MS + 2_000,
+      fetchFn: okFetch,
+    });
     assert.deepEqual(afterCorrupt, { indicator: "critical", description: "Major Outage" });
   } finally {
     rmSync(dir, { recursive: true, force: true });

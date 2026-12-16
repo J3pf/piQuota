@@ -562,15 +562,21 @@ test("antigravity: project cache reads legacy raw-email keys and prioritizes opt
     kind: "oauth",
   };
 
-  const result = await fetchAntigravity(credential, {
-    now: NOW,
-    fetchFn,
-    home,
-    env: { XDG_STATE_HOME: ignoredXdg },
-  });
-  assert.equal(result.ok, true);
-  assert.equal(loadCodeAssistCalls, 0, "must read legacy key from options.home, ignoring ambient XDG_STATE_HOME");
-  assert.equal(readFileSync(cachePath, "utf-8").includes("legacy@example.com"), false, "migrates legacy raw key to hashed key");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = ignoredXdg;
+  try {
+    const result = await fetchAntigravity(credential, {
+      now: NOW,
+      fetchFn,
+      home,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(loadCodeAssistCalls, 0, "must read legacy key from options.home, ignoring ambient XDG_STATE_HOME");
+    assert.equal(readFileSync(cachePath, "utf-8").includes("legacy@example.com"), false, "migrates legacy raw key to hashed key");
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+  }
 });
 
 test("copilot: reads snapshots, handles unlimited, 401, missing token, and malformed payloads", async () => {
@@ -932,11 +938,11 @@ test("openrouter (P-M4 & L-M5): parallel /key+/credits with 403 memoization, lim
   };
 
   // 1. limit_reset ("daily", "weekly", "monthly") + semantic id "limit"
-  const fixedNow = Date.parse("2026-10-07T12:00:00.000Z"); // Wednesday
+  const fixedNow = Date.parse("2026-10-07T12:00:00.000Z"); // Wednesday (October = 31 days)
   for (const [resetMode, expectedReset, expectedSec] of [
     ["daily", "2026-10-08T00:00:00.000Z", 86_400],
     ["weekly", "2026-10-12T00:00:00.000Z", 7 * 86_400],
-    ["monthly", "2026-11-01T00:00:00.000Z", 30 * 86_400],
+    ["monthly", "2026-11-01T00:00:00.000Z", 31 * 86_400],
   ]) {
     const res = await fetchOpenRouter(credential, {
       now: fixedNow,
@@ -1359,4 +1365,66 @@ test("JD4-I03: parseResetCredits handles boolean available flags and ignores inv
     },
   );
   assert.equal(parseResetCredits({ items: ["garbage", 123] }), null);
+});
+
+test("http: requestJson redacts secrets straddling the 16KB non-JSON truncation boundary and clamps oversized timeoutMs", async () => {
+  const jwt = makeFakeJwt({ sub: "straddle-secret" });
+  // Place JWT so it straddles byte 16_384 (MAX_ERROR_BODY_BYTES).
+  const prefixLen = 16_384 - 16;
+  const payload = "A".repeat(prefixLen - 1) + " " + jwt + " " + "Z".repeat(64);
+
+  const nonJson = await requestJson("https://example.invalid/non-json", {
+    fetchFn: async () => new Response(payload, { status: 200 }),
+  });
+  assert.equal(nonJson.ok, false);
+  assert.equal(nonJson.status, 200);
+  assert.equal((nonJson.text ?? "").includes("eyJ"), false, "partial JWT must never leak across 16KB slice boundary");
+  assert.equal((nonJson.text ?? "").includes("<jwt>"), true);
+
+  // Oversized timeoutMs (> 32-bit signed max) must clamp without TimeoutOverflowWarning or 1ms abort.
+  let warnings = 0;
+  const onWarning = (w) => {
+    if (w?.name === "TimeoutOverflowWarning") warnings += 1;
+  };
+  process.on("warning", onWarning);
+  try {
+    const res = await requestJson("https://example.invalid/huge-timeout", {
+      timeoutMs: 3_000_000_000,
+      fetchFn: async () => jsonResponse({ ok: true }),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(warnings, 0);
+  } finally {
+    process.off("warning", onWarning);
+  }
+});
+
+test("calendarMonthSeconds returns exact UTC month durations for 31-day months and February (non-leap and leap)", async () => {
+  const { calendarMonthSeconds, computeWindowPace } = await import("../src/model.js");
+
+  const jan1 = Date.parse("2026-01-01T00:00:00.000Z");
+  const feb1NonLeap = Date.parse("2026-02-01T00:00:00.000Z");
+  const feb1Leap = Date.parse("2028-02-01T00:00:00.000Z");
+  const apr1 = Date.parse("2026-04-01T00:00:00.000Z");
+
+  assert.equal(calendarMonthSeconds(jan1), 31 * 86_400);
+  assert.equal(calendarMonthSeconds(feb1NonLeap), 28 * 86_400);
+  assert.equal(calendarMonthSeconds(feb1Leap), 29 * 86_400);
+  assert.equal(calendarMonthSeconds(apr1), 30 * 86_400);
+
+  // Pace on day 1 of a 31-day month must NOT return null (resetsInSec == 31d <= windowSeconds == 31d).
+  const paceJan1 = computeWindowPace(
+    {
+      id: "monthly",
+      label: "Monthly window",
+      usedPercent: 10,
+      remainingPercent: 90,
+      resetsAt: "2026-02-01T00:00:00.000Z",
+      resetsInSec: 31 * 86_400,
+      windowSeconds: calendarMonthSeconds(jan1),
+      note: null,
+    },
+    jan1,
+  );
+  assert.ok(paceJan1 !== null, "pace on day 1 of a 31-day month must be computed, not rejected as > 30d");
 });

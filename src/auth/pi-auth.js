@@ -24,6 +24,7 @@ import {
   extractExpiresAtMs,
 } from "./jwt.js";
 import { redact } from "../http.js";
+import { SECONDS_EPOCH_CEILING } from "../model.js";
 
 /** Pi provider key -> normalized quota family. */
 export const FAMILY_BY_PROVIDER = {
@@ -74,6 +75,8 @@ const MAX_WINDOWS_PROFILES = 40;
  * @property {PiCredential[]} credentials
  * @property {string[]} paths               Store paths that were read.
  * @property {string[]} warnings            Non-fatal issues (already redacted).
+ * @property {string[]} rawProviders        Raw top-level provider keys observed across stores.
+ * @property {boolean} hasOpenAiChatGptOAuth  True when an `openai` entry uses ChatGPT direct OAuth.
  */
 
 /**
@@ -177,13 +180,6 @@ function text(value) {
 }
 
 /**
- * Milliseconds since epoch below which we treat a stored timestamp as SECONDS.
- * Current second-epochs are ~1.8e9 and millisecond-epochs ~1.8e12, so 1e11
- * separates them with a wide margin (1e11 ms is 1973, 1e11 s is year 5138).
- */
-const SECONDS_EPOCH_CEILING = 1e11;
-
-/**
  * @param {unknown} value
  * @returns {number | null} Epoch milliseconds.
  */
@@ -224,9 +220,9 @@ export function normalizeCredential(provider, raw, source) {
 
   const kind = raw.type === "api_key" ? "api_key" : "oauth";
   const access = text(raw.access);
-  const refresh = text(raw.refresh);
+  const rawRefresh = text(raw.refresh);
   const key = text(raw.key);
-  if (!access && !refresh && !key) return null;
+  if (!access && !rawRefresh && !key) return null;
 
   const accessPayload = access ? decodeJwtPayload(access) : null;
   const accountId = text(raw.accountId) ?? (accessPayload ? extractChatGptAccountId(accessPayload) : null);
@@ -235,8 +231,10 @@ export function normalizeCredential(provider, raw, source) {
   const planType = text(raw.planType) ?? (accessPayload ? extractChatGptPlanType(accessPayload) : null);
   const expiresAtMs = epochMs(raw.expires) ?? (accessPayload ? extractExpiresAtMs(accessPayload) : null);
 
-  const secretMaterial = access ?? key ?? refresh ?? "";
+  const secretMaterial = access ?? key ?? rawRefresh ?? "";
   const identity = accountId ?? email ?? projectId ?? fingerprint([provider, secretMaterial]);
+  // Anthropic and OpenAI rotate refresh tokens, so piQuota never retains them in memory.
+  const refresh = family === "claude" || family === "codex" ? null : rawRefresh;
 
   return {
     provider,
@@ -261,7 +259,12 @@ export function normalizeCredential(provider, raw, source) {
  * Parse one store file. Never throws.
  *
  * @param {string} path
- * @returns {{ credentials: PiCredential[], warnings: string[] }}
+ * @returns {{
+ *   credentials: PiCredential[],
+ *   warnings: string[],
+ *   rawProviders?: string[],
+ *   hasOpenAiChatGptOAuth?: boolean,
+ * }}
  */
 export function readAuthStore(path) {
   /** @type {PiCredential[]} */
@@ -497,6 +500,23 @@ export function loadCodexCliCredential(options = {}) {
 }
 
 /**
+ * Signed minutes until token expiration, guaranteed never to return `0`:
+ * strictly positive (`>= 1`) when `expiresAtMs > now`, and strictly negative
+ * (`<= -1`) when `expiresAtMs <= now`.
+ *
+ * @param {number | null | undefined} expiresAtMs
+ * @param {number} [now]
+ * @returns {number | null}
+ */
+export function expiresInMinutes(expiresAtMs, now = Date.now()) {
+  if (typeof expiresAtMs !== "number" || !Number.isFinite(expiresAtMs)) return null;
+  const diffMs = expiresAtMs - now;
+  return diffMs > 0
+    ? Math.max(1, Math.round(diffMs / 60_000))
+    : Math.min(-1, Math.round(diffMs / 60_000));
+}
+
+/**
  * Freshness check driven by the stored expiry. Read-only: this module never
  * refreshes, because a rotated refresh token would invalidate Pi's stored copy.
  *
@@ -507,7 +527,7 @@ export function loadCodexCliCredential(options = {}) {
 export function checkFreshness(credential, now = Date.now()) {
   const expiresAtMs = credential.expiresAtMs ?? null;
   if (expiresAtMs === null) return { fresh: true, expiresAtMs: null, expiresInMin: null };
-  const expiresInMin = Math.round((expiresAtMs - now) / 60000);
+  const expiresInMin = expiresInMinutes(expiresAtMs, now);
   return { fresh: expiresAtMs > now, expiresAtMs, expiresInMin };
 }
 

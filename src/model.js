@@ -6,6 +6,8 @@
  * canonical shape.
  */
 
+import { createHash } from "node:crypto";
+
 import { redact } from "./http.js";
 
 /**
@@ -83,6 +85,7 @@ import { redact } from "./http.js";
  * @property {"live-api" | "cli-usage" | "statusline" | "sticky-cache"} [provenance]  How the snapshot was obtained.
  * @property {number | null} [staleAgeSec] Age in seconds when served from sticky cache.
  * @property {QuotaSpend | null} [spend]   Structured pay-as-you-go / overage spend summary.
+ * @property {{ amount: number, currency: string } | null} [balance]  Prepaid USD balance, when available.
  * @property {QuotaExtraUsage | null} [extraUsage]  Provider overage detail (e.g. Claude extra usage).
  * @property {ResetCredits | null} [resetCredits]   Available free rate-limit reset credits (e.g. Codex).
  * @property {ProviderIncident | null} [providerIncident]  Upstream statuspage incident when degraded.
@@ -129,10 +132,55 @@ export function stringValue(value) {
 }
 
 /**
- * Epoch values below this are seconds, above are milliseconds. See the matching
- * constant in auth/pi-auth.js.
+ * Narrow an unknown value to a plain non-array object record.
+ *
+ * @param {unknown} value
+ * @returns {Record<string, unknown> | null}
  */
-const SECONDS_EPOCH_CEILING = 1e11;
+export function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? /** @type {Record<string, unknown>} */ (value)
+    : null;
+}
+
+/**
+ * Epoch values below this are seconds, above are milliseconds.
+ */
+export const SECONDS_EPOCH_CEILING = 1e11;
+
+/**
+ * Compute remaining wall-clock timeout in milliseconds from a shared `deadlineMs`.
+ *
+ * Returns `fallbackMs` when `deadlineMs` is not finite, or
+ * `Math.max(minMs, Math.floor(deadlineMs - Date.now()))` otherwise.
+ *
+ * @param {number | undefined} deadlineMs
+ * @param {number} [fallbackMs=15000]
+ * @param {number} [minMs=0]
+ * @returns {number}
+ */
+export function remainingTimeoutMs(deadlineMs, fallbackMs = 15_000, minMs = 0) {
+  if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs)) {
+    return typeof fallbackMs === "number" && Number.isFinite(fallbackMs) && fallbackMs > 0
+      ? fallbackMs
+      : 15_000;
+  }
+  const floor = typeof minMs === "number" && Number.isFinite(minMs) && minMs >= 0 ? minMs : 0;
+  return Math.max(floor, Math.floor(deadlineMs - Date.now()));
+}
+
+/**
+ * Exact duration in seconds of the UTC calendar month containing `now`.
+ *
+ * @param {number} [now]
+ * @returns {number}
+ */
+export function calendarMonthSeconds(now = Date.now()) {
+  const date = new Date(now);
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  return (Date.UTC(year, month + 1, 1) - Date.UTC(year, month, 1)) / 1000;
+}
 
 /**
  * Parse a reset value into an ISO timestamp plus a countdown.
@@ -206,7 +254,7 @@ const MAX_EXPORT_HISTORY_SAMPLES = 48;
  * @param {unknown} value
  * @returns {boolean}
  */
-function isTruthyFlag(value) {
+export function isTruthyFlag(value) {
   return typeof value === "string" && /^(1|true|yes|on)$/i.test(value.trim());
 }
 
@@ -247,6 +295,46 @@ export function workingSecondsBetween(startMs, endMs) {
     cursor = segmentEnd;
   }
   return totalMs / 1000;
+}
+
+/**
+ * Build a normalized `WindowPace` object from elapsed, total, and remaining
+ * seconds (calendar or workdays).
+ *
+ * @param {number} usedPercent
+ * @param {number} elapsedSec
+ * @param {number} totalSec
+ * @param {number} remainingSec
+ * @param {"workdays"} [mode]
+ * @returns {WindowPace}
+ */
+function buildPaceResult(usedPercent, elapsedSec, totalSec, remainingSec, mode) {
+  const elapsedPercent = Math.round((elapsedSec / totalSec) * 1000) / 10;
+  const deltaPercent = Math.round((usedPercent - elapsedPercent) * 10) / 10;
+  const status = deltaPercent >= 5 ? "deficit" : deltaPercent <= -5 ? "reserve" : "on-pace";
+
+  let lastsUntilReset = true;
+  /** @type {number | null} */
+  let runsOutInSec = null;
+
+  if (usedPercent >= 100) {
+    lastsUntilReset = false;
+    runsOutInSec = 0;
+  } else if (usedPercent >= 5 && elapsedPercent >= 5 && elapsedSec > 0) {
+    const burnRatePerSec = usedPercent / elapsedSec;
+    const projectedRemainingSec = Math.round((100 - usedPercent) / burnRatePerSec);
+    lastsUntilReset = projectedRemainingSec >= remainingSec;
+    runsOutInSec = lastsUntilReset ? null : Math.max(1, projectedRemainingSec);
+  }
+
+  return {
+    elapsedPercent,
+    deltaPercent,
+    status,
+    runsOutInSec,
+    lastsUntilReset,
+    ...(mode ? { mode } : {}),
+  };
 }
 
 /**
@@ -306,61 +394,12 @@ export function computeWindowPace(window, now = Date.now(), options = {}) {
     if (totalWorkSec > 0) {
       const elapsedWorkSec = workingSecondsBetween(startMs, Math.min(now, resetsAtMs));
       const remainingWorkSec = Math.max(0, totalWorkSec - elapsedWorkSec);
-      const elapsedPercent = Math.round((elapsedWorkSec / totalWorkSec) * 1000) / 10;
-      const deltaPercent = Math.round((usedPercent - elapsedPercent) * 10) / 10;
-      const status = deltaPercent >= 5 ? "deficit" : deltaPercent <= -5 ? "reserve" : "on-pace";
-
-      let lastsUntilReset = true;
-      /** @type {number | null} */
-      let runsOutInSec = null;
-
-      if (usedPercent >= 100) {
-        lastsUntilReset = false;
-        runsOutInSec = 0;
-      } else if (usedPercent >= 5 && elapsedPercent >= 5 && elapsedWorkSec > 0) {
-        const burnRatePerWorkSec = usedPercent / elapsedWorkSec;
-        const projectedRemainingWorkSec = Math.round((100 - usedPercent) / burnRatePerWorkSec);
-        lastsUntilReset = projectedRemainingWorkSec >= remainingWorkSec;
-        runsOutInSec = lastsUntilReset ? null : Math.max(1, projectedRemainingWorkSec);
-      }
-
-      return {
-        elapsedPercent,
-        deltaPercent,
-        status,
-        runsOutInSec,
-        lastsUntilReset,
-        mode: "workdays",
-      };
+      return buildPaceResult(usedPercent, elapsedWorkSec, totalWorkSec, remainingWorkSec, "workdays");
     }
   }
 
   const elapsedSec = Math.max(0, totalSec - resetsInSec);
-  const elapsedPercent = Math.round((elapsedSec / totalSec) * 1000) / 10;
-  const deltaPercent = Math.round((usedPercent - elapsedPercent) * 10) / 10;
-  const status = deltaPercent >= 5 ? "deficit" : deltaPercent <= -5 ? "reserve" : "on-pace";
-
-  let lastsUntilReset = true;
-  /** @type {number | null} */
-  let runsOutInSec = null;
-
-  if (usedPercent >= 100) {
-    lastsUntilReset = false;
-    runsOutInSec = 0;
-  } else if (usedPercent >= 5 && elapsedPercent >= 5 && elapsedSec > 0) {
-    const burnRatePerSec = usedPercent / elapsedSec;
-    const projectedRemainingSec = Math.round((100 - usedPercent) / burnRatePerSec);
-    lastsUntilReset = projectedRemainingSec >= resetsInSec;
-    runsOutInSec = lastsUntilReset ? null : Math.max(1, projectedRemainingSec);
-  }
-
-  return {
-    elapsedPercent,
-    deltaPercent,
-    status,
-    runsOutInSec,
-    lastsUntilReset,
-  };
+  return buildPaceResult(usedPercent, elapsedSec, totalSec, resetsInSec);
 }
 
 /**
@@ -597,6 +636,65 @@ export function selectPrimaryWindow(windows) {
 }
 
 /**
+ * Compute deterministic, redaction-invariant account suffixes for multi-account
+ * `(family, sourceKind)` groups across ALL non-`notConfigured` providers.
+ *
+ * Raw e-mail addresses are never written into persisted keys, and unsanitized
+ * and sanitized reports resolve identical keys for `history.js` and `notify.js`.
+ *
+ * @param {QuotaResult[]} providers
+ * @returns {Map<number, string>}
+ */
+export function buildGroupAccountSuffixes(providers) {
+  /** @type {Map<string, Array<{ provider: QuotaResult, providerIndex: number }>>} */
+  const groups = new Map();
+  for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
+    const provider = providers[providerIndex];
+    if (!provider || provider.notConfigured === true) continue;
+    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
+    let list = groups.get(groupKey);
+    if (!list) {
+      list = [];
+      groups.set(groupKey, list);
+    }
+    list.push({ provider, providerIndex });
+  }
+
+  /** @type {Map<number, string>} */
+  const suffixes = new Map();
+  for (const members of groups.values()) {
+    if (members.length <= 1) continue;
+    const identities = members.map(({ provider }) => {
+      const redactedAccount = typeof provider.account === "string" ? redact(provider.account).trim() : "";
+      const source = typeof provider.source === "string" ? provider.source : "";
+      const validAccount =
+        redactedAccount !== "" && redactedAccount !== "unknown" && redactedAccount !== "<email>";
+      return {
+        validAccount,
+        identity: `${redactedAccount}|${source}`,
+      };
+    });
+    const allValid = identities.every((item) => item.validAccount);
+    const allUnique = allValid && new Set(identities.map((item) => item.identity)).size === members.length;
+    if (allUnique) {
+      const hashes = identities.map((item) =>
+        createHash("sha256").update(item.identity).digest("hex").slice(0, 8),
+      );
+      if (new Set(hashes).size === members.length) {
+        for (let i = 0; i < members.length; i += 1) {
+          suffixes.set(members[i].providerIndex, hashes[i]);
+        }
+        continue;
+      }
+    }
+    for (let i = 0; i < members.length; i += 1) {
+      suffixes.set(members[i].providerIndex, `idx${i}`);
+    }
+  }
+  return suffixes;
+}
+
+/**
  * Clone one quota result with emails and secret-looking substrings redacted.
  * Non-email display identifiers (e.g. `"agy CLI"`, `"acct_1234…"`, `"KoralisFut, J3pf"`)
  * remain intact.
@@ -609,6 +707,7 @@ export function sanitizeQuotaResultForExport(result) {
   const sanitized = {
     ...result,
     account: typeof result.account === "string" ? redact(result.account) : result.account,
+    ...(typeof result.source === "string" ? { source: redact(result.source) } : {}),
     ...(typeof result.plan === "string" ? { plan: redact(result.plan) } : {}),
     error: typeof result.error === "string" ? redact(result.error) : result.error,
     windows: Array.isArray(result.windows)
@@ -655,6 +754,12 @@ export function sanitizeQuotaResultForExport(result) {
     sanitized.spend = {
       ...result.spend,
       ...(typeof result.spend.currency === "string" ? { currency: redact(result.spend.currency) } : {}),
+    };
+  }
+  if (result.balance && typeof result.balance === "object") {
+    sanitized.balance = {
+      ...result.balance,
+      ...(typeof result.balance.currency === "string" ? { currency: redact(result.balance.currency) } : {}),
     };
   }
   if (result.extraUsage && typeof result.extraUsage === "object") {
@@ -732,8 +837,27 @@ export function sanitizeReportForExport(report) {
   const warnings = Array.isArray(report.warnings)
     ? report.warnings.map((warning) => (typeof warning === "string" ? redact(warning) : warning))
     : report.warnings;
+  const sources = Array.isArray(report.sources)
+    ? report.sources.map((src) => (typeof src === "string" ? redact(src) : src))
+    : report.sources;
+  const claudeSource =
+    report.claudeSource && typeof report.claudeSource === "object"
+      ? {
+          ...report.claudeSource,
+          ...(Array.isArray(report.claudeSource.paths)
+            ? {
+                paths: report.claudeSource.paths.map((p) => (typeof p === "string" ? redact(p) : p)),
+              }
+            : {}),
+          ...(typeof report.claudeSource.unavailable === "string"
+            ? { unavailable: redact(report.claudeSource.unavailable) }
+            : {}),
+        }
+      : report.claudeSource;
   return {
     ...report,
+    ...("sources" in report ? { sources } : {}),
+    ...("claudeSource" in report ? { claudeSource } : {}),
     providers,
     byFamily,
     warnings,

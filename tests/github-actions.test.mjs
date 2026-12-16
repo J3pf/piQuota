@@ -54,6 +54,7 @@ test("GitHub Actions: derives org minutes, monthly reset and repo attribution fr
   const gh = fakeGh();
   const env = {
     GH_TOKEN: FAKE_TOKEN,
+    PI_QUOTA_GITHUB_ORG: "KoralisSoft",
     PI_QUOTA_GITHUB_ACTIONS_REPOS: "easypets-registry-api,easypets-registry-app",
   };
   const result = await fetchQuota(null, {
@@ -66,7 +67,8 @@ test("GitHub Actions: derives org minutes, monthly reset and repo attribution fr
   assert.equal(result.ok, true);
   assert.equal(result.provenance, "cli-usage");
   assert.equal(result.family, "github-actions");
-  assert.equal(result.windows[0].windowSeconds, 30 * 24 * 60 * 60);
+  // October 2026 has 31 days.
+  assert.equal(result.windows[0].windowSeconds, 31 * 24 * 60 * 60);
   assert.equal(result.windows[0].usedPercent, 82.6);
   assert.equal(result.windows[0].remainingPercent, 17.4);
   assert.equal(result.windows[0].id, "monthly");
@@ -84,13 +86,13 @@ test("GitHub Actions: derives org minutes, monthly reset and repo attribution fr
   assert.ok(gh.calls.every(({ command, args, options: runOptions }) =>
     command === "gh" &&
     args.slice(0, 3).join(" ") === "api -H Accept: application/vnd.github+json" &&
-    runOptions.timeoutMs === 4321 && runOptions.env === env));
+    runOptions.timeoutMs > 0 && runOptions.timeoutMs <= 4321 && runOptions.env === env));
 });
 
 test("GitHub Actions: plan mapping covers every supported org plan", async () => {
   for (const [plan, allowance] of [["free", 2000], ["pro", 3000], ["team", 3000], ["enterprise_cloud", 50000]]) {
     const gh = fakeGh({ plan });
-    const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+    const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
     assert.equal(result.ok, true, `plan ${plan}`);
     assert.match(result.windows[0].note ?? "", new RegExp(`1652 of ${allowance} min used`));
   }
@@ -100,7 +102,7 @@ test("GitHub Actions: a valid minutes override wins without resolving the plan",
   const gh = fakeGh({ plan: "unknown" });
   const result = await fetchQuota(null, {
     now: NOW,
-    env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000" },
+    env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000" },
     runCommand: gh.runCommand,
   });
   assert.equal(result.ok, true);
@@ -112,7 +114,7 @@ test("GitHub Actions: a valid minutes override wins without resolving the plan",
 
 test("GitHub Actions: an unknown plan degrades with the override setting named", async () => {
   const gh = fakeGh({ plan: "starter" });
-  const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+  const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
   assert.equal(result.ok, false);
   assert.match(result.error ?? "", /PI_QUOTA_GITHUB_ACTIONS_MINUTES/);
 });
@@ -151,7 +153,7 @@ test("GitHub Actions: default runs omit it, while the flag and explicit family s
   const enabled = await collectQuota({
     ...common,
     families: FAMILIES,
-    env: { PI_QUOTA_GITHUB_ACTIONS: "yes", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    env: { PI_QUOTA_GITHUB_ACTIONS: "yes", PI_QUOTA_GITHUB_ORG: "KoralisSoft", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
     runCommand: flagGh.runCommand,
   });
   assert.equal(enabled.providers.some((provider) => provider.family === "github-actions"), true);
@@ -164,7 +166,7 @@ test("GitHub Actions: default runs omit it, while the flag and explicit family s
     ...common,
     families: copiedFamilies,
     explicit: selected.explicit,
-    env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
     runCommand: explicitGh.runCommand,
   });
   assert.equal(explicit.providers.some((provider) => provider.family === "github-actions"), true);
@@ -201,7 +203,7 @@ test("GitHub Actions: an unknown or inaccessible organization is actionable", as
       ? { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null }
       : { status: 1, stdout: "", stderr: "unexpected request", error: null },
   });
-  const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+  const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "MissingOrg" }, runCommand: gh.runCommand });
   assert.equal(result.ok, false);
   assert.match(result.error ?? "", /not found|access/i);
   assert.match(result.error ?? "", /PI_QUOTA_GITHUB_ORG/);
@@ -213,7 +215,7 @@ test("GitHub Actions: billing access denial explains the required permissions", 
       ? { status: 0, stdout: JSON.stringify({ plan: { name: "free" } }), stderr: "", error: null }
       : { status: 1, stdout: "", stderr: "HTTP 403: Resource not accessible", error: null },
   });
-  const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+  const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
   assert.equal(result.ok, false);
   assert.match(result.error ?? "", /403/);
   assert.match(result.error ?? "", /read:org|billing access/i);
@@ -225,7 +227,7 @@ test("GitHub Actions: zero Linux minutes is a healthy full allowance for empty a
     [{ product: "Actions", sku: "actions_storage", grossQuantity: 999, unitType: "gigabyte-hours" }],
   ]) {
     const gh = fakeGh({ summary: { usageItems } });
-    const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+    const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
 
     assert.equal(result.ok, true);
     assert.equal(result.windows[0].usedPercent, 0);
@@ -245,7 +247,7 @@ test("GitHub Actions: malformed usage payload shapes degrade with an API-shape h
         return { status: 0, stdout: JSON.stringify(githubActionsUsageBody()), stderr: "", error: null };
       },
     });
-    const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+    const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
     assert.equal(result.ok, false, `payload ${JSON.stringify(stdout)} should degrade`);
     assert.match(result.error ?? "", /usage|payload|response/i);
   }
@@ -260,7 +262,7 @@ test("GitHub Actions: multiple repo attributions are ranked and capped at three"
     { product: "actions", sku: "actions_linux", quantity: 5, unitType: "minutes", repositoryName: "repo-b" },
   ]);
   const gh = fakeGh({ usage });
-  const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+  const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
   assert.equal(result.ok, true);
   assert.match(result.windows[0].note ?? "", /repo-b 30 · repo-c 15 · repo-a 10/);
   assert.equal(result.windows[0].note?.includes("repo-d"), false);
@@ -277,6 +279,7 @@ test("GitHub Actions: repo attribution is filtered client-side and names are san
     now: NOW,
     env: {
       GH_TOKEN: FAKE_TOKEN,
+      PI_QUOTA_GITHUB_ORG: "KoralisSoft",
       PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000",
       PI_QUOTA_GITHUB_ACTIONS_REPOS: "easypets-registry-api",
     },
@@ -413,7 +416,7 @@ test("GitHub Actions: optional /settings/billing/usage failure still returns hea
       return { status: 1, stdout: "", stderr: "HTTP 502 Bad Gateway", error: null };
     },
   });
-  const result = await fetchQuota(null, { now: NOW, env: {}, runCommand: gh.runCommand });
+  const result = await fetchQuota(null, { now: NOW, env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft" }, runCommand: gh.runCommand });
   assert.equal(result.ok, true);
   assert.equal(result.windows[0].usedPercent, 82.6);
   assert.equal(result.windows[0].note, "1652 of 2000 min used | 348 left");
@@ -552,7 +555,7 @@ test("GitHub Actions (L-H8): applies Linux 1x, Windows 2x, macOS 10x multipliers
   const gh = fakeGh({ summary, usage });
   const result = await fetchQuota(null, {
     now: NOW,
-    env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000", PI_QUOTA_GITHUB_ACTIONS_REPOS: "ios-app,big-build" },
+    env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000", PI_QUOTA_GITHUB_ACTIONS_REPOS: "ios-app,big-build" },
     runCommand: gh.runCommand,
   });
   assert.equal(result.ok, true);
@@ -568,10 +571,114 @@ test("GitHub Actions (L-H8): applies Linux 1x, Windows 2x, macOS 10x multipliers
   });
   const drift = await fetchQuota(null, {
     now: NOW,
-    env: { PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000" },
+    env: { PI_QUOTA_GITHUB_ORG: "KoralisSoft", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "3000" },
     runCommand: driftGh.runCommand,
   });
   assert.equal(drift.windows[0].usedPercent, 1.73);
   assert.equal(drift.windows[0].remainingPercent, 98.27);
+});
+
+test("GitHub Actions: unset PI_QUOTA_GITHUB_ORG resolves authenticated gh user or degrades as notConfigured", async () => {
+  const calls = [];
+  const runUser = async (_cmd, args) => {
+    const path = args.at(-1);
+    calls.push(path);
+    if (path === "/user") {
+      return { status: 0, stdout: JSON.stringify({ login: "octocat", plan: { name: "pro" } }), stderr: "", error: null };
+    }
+    if (path.includes("/users/octocat/settings/billing/usage/summary")) {
+      return {
+        status: 0,
+        stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 150, unitType: "minutes" }])),
+        stderr: "",
+        error: null,
+      };
+    }
+    if (path.includes("/users/octocat/settings/billing/usage?")) {
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null };
+    }
+    return { status: 1, stdout: "", stderr: "unexpected path", error: null };
+  };
+
+  const okRes = await fetchQuota(null, { now: NOW, env: {}, runCommand: runUser });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.account, "octocat");
+  assert.equal(okRes.plan, "pro");
+  assert.equal(calls[0], "/user");
+  assert.equal(calls.some((p) => p.includes("KoralisSoft")), false);
+
+  const missingUser = await fetchQuota(null, {
+    now: NOW,
+    env: {},
+    runCommand: async () => ({ status: 0, stdout: JSON.stringify({}), stderr: "", error: null }),
+  });
+  assert.equal(missingUser.ok, false);
+  assert.equal(missingUser.notConfigured, true);
+  assert.match(missingUser.error ?? "", /PI_QUOTA_GITHUB_ORG/);
+});
+
+test("GitHub Actions: 403 rate limit classifies as throttle, multi-org concurrency caps at 3, and deadlineMs caps calls", async () => {
+  const { errorKind } = await import("../src/providers/error-kind.js");
+  const { isThrottled, isAuthFailure } = await import("../src/providers/backoff.js");
+
+  const rateLimited = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "Acme", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    runCommand: async () => ({
+      status: 1,
+      stdout: "",
+      stderr: "gh: API rate limit exceeded for user (HTTP 403)",
+      error: null,
+    }),
+  });
+  assert.equal(rateLimited.ok, false);
+  assert.match(rateLimited.error ?? "", /GitHub API rate limit exceeded \(403\)/);
+  assert.equal(errorKind(rateLimited.error), "throttle");
+  assert.equal(isThrottled(rateLimited.error), true);
+  assert.equal(isAuthFailure(rateLimited.error), false);
+
+  // Concurrency cap: 6 orgs with overrideAllowance -> at most 3 orgs in flight concurrently (2 billing calls per org => <= 6 total, <= 3 distinct orgs active at once).
+  const activeOrgs = new Set();
+  let maxConcurrentOrgs = 0;
+  const multiRes = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "Org1,Org2,Org3,Org4,Org5,Org6", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      const org = path.match(/\/organizations\/([^/]+)\//)?.[1] ?? "unknown";
+      activeOrgs.add(org);
+      maxConcurrentOrgs = Math.max(maxConcurrentOrgs, activeOrgs.size);
+      await new Promise((r) => setTimeout(r, 15));
+      activeOrgs.delete(org);
+      if (path.includes("/usage/summary")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 10, unitType: "minutes" }])),
+          stderr: "",
+          error: null,
+        };
+      }
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null };
+    },
+  });
+  assert.equal(multiRes.ok, true);
+  assert.equal(multiRes.windows.length, 6);
+  assert.ok(maxConcurrentOrgs <= 3, `expected <= 3 concurrent orgs, observed ${maxConcurrentOrgs}`);
+
+  // Already-expired deadlineMs aborts without spawning gh.
+  let spawned = 0;
+  const expiredDeadline = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "Acme", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    timeoutMs: 2_000,
+    deadlineMs: Date.now() - 10,
+    runCommand: async () => {
+      spawned += 1;
+      return { status: 0, stdout: "{}", stderr: "", error: null };
+    },
+  });
+  assert.equal(expiredDeadline.ok, false);
+  assert.equal(spawned, 0);
+  assert.match(expiredDeadline.error ?? "", /timed out/i);
 });
 

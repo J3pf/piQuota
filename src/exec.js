@@ -13,6 +13,38 @@ export const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const DEFAULT_KILL_GRACE_MS = 500;
 const POST_SIGKILL_SETTLE_MS = 200;
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** @type {Set<number>} */
+const activeChildPids = new Set();
+
+function cleanupActiveChildren() {
+  for (const pid of activeChildPids) {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      // Process group already exited (ESRCH) or inaccessible.
+    }
+  }
+  activeChildPids.clear();
+}
+
+/** @param {number} pid */
+function trackActiveChild(pid) {
+  if (activeChildPids.size === 0) {
+    process.once("exit", cleanupActiveChildren);
+  }
+  activeChildPids.add(pid);
+}
+
+/** @param {number | undefined} pid */
+function untrackActiveChild(pid) {
+  if (typeof pid !== "number") return;
+  activeChildPids.delete(pid);
+  if (activeChildPids.size === 0) {
+    process.off("exit", cleanupActiveChildren);
+  }
+}
 
 /**
  * @typedef {Object} CommandResult
@@ -113,11 +145,16 @@ export function runCommandAsync(command, args = [], options = {}) {
       }
     };
 
+    /** @type {number | undefined} */
+    let trackedPid;
+
     /** @param {CommandResult} result */
     const settle = (result) => {
       if (settled) return;
       settled = true;
       clearTimers();
+      untrackActiveChild(trackedPid);
+      trackedPid = undefined;
       resolve(result);
     };
 
@@ -133,6 +170,10 @@ export function runCommandAsync(command, args = [], options = {}) {
         env: options.env ?? process.env,
         windowsHide: true,
       });
+      if (isPosix && typeof child.pid === "number") {
+        trackedPid = child.pid;
+        trackActiveChild(trackedPid);
+      }
     } catch (error) {
       settle({
         status: null,
@@ -196,7 +237,7 @@ export function runCommandAsync(command, args = [], options = {}) {
         timeoutTimer = null;
         timedOut = true;
         terminateChild();
-      }, timeoutMs);
+      }, Math.min(Math.max(1, Math.floor(timeoutMs)), MAX_TIMER_MS));
     }
 
     /**

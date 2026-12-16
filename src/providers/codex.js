@@ -13,14 +13,25 @@
  */
 
 import { createHash } from "node:crypto";
-import { buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, parseResetSeconds, stringValue, windowFromSeconds } from "../model.js";
+import {
+  asRecord,
+  buildWindow,
+  clampPercent,
+  degradedResult,
+  displayIdentity,
+  finiteNumber,
+  parseReset,
+  parseResetSeconds,
+  SECONDS_EPOCH_CEILING,
+  stringValue,
+  windowFromSeconds,
+} from "../model.js";
 import { redact, requestJson } from "../http.js";
 import { extractChatGptAccountId } from "../auth/jwt.js";
 
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const RESET_CREDITS_MAX_TIMEOUT_MS = 4_000;
-const SECONDS_EPOCH_CEILING = 1e11;
 const MAX_MEMO_KEYS = 64;
 
 /** @type {Set<string>} */
@@ -86,7 +97,7 @@ function parseExpirationTimestamp(value) {
 export function parseResetCredits(raw) {
   if (!raw || typeof raw !== "object") return null;
 
-  const obj = Array.isArray(raw) ? null : record(raw);
+  const obj = Array.isArray(raw) ? null : asRecord(raw);
   if (obj?.available === false) return null;
 
   const rawItems = Array.isArray(raw)
@@ -114,7 +125,7 @@ export function parseResetCredits(raw) {
         }
         continue;
       }
-      const item = record(entry);
+      const item = asRecord(entry);
       if (!item) continue;
       const status = (stringValue(item.status) ?? "").toLowerCase();
       const consumed =
@@ -186,16 +197,6 @@ export function parseResetCredits(raw) {
     nextExpiresAt,
     expirations,
   };
-}
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
 }
 
 /**
@@ -313,14 +314,14 @@ export async function fetchQuota(credential, options = {}) {
   }
   const remoteResetCredits = resetCreditsOutcome.credits;
 
-  const body = record(response.body) ?? {};
-  const rateLimit = record(body.rate_limit) ?? {};
+  const body = asRecord(response.body) ?? {};
+  const rateLimit = asRecord(body.rate_limit) ?? {};
   const plan = stringValue(body.plan_type) ?? credential.planType ?? null;
 
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
-  const primary = record(rateLimit.primary_window);
-  const secondary = record(rateLimit.secondary_window);
+  const primary = asRecord(rateLimit.primary_window);
+  const secondary = asRecord(rateLimit.secondary_window);
   if (primary) {
     const window = windowFromRateLimit(primary, "5h", now, { env: options.env });
     if (window) windows.push(window);
@@ -330,8 +331,8 @@ export async function fetchQuota(credential, options = {}) {
     if (window) windows.push(window);
   }
 
-  const codeReviewRateLimit = record(body.code_review_rate_limit);
-  const codeReviewPrimary = record(codeReviewRateLimit?.primary_window);
+  const codeReviewRateLimit = asRecord(body.code_review_rate_limit);
+  const codeReviewPrimary = asRecord(codeReviewRateLimit?.primary_window);
   if (codeReviewPrimary) {
     const window = windowFromRateLimit(codeReviewPrimary, "code-review", now, {
       id: "code-review",
@@ -344,18 +345,18 @@ export async function fetchQuota(credential, options = {}) {
   if (Array.isArray(body.additional_rate_limits)) {
     const usedIds = new Set(windows.map((window) => window.id));
     for (const rawEntry of body.additional_rate_limits) {
-      const entry = record(rawEntry);
+      const entry = asRecord(rawEntry);
       if (!entry) continue;
       const rawName = stringValue(entry.limit_name) ?? stringValue(entry.name) ?? stringValue(entry.metered_feature);
       if (!rawName) continue;
       const safeName = redact(rawName);
       const slug = safeName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "limit";
-      const extraRate = record(entry.rate_limit) ?? entry;
+      const extraRate = asRecord(entry.rate_limit) ?? entry;
       for (const [slot, fallbackId] of [
         ["primary_window", "5h"],
         ["secondary_window", "weekly"],
       ]) {
-        const rawWin = record(extraRate[slot]);
+        const rawWin = asRecord(extraRate[slot]);
         if (!rawWin) continue;
         const winSec = finiteNumber(rawWin.limit_window_seconds);
         const derived = winSec !== null ? windowFromSeconds(winSec) : { id: fallbackId, label: fallbackId };
@@ -380,7 +381,7 @@ export async function fetchQuota(credential, options = {}) {
     }
   }
 
-  const credits = record(body.credits);
+  const credits = asRecord(body.credits);
   if (credits && credits.has_credits === true && credits.unlimited !== true) {
     const balance = finiteNumber(credits.balance);
     if (balance !== null && balance > 0) {

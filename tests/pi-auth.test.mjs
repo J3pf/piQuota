@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
   checkFreshness,
+  expiresInMinutes,
   loadCodexCliCredential,
   loadPiCredentials,
   normalizeCodexSourceMode,
@@ -227,6 +228,48 @@ test("loadPiCredentials prefers fresher expiresAtMs when the same account appear
   assert.equal(reverse.credentials.length, 1);
   assert.equal(reverse.credentials[0].access, "codex-fresh-token");
   assert.equal(reverse.credentials[0].source, storeB);
+});
+
+test("expiresInMinutes never returns 0 across (-30s, +30s) and normalizeCredential omits Claude/Codex refresh tokens", () => {
+  const NOW = 1_800_000_000_000;
+  assert.equal(expiresInMinutes(NOW + 1, NOW), 1);
+  assert.equal(expiresInMinutes(NOW + 29_999, NOW), 1);
+  assert.equal(expiresInMinutes(NOW, NOW), -1);
+  assert.equal(expiresInMinutes(NOW - 1, NOW), -1);
+  assert.equal(expiresInMinutes(NOW - 29_999, NOW), -1);
+  assert.equal(expiresInMinutes(NOW + 120_000, NOW), 2);
+  assert.equal(expiresInMinutes(NOW - 120_000, NOW), -2);
+  assert.equal(expiresInMinutes(null, NOW), null);
+
+  const almostExpired = normalizeCredential(
+    "anthropic",
+    { type: "oauth", access: "sk-ant-oat01-fake", refresh: "sk-ant-ort01-ROTATING", expires: NOW + 15_000 },
+    "/tmp/auth.json",
+  );
+  assert.ok(almostExpired);
+  assert.equal(almostExpired.refresh, undefined, "Claude refresh token must never be retained in memory");
+  assert.equal(JSON.stringify(almostExpired).includes("sk-ant-ort01-ROTATING"), false);
+  const freshCheck = checkFreshness(almostExpired, NOW);
+  assert.equal(freshCheck.fresh, true);
+  assert.equal(freshCheck.expiresInMin, 1);
+
+  const justExpired = normalizeCredential(
+    "openai-codex",
+    { type: "oauth", access: "codex-access", refresh: "rt.1.ROTATING", expires: NOW - 15_000 },
+    "/tmp/auth.json",
+  );
+  assert.ok(justExpired);
+  assert.equal(justExpired.refresh, undefined, "Codex refresh token must never be retained in memory");
+  assert.equal(JSON.stringify(justExpired).includes("rt.1.ROTATING"), false);
+  const expiredCheck = checkFreshness(justExpired, NOW);
+  assert.equal(expiredCheck.fresh, false);
+  assert.equal(expiredCheck.expiresInMin, -1);
+
+  // Non-rotating / required refresh tokens (antigravity, copilot) are preserved.
+  const agy = normalizeCredential("antigravity", { type: "oauth", access: "ya29.fake", refresh: "1//KEEP" }, "/tmp/auth.json");
+  assert.equal(agy?.refresh, "1//KEEP");
+  const copilot = normalizeCredential("github-copilot", { type: "oauth", access: "tid=1", refresh: "ghu_KEEP" }, "/tmp/auth.json");
+  assert.equal(copilot?.refresh, "ghu_KEEP");
 });
 
 /**

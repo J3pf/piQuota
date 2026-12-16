@@ -24,6 +24,8 @@ import { dirname, join } from "node:path";
 
 import { runCommand, runCommandAsync } from "../exec.js";
 import { redact } from "../http.js";
+import { SECONDS_EPOCH_CEILING } from "../model.js";
+import { expiresInMinutes } from "./pi-auth.js";
 
 /** Windows-side profiles reachable from WSL, discovered without spawning cmd.exe. */
 const WINDOWS_USERS_ROOT = "/mnt/c/Users";
@@ -40,15 +42,34 @@ export const OAUTH_REFRESH_LOCK_NAME = ".oauth_refresh.lock";
 export const DEFAULT_STALE_LOCK_MS = 120_000;
 
 /**
+ * Claude has two possible sources, and a user may have either or both.
+ *
+ * `auto` prefers the Claude Code CLI, because the plugin that drives it is what a
+ * user reaches for when Pi's own `anthropic` token cannot serve requests. If the
+ * preferred Claude Code token fails authentication (`401`/`403`) in `auto` mode,
+ * Pi's `anthropic` entry is tried as a runtime fallback; explicit source pins
+ * (`claude-code` or `pi`) never fall back to the other store.
+ */
+export const CLAUDE_SOURCE_MODES = ["auto", "claude-code", "pi"];
+
+/**
+ * @param {unknown} value
+ * @returns {"auto" | "claude-code" | "pi"}
+ */
+export function normalizeClaudeSourceMode(value) {
+  const mode = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (mode === "claude-code" || mode === "claude" || mode === "cli") return "claude-code";
+  if (mode === "pi" || mode === "anthropic" || mode === "oauth") return "pi";
+  return "auto";
+}
+
+/**
  * @param {unknown} value
  * @returns {string | null}
  */
 function text(value) {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 }
-
-/** Any timestamp below this is in seconds (year ~5138 in s, ~1973 in ms). */
-const SECONDS_EPOCH_CEILING = 1e11;
 
 /**
  * @param {unknown} value
@@ -716,6 +737,101 @@ function scanClaudeCodeFiles(paths, now, options) {
 }
 
 /**
+ * Shared prefix for sync/async Claude Code credential resolution: discovers
+ * paths, inspects/recovers stale locks, and scans file stores before Keychain.
+ *
+ * @param {Record<string, any>} options
+ * @param {number} now
+ */
+function prepareClaudeCodeLoad(options, now) {
+  const paths = options.paths ?? resolveClaudeCodeCredentialPaths(options);
+  const useKeychain = keychainApplies(options);
+  if (paths.length === 0 && !useKeychain) {
+    return {
+      done: true,
+      result: {
+        ok: false,
+        credential: null,
+        error: missingMessage(primaryClaudeCodePath(options)),
+        paths: [],
+        recoveredLock: null,
+        staleLock: null,
+      },
+    };
+  }
+
+  const { recoveredLock, staleLock } = inspectOrRecoverLocks(paths, useKeychain, options);
+  const scanned = scanClaudeCodeFiles(paths, now, options);
+  if (scanned.fresh) {
+    return {
+      done: true,
+      result: { ok: true, paths, recoveredLock, staleLock, credential: scanned.fresh },
+    };
+  }
+
+  return {
+    done: false,
+    paths,
+    useKeychain,
+    recoveredLock,
+    staleLock,
+    expiredFallback: scanned.expiredFallback,
+    lastError: scanned.lastError,
+  };
+}
+
+/**
+ * Shared suffix for sync/async Claude Code credential resolution: merges an
+ * optional macOS Keychain result with file-store fallback state.
+ *
+ * @param {{
+ *   paths: string[],
+ *   recoveredLock: { recovered: boolean, lockPath: string, ageMs?: number, error?: string } | null,
+ *   staleLock: { lockPath: string, ageMs: number } | null,
+ *   expiredFallback: any,
+ *   lastError: string | null,
+ * }} state
+ * @param {{ ok: true, oauth: Record<string, unknown> } | { ok: false, error: string } | null} keychainRead
+ * @param {number} now
+ * @param {Record<string, any>} options
+ */
+function finalizeClaudeCodeLoad(state, keychainRead, now, options) {
+  let { expiredFallback, lastError } = state;
+  const { paths, recoveredLock, staleLock } = state;
+
+  if (keychainRead) {
+    if (keychainRead.ok) {
+      const credential = buildClaudeCodeCredential(keychainRead.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`, options);
+      if (credential) {
+        if (isCredentialFresh(credential, now)) {
+          return { ok: true, paths, recoveredLock, staleLock, credential };
+        }
+        if (!expiredFallback || (credential.expiresAtMs ?? 0) > (expiredFallback.expiresAtMs ?? 0)) {
+          expiredFallback = credential;
+        }
+      } else {
+        lastError = lastError ?? `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
+      }
+    } else {
+      lastError = lastError ?? keychainRead.error;
+    }
+  }
+
+  if (expiredFallback) {
+    return { ok: true, paths, recoveredLock, staleLock, credential: expiredFallback };
+  }
+
+  return {
+    ok: false,
+    credential: null,
+    error: lastError ?? missingMessage(primaryClaudeCodePath(options)),
+    paths,
+    recoveredLock,
+    staleLock,
+  };
+}
+
+/**
  * Normalize the Claude Code store into the same credential shape `pi-auth.js`
  * produces, so every downstream surface treats both Claude sources identically.
  *
@@ -752,59 +868,10 @@ function scanClaudeCodeFiles(paths, now, options) {
  */
 export function loadClaudeCodeCredential(options = {}) {
   const now = options.now ?? Date.now();
-  const paths = options.paths ?? resolveClaudeCodeCredentialPaths(options);
-  const useKeychain = keychainApplies(options);
-  if (paths.length === 0 && !useKeychain) {
-    return {
-      ok: false,
-      credential: null,
-      error: missingMessage(primaryClaudeCodePath(options)),
-      paths: [],
-      recoveredLock: null,
-      staleLock: null,
-    };
-  }
-
-  const { recoveredLock, staleLock } = inspectOrRecoverLocks(paths, useKeychain, options);
-  const scanned = scanClaudeCodeFiles(paths, now, options);
-  if (scanned.fresh) {
-    return { ok: true, paths, recoveredLock, staleLock, credential: scanned.fresh };
-  }
-
-  let expiredFallback = scanned.expiredFallback;
-  let lastError = scanned.lastError;
-
-  if (useKeychain) {
-    const read = readClaudeCodeKeychain(options);
-    if (read.ok) {
-      const credential = buildClaudeCodeCredential(read.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`, options);
-      if (credential) {
-        if (isCredentialFresh(credential, now)) {
-          return { ok: true, paths, recoveredLock, staleLock, credential };
-        }
-        if (!expiredFallback || (credential.expiresAtMs ?? 0) > (expiredFallback.expiresAtMs ?? 0)) {
-          expiredFallback = credential;
-        }
-      } else {
-        lastError = lastError ?? `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
-      }
-    } else {
-      lastError = lastError ?? read.error;
-    }
-  }
-
-  if (expiredFallback) {
-    return { ok: true, paths, recoveredLock, staleLock, credential: expiredFallback };
-  }
-
-  return {
-    ok: false,
-    credential: null,
-    error: lastError ?? missingMessage(primaryClaudeCodePath(options)),
-    paths,
-    recoveredLock,
-    staleLock,
-  };
+  const prep = prepareClaudeCodeLoad(options, now);
+  if (prep.done) return /** @type {any} */ (prep.result);
+  const keychainRead = prep.useKeychain ? readClaudeCodeKeychain(options) : null;
+  return /** @type {any} */ (finalizeClaudeCodeLoad(prep, keychainRead, now, options));
 }
 
 /**
@@ -841,59 +908,10 @@ export function loadClaudeCodeCredential(options = {}) {
  */
 export async function loadClaudeCodeCredentialAsync(options = {}) {
   const now = options.now ?? Date.now();
-  const paths = options.paths ?? resolveClaudeCodeCredentialPaths(options);
-  const useKeychain = keychainApplies(options);
-  if (paths.length === 0 && !useKeychain) {
-    return {
-      ok: false,
-      credential: null,
-      error: missingMessage(primaryClaudeCodePath(options)),
-      paths: [],
-      recoveredLock: null,
-      staleLock: null,
-    };
-  }
-
-  const { recoveredLock, staleLock } = inspectOrRecoverLocks(paths, useKeychain, options);
-  const scanned = scanClaudeCodeFiles(paths, now, options);
-  if (scanned.fresh) {
-    return { ok: true, paths, recoveredLock, staleLock, credential: scanned.fresh };
-  }
-
-  let expiredFallback = scanned.expiredFallback;
-  let lastError = scanned.lastError;
-
-  if (useKeychain) {
-    const read = await readClaudeCodeKeychainAsync(options);
-    if (read.ok) {
-      const credential = buildClaudeCodeCredential(read.oauth, `macOS Keychain (${KEYCHAIN_SERVICE})`, options);
-      if (credential) {
-        if (isCredentialFresh(credential, now)) {
-          return { ok: true, paths, recoveredLock, staleLock, credential };
-        }
-        if (!expiredFallback || (credential.expiresAtMs ?? 0) > (expiredFallback.expiresAtMs ?? 0)) {
-          expiredFallback = credential;
-        }
-      } else {
-        lastError = lastError ?? `no Claude Code access token in the macOS Keychain item "${KEYCHAIN_SERVICE}"; run \`claude\` once to sign in`;
-      }
-    } else {
-      lastError = lastError ?? read.error;
-    }
-  }
-
-  if (expiredFallback) {
-    return { ok: true, paths, recoveredLock, staleLock, credential: expiredFallback };
-  }
-
-  return {
-    ok: false,
-    credential: null,
-    error: lastError ?? missingMessage(primaryClaudeCodePath(options)),
-    paths,
-    recoveredLock,
-    staleLock,
-  };
+  const prep = prepareClaudeCodeLoad(options, now);
+  if (prep.done) return /** @type {any} */ (prep.result);
+  const keychainRead = prep.useKeychain ? await readClaudeCodeKeychainAsync(options) : null;
+  return /** @type {any} */ (finalizeClaudeCodeLoad(prep, keychainRead, now, options));
 }
 
 /**
@@ -967,7 +985,7 @@ export function describeClaudeCodeSource(options = {}) {
     const hasRefreshToken = text(oauth.refreshToken) !== null;
     const plan = text(oauth.subscriptionType);
     const expiresAtMs = epochMs(oauth.expiresAt);
-    const expiresInMin = expiresAtMs === null ? null : Math.round((expiresAtMs - now) / 60000);
+    const expiresInMin = expiresInMinutes(expiresAtMs, now);
     return {
       ok: hasAccessToken,
       paths,

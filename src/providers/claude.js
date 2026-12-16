@@ -18,22 +18,12 @@
  * Claude Code that tool is the installed CLI, which keeps its own token fresh.
  */
 
-import { degradedResult, buildWindow, clampPercent, displayIdentity, finiteNumber, parseReset, stringValue } from "../model.js";
+import { asRecord, buildWindow, clampPercent, degradedResult, displayIdentity, finiteNumber, parseReset, stringValue } from "../model.js";
 import { requestJson } from "../http.js";
 
 const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const FIVE_HOURS_SEC = 5 * 3600;
 const SEVEN_DAYS_SEC = 7 * 86_400;
-
-/**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function record(value) {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? /** @type {Record<string, unknown>} */ (value)
-    : null;
-}
 
 /**
  * @param {Record<string, unknown>} window
@@ -70,7 +60,7 @@ function windowFromObject(window, id, label, note, now, windowSeconds = null) {
 function windowFromLimits(limits, id, now, extraNote = null) {
   if (!Array.isArray(limits)) return null;
   for (const entry of limits) {
-    const limit = record(entry);
+    const limit = asRecord(entry);
     if (!limit || limit.is_active === false) continue;
     const kind = `${stringValue(limit.kind) ?? ""} ${stringValue(limit.group) ?? ""}`.toLowerCase();
     const matches =
@@ -145,17 +135,6 @@ function parseExtraUsage(extra) {
 }
 
 /**
- * Render the extra-usage (overage) figure using the provider's own decimal
- * scale, so 2908 credits with decimal_places=2 reads as "29.08 USD".
- *
- * @param {Record<string, unknown>} extra
- * @returns {string | null}
- */
-function formatOverage(extra) {
-  return parseExtraUsage(extra)?.note ?? null;
-}
-
-/**
  * @param {import("../auth/pi-auth.js").PiCredential} credential
  * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, expiresInMin?: number | null }} [options]
  * @returns {Promise<import("../model.js").QuotaResult>}
@@ -203,15 +182,15 @@ export async function fetchQuota(credential, options = {}) {
     return degradedResult({ ...base, error, now });
   }
 
-  const body = record(response.body) ?? {};
-  const extra = record(body.extra_usage);
+  const body = asRecord(response.body) ?? {};
+  const extra = asRecord(body.extra_usage);
   const parsedExtra = extra ? parseExtraUsage(extra) : null;
-  const overageNote = parsedExtra?.note ?? (extra ? formatOverage(extra) : null);
+  const overageNote = parsedExtra?.note ?? null;
 
   /** @type {import("../model.js").QuotaWindow[]} */
   const windows = [];
-  const fiveHour = record(body.five_hour);
-  const sevenDay = record(body.seven_day);
+  const fiveHour = asRecord(body.five_hour);
+  const sevenDay = asRecord(body.seven_day);
   const fromFiveHour = fiveHour ? windowFromObject(fiveHour, "5h", "5h window", null, now, FIVE_HOURS_SEC) : null;
   const fromSevenDay = sevenDay ? windowFromObject(sevenDay, "weekly", "Weekly window", overageNote, now, SEVEN_DAYS_SEC) : null;
   if (fromFiveHour) windows.push(fromFiveHour);
@@ -230,7 +209,7 @@ export async function fetchQuota(credential, options = {}) {
     ["seven_day_sonnet", "weekly-sonnet", "Sonnet · weekly"],
     ["seven_day_oauth_apps", "weekly-oauth", "OAuth · weekly"],
   ]) {
-    const raw = record(body[key]);
+    const raw = asRecord(body[key]);
     if (!raw) continue;
     const win = windowFromObject(raw, id, label, null, now, SEVEN_DAYS_SEC);
     if (win) windows.push(win);

@@ -12,10 +12,10 @@
  */
 
 import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { writeFileAtomically } from "../fs-utils.js";
+import { resolveCacheDir, writeFileAtomically } from "../fs-utils.js";
+import { errorKind } from "./error-kind.js";
 
 const DEFAULT_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
@@ -32,16 +32,6 @@ const backoffKeyMemCache = new Map();
  */
 function explicitBackoffPath(options = {}) {
   return options.path ?? options.backoffPath ?? null;
-}
-
-/**
- * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
- * @returns {string}
- */
-function resolveCacheDir(options = {}) {
-  const env = options.env ?? process.env;
-  const cacheHome = options.home ? join(options.home, ".cache") : (env.XDG_CACHE_HOME || join(homedir(), ".cache"));
-  return join(cacheHome, "pi-quota");
 }
 
 /**
@@ -370,7 +360,7 @@ export function clearBackoff(family, options = {}) {
  * @returns {boolean}
  */
 export function isThrottled(error) {
-  return typeof error === "string" && /HTTP 429|rate limited/i.test(error);
+  return errorKind(error) === "throttle";
 }
 
 /**
@@ -378,13 +368,15 @@ export function isThrottled(error) {
  * a rate-limiting throttle. Authentication failures supersede throttling because
  * waiting out a backoff window cannot fix an expired or invalid credential.
  *
+ * Derived directly from `errorKind()` so backoff, sticky, and UI classification
+ * never diverge.
+ *
  * @param {string | null} error
  * @returns {boolean}
  */
 export function isAuthFailure(error) {
-  if (!error || typeof error !== "string") return false;
-  if (isThrottled(error)) return false;
-  return /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|token expired|sign-in expired|expired or rejected|re-authenticate|invalid_grant|token rejected|API key rejected|API key expired|rejected by .*zen|rejected; run \/login|reconnect OpenCode in Pi|not signed in|no .*access token|access token refresh failed|access token unusable|access token is missing/i.test(error);
+  const kind = errorKind(error);
+  return kind === "auth" || kind === "expired" || kind === "missing";
 }
 
 /**
