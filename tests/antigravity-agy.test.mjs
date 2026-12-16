@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { AGY_BIN_ENV, loadAgyCredential, resolveAgyBinary } from "../src/auth/agy-auth.js";
+import { AGY_BIN_ENV, loadAgyCredential, resolveAgyBinary, resolveAgySource } from "../src/auth/agy-auth.js";
 import { AGY_USAGE_ARGS, fetchQuota as fetchAntigravityAgy, parseAgyUsage } from "../src/providers/antigravity-agy.js";
 import { agyUsageBody } from "./helpers.mjs";
 
@@ -61,6 +61,18 @@ test("agy: PI_QUOTA_ANTIGRAVITY_SOURCE=pi and hermetic path overrides disable it
   assert.equal(loadAgyCredential({ env: { PATH: dir, PI_QUOTA_ANTIGRAVITY_SOURCE: "pi" }, home: dir }), null);
   assert.equal(loadAgyCredential({ env: { PATH: dir }, home: dir, paths: ["/tmp/fixture-auth.json"] }), null);
   assert.ok(loadAgyCredential({ env: { PATH: dir }, home: dir, paths: ["/tmp/fixture-auth.json"], binary: join(dir, "agy") }));
+});
+
+test("agy: resolveAgySource supports auto, agy, pi, and both", () => {
+  assert.equal(resolveAgySource({ env: {} }), "auto");
+  assert.equal(resolveAgySource({ env: { PI_QUOTA_ANTIGRAVITY_SOURCE: "agy" } }), "agy");
+  assert.equal(resolveAgySource({ env: { PI_QUOTA_ANTIGRAVITY_SOURCE: "PI" } }), "pi");
+  assert.equal(resolveAgySource({ env: { PI_QUOTA_ANTIGRAVITY_SOURCE: "both" } }), "both");
+  assert.equal(resolveAgySource({ env: { PI_QUOTA_ANTIGRAVITY_SOURCE: "invalid" } }), "auto");
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-agy-both-"));
+  fakeBinary(dir);
+  assert.ok(loadAgyCredential({ env: { PATH: dir, PI_QUOTA_ANTIGRAVITY_SOURCE: "both" }, home: dir }));
 });
 
 test("agy: parse maps the live payload into groups and buckets", () => {

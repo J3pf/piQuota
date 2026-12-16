@@ -300,6 +300,10 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
 
   /** @type {Array<{ label: string, provider: import("../model.js").QuotaResult | undefined, window: import("../model.js").QuotaWindow | null, windowTag: string | null }>} */
   const presentRows = [];
+  const agyProviders = providersFor("antigravity");
+  const hasBothAgySources =
+    agyProviders.some((provider) => provider.sourceKind === "agy-cli") &&
+    agyProviders.some((provider) => provider.sourceKind === "pi");
   const pushRowsForProvider = (family, provider) => {
     if (family === "claude") {
       presentRows.push({ label: "Claude: ", ...windowForProvider(provider) });
@@ -310,16 +314,19 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
       return;
     }
     if (family === "antigravity") {
+      const isPiWithBoth = hasBothAgySources && provider.sourceKind === "pi";
+      const primaryLabel = isPiWithBoth ? "Agy Pi: " : "Agy:    ";
+      const claudeGptLabel = isPiWithBoth ? "Agy PiC:" : "Agy C/G:";
       if (!provider.ok) {
-        presentRows.push({ label: "Agy:    ", provider, window: null, windowTag: null });
+        presentRows.push({ label: primaryLabel, provider, window: null, windowTag: null });
         return;
       }
       const gemini = windowForProvider(provider, isAgyGeminiFiveHour, isAgyGeminiWeekly, false);
       const claudeGpt = windowForProvider(provider, isAgyClaudeGptFiveHour, isAgyClaudeGptWeekly, false);
-      if (gemini.window) presentRows.push({ label: "Agy:    ", ...gemini });
-      if (claudeGpt.window) presentRows.push({ label: "Agy C/G:", ...claudeGpt });
+      if (gemini.window) presentRows.push({ label: primaryLabel, ...gemini });
+      if (claudeGpt.window) presentRows.push({ label: claudeGptLabel, ...claudeGpt });
       if (!gemini.window && !claudeGpt.window) {
-        presentRows.push({ label: "Agy:    ", ...windowForProvider(provider) });
+        presentRows.push({ label: primaryLabel, ...windowForProvider(provider) });
       }
       return;
     }

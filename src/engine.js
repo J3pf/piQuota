@@ -525,24 +525,21 @@ export async function collectQuota(options = {}) {
         } else if (antigravitySource === "agy") {
           const cli = getAgy();
           credentials = cli ? [cli] : [];
-        } else if (piAntigravityCredentials.length === 0) {
+        } else if (antigravitySource === "both") {
           const cli = getAgy();
-          credentials = cli ? [cli] : [];
+          credentials = [...(cli ? [cli] : []), ...piAntigravityCredentials];
         } else {
-          const piCanRun = piAntigravityCredentials.some(
-            (credential) =>
-              (Boolean(credential.access) && checkFreshness(credential, now).fresh) ||
-              (Boolean(credential.refresh) && options.refresh !== false),
-          );
-          if (!piCanRun) {
-            const cli = getAgy();
-            credentials = cli ? [cli] : piAntigravityCredentials;
+          // `auto` prefers the native `agy` CLI when installed (consistent with
+          // Claude preferring Claude Code CLI) and falls back to Pi's stored
+          // OAuth entry if `agy` is missing or fails.
+          const cli = getAgy();
+          if (cli) {
+            credentials = [cli];
+            if (piAntigravityCredentials.length > 0) {
+              resolveFallbacks = () => piAntigravityCredentials;
+            }
           } else {
             credentials = piAntigravityCredentials;
-            resolveFallbacks = () => {
-              const cli = getAgy();
-              return cli ? [cli] : [];
-            };
           }
         }
       } else if (family === "github-actions") {
@@ -718,8 +715,12 @@ export async function collectQuota(options = {}) {
 
           let outcome = await executeCredential(credential);
 
-          if (!outcome.result.ok && isAuthFailure(outcome.result.error)) {
-            noteBackoffClear(backoff);
+          if (!outcome.result.ok && (isAuthFailure(outcome.result.error) || credential.sourceKind === "agy-cli")) {
+            if (isAuthFailure(outcome.result.error)) {
+              noteBackoffClear(backoff);
+            } else if (isThrottled(outcome.result.error)) {
+              noteBackoffThrottle(backoff, retryAfterFromError(outcome.result.error));
+            }
             const candidateFallbacks = resolveFallbacks ? resolveFallbacks() : [];
             /** @type {string[]} */
             const fallbackFailureNotes = [];

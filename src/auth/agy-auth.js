@@ -18,7 +18,7 @@ import { delimiter, join } from "node:path";
 
 /** Absolute path to an `agy` binary; skips PATH discovery when set. */
 export const AGY_BIN_ENV = "PI_QUOTA_AGY_BIN";
-/** `auto` (default), `pi` (never use the CLI) or `agy` (always prefer it). */
+/** `auto` (default: `agy` CLI first, Pi fallback), `agy`, `pi`, or `both`. */
 export const AGY_SOURCE_ENV = "PI_QUOTA_ANTIGRAVITY_SOURCE";
 
 const HOME_BIN_DIRS = [".local/bin", "bin", ".gemini/bin"];
@@ -53,12 +53,12 @@ function isExecutableFile(path, platform) {
  * Which source Antigravity quota may use.
  *
  * @param {{ env?: Record<string, string | undefined> }} [options]
- * @returns {"auto" | "pi" | "agy"}
+ * @returns {"auto" | "pi" | "agy" | "both"}
  */
 export function resolveAgySource(options = {}) {
   const env = options.env ?? process.env;
   const value = text(env[AGY_SOURCE_ENV])?.toLowerCase();
-  return value === "pi" || value === "agy" ? value : "auto";
+  return value === "pi" || value === "agy" || value === "both" ? value : "auto";
 }
 
 /**

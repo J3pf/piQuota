@@ -536,3 +536,31 @@ test("renderPanel avoids redundant second-pass provider rendering and wraps erro
   assert.equal(visibleLength(errLines[1]), 60);
 });
 
+test("renderBoxWidget disambiguates Agy Pi label when both agy-cli and pi Antigravity sources are present", () => {
+  const plainPaint = (_key, text) => text;
+  const box = renderBoxWidget(
+    [
+      providerFixture({
+        family: "antigravity",
+        label: "Antigravity (agy CLI)",
+        sourceKind: "agy-cli",
+        windows: [
+          windowFixture({ id: "gemini-5h", label: "Gemini · 5h", usedPercent: 18, remainingPercent: 82 }),
+          windowFixture({ id: "claude-gpt-5h", label: "Claude/GPT · 5h", usedPercent: 0, remainingPercent: 100 }),
+        ],
+      }),
+      providerFixture({
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        sourceKind: "pi",
+        windows: [windowFixture({ id: "5h", label: "5h", usedPercent: 0, remainingPercent: 100 })],
+      }),
+    ],
+    plainPaint,
+    0,
+  ).join("\n");
+  assert.match(box, /│ Agy:\s+.*18%/);
+  assert.match(box, /│ Agy C\/G:\s+.*0%/);
+  assert.match(box, /│ Agy Pi:\s+.*0%/);
+});
+

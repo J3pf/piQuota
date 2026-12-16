@@ -66,15 +66,15 @@ shuvquota, and it never writes to a credential file.
 | OpenRouter (auto) | `openrouter.key` | `GET openrouter.ai/api/v1/key` + `/api/v1/credits` | ✅ key limit + prepaid credit balance |
 | GitHub Actions (opt-in) | Authenticated `gh` CLI | `gh api /organizations/<org>/settings/billing/usage/summary?product=Actions` | ✅ org-wide monthly Linux minutes, plan-derived allowance |
 
-**Antigravity has two sources.** In `auto` mode, Pi's own `antigravity.access`
-runs first when it is active or refreshable in memory (one fast HTTP call). When
-Pi has no `antigravity` entry, its token is expired and non-refreshable, or the
-refresh/API call fails authentication (401/403/`invalid_grant`), piQuota falls
-back automatically to `agy --print /usage --output-format json`. That command
-prints the same account buckets (both groups, `5h` and `weekly`) and burns zero
-tokens, at the cost of a few seconds per uncached run.
-`PI_QUOTA_ANTIGRAVITY_SOURCE=pi` forbids the fallback, `agy` forces it, and
-`PI_QUOTA_AGY_BIN` overrides binary discovery.
+**Antigravity has two sources.** In `auto` mode, piQuota prefers Google's native
+`agy` CLI (`agy --print /usage --output-format json`) when installed — consistent
+with Claude preferring Claude Code CLI — and falls back automatically to Pi's
+`antigravity.access` entry if `agy` is missing or fails (not signed in, error, or
+timeout). The `agy` command prints the account's full quota groups (`Gemini` and
+`Claude/GPT`, `5h` and `weekly`) and burns zero tokens.
+`PI_QUOTA_ANTIGRAVITY_SOURCE=pi` pins Pi only, `agy` pins the CLI only, `both`
+queries both sources in parallel, and `PI_QUOTA_AGY_BIN` overrides binary
+discovery.
 
 Four findings worth recording, each of which cost a wrong hypothesis:
 
@@ -499,7 +499,7 @@ extensions/quota-panel.ts      Pi TUI line and /quota
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 389 tests, fake tokens only, no network
+node --test tests/*.test.mjs     # 392 tests, fake tokens only, no network
 ```
 
 Modules covered: `auth.json` parsing and de-duplication, the Claude Code store

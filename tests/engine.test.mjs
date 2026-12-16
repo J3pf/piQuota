@@ -499,7 +499,7 @@ test("antigravity falls back to the agy CLI when the Pi store has no antigravity
   assert.deepEqual(antigravity.windows.map((window) => window.id), ["gemini-weekly", "gemini-5h", "claude-gpt-weekly"]);
 });
 
-test("an antigravity entry in the Pi store wins over the agy CLI unless the source is forced", async () => {
+test("auto mode prefers the agy CLI over Pi, while pi/agy/both select exact sources", async () => {
   const base = {
     paths: [FIXTURE],
     claudeCodePaths: [],
@@ -509,11 +509,30 @@ test("an antigravity entry in the Pi store wins over the agy CLI unless the sour
     allowBrowser: false,
     refresh: false,
   };
-  const runCommand = (command) => ({ status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null });
+  let agyCalls = 0;
+  const runCommand = () => {
+    agyCalls += 1;
+    return { status: 0, stdout: JSON.stringify(agyUsageBody()), stderr: "", error: null };
+  };
 
   const { fetchFn } = fullRoutes();
-  const report = await collectQuota({ ...base, fetchFn, runCommand, env: { PI_QUOTA_AGY_BIN: "/opt/agy" } });
-  assert.equal(report.byFamily.antigravity[0].sourceKind, "pi");
+  const autoReport = await collectQuota({ ...base, fetchFn, runCommand, env: { PI_QUOTA_AGY_BIN: "/opt/agy" } });
+  assert.equal(autoReport.byFamily.antigravity.length, 1);
+  assert.equal(autoReport.byFamily.antigravity[0].sourceKind, "agy-cli");
+  assert.equal(autoReport.byFamily.antigravity[0].ok, true);
+  assert.equal(agyCalls, 1);
+
+  const pinnedPi = await collectQuota({
+    ...base,
+    fetchFn,
+    runCommand: () => {
+      throw new Error("agy must not run when source is pinned to pi");
+    },
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy", PI_QUOTA_ANTIGRAVITY_SOURCE: "pi" },
+  });
+  assert.equal(pinnedPi.byFamily.antigravity.length, 1);
+  assert.equal(pinnedPi.byFamily.antigravity[0].sourceKind, "pi");
+  assert.equal(pinnedPi.byFamily.antigravity[0].ok, true);
 
   const forced = await collectQuota({
     ...base,
@@ -521,8 +540,68 @@ test("an antigravity entry in the Pi store wins over the agy CLI unless the sour
     runCommand,
     env: { PI_QUOTA_AGY_BIN: "/opt/agy", PI_QUOTA_ANTIGRAVITY_SOURCE: "agy" },
   });
+  assert.equal(forced.byFamily.antigravity.length, 1);
   assert.equal(forced.byFamily.antigravity[0].sourceKind, "agy-cli");
   assert.equal(forced.byFamily.antigravity[0].ok, true);
+
+  const both = await collectQuota({
+    ...base,
+    fetchFn,
+    runCommand,
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy", PI_QUOTA_ANTIGRAVITY_SOURCE: "both" },
+  });
+  assert.deepEqual(
+    both.byFamily.antigravity.map((entry) => entry.sourceKind),
+    ["agy-cli", "pi"],
+  );
+  assert.equal(both.byFamily.antigravity.every((entry) => entry.ok), true);
+});
+
+test("antigravity auto mode falls back from failing agy CLI to Pi, while PI_QUOTA_ANTIGRAVITY_SOURCE=agy does not", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-agy-to-pi-"));
+  const { fetchFn } = fullRoutes();
+  const base = {
+    paths: [FIXTURE],
+    claudeCodePaths: [],
+    now: NOW,
+    home: dir,
+    families: ["antigravity"],
+    fetchFn,
+    stores: [],
+    allowBrowser: false,
+    refresh: false,
+  };
+
+  // Case 1: agy CLI is not signed in -> auto falls back to Pi.
+  const notSignedIn = await collectQuota({
+    ...base,
+    runCommand: () => ({ status: 1, stdout: "", stderr: "Error: not signed in", error: null }),
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy" },
+  });
+  assert.equal(notSignedIn.byFamily.antigravity.length, 1);
+  assert.equal(notSignedIn.byFamily.antigravity[0].ok, true);
+  assert.equal(notSignedIn.byFamily.antigravity[0].sourceKind, "pi");
+
+  // Case 2: agy CLI exits with non-auth error (e.g. broken/unsupported binary) -> auto still falls back to Pi.
+  const brokenCli = await collectQuota({
+    ...base,
+    runCommand: () => ({ status: 2, stdout: "", stderr: "unknown option --print-timeout", error: null }),
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy" },
+  });
+  assert.equal(brokenCli.byFamily.antigravity[0].ok, true);
+  assert.equal(brokenCli.byFamily.antigravity[0].sourceKind, "pi");
+
+  // Case 3: explicit PI_QUOTA_ANTIGRAVITY_SOURCE=agy must not fall back to Pi.
+  const pinnedAgy = await collectQuota({
+    ...base,
+    fetchFn: async () => {
+      throw new Error("Pi endpoint must not be called when source is pinned to agy");
+    },
+    runCommand: () => ({ status: 1, stdout: "", stderr: "Error: not signed in", error: null }),
+    env: { PI_QUOTA_AGY_BIN: "/opt/agy", PI_QUOTA_ANTIGRAVITY_SOURCE: "agy" },
+  });
+  assert.equal(pinnedAgy.byFamily.antigravity[0].ok, false);
+  assert.equal(pinnedAgy.byFamily.antigravity[0].sourceKind, "agy-cli");
 });
 
 test("PI_QUOTA_ANTIGRAVITY_SOURCE=pi keeps the missing-credential message", async () => {

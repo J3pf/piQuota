@@ -98,7 +98,7 @@ Codex JWT **payload** only (signature never verified, token never disclosed):
 | `PI_QUOTA_CLAUDE_SOURCE` | `auto` (default, prefers Claude Code CLI and falls back to Pi's `anthropic` entry on auth failure), `claude-code`, or `pi` |
 | `PI_QUOTA_RECOVER_STALE_LOCK` | opt-in (`1`/`true`/`yes`/`on`) to remove abandoned Claude Code `.oauth_refresh.lock` directories; disabled by default to preserve strict read-only behaviour |
 | `PI_QUOTA_CODEX_SOURCE`, `PI_QUOTA_CODEX_AUTH_PATH`, `CODEX_HOME` | `auto` (default, prefers active token and falls back to Codex CLI on expiry/401/403), `codex-cli`, or `pi`; override the Codex CLI store path or home |
-| `PI_QUOTA_AGY_BIN`, `PI_QUOTA_ANTIGRAVITY_SOURCE` | path to the `agy` binary; `auto` (default, falls back to `agy` when Pi has no `antigravity` entry, its token is expired/non-refreshable, or Pi fails auth/refresh), `pi` (never use the CLI) or `agy` (always prefer it) |
+| `PI_QUOTA_AGY_BIN`, `PI_QUOTA_ANTIGRAVITY_SOURCE` | path to the `agy` binary; `auto` (default, prefers the `agy` CLI when installed and falls back to Pi's `antigravity` entry if `agy` is missing or fails), `agy` (CLI only), `pi` (never use the CLI), or `both` (query both sources in parallel) |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own relocation variable, honoured as-is |
 | `OPENCODE_API_KEY` | supply the OpenCode Go API key directly (`GET /zen/go/v1/usage`) |
 | `OPENCODE_GO_AUTH_COOKIE`, `OPENCODE_GO_WORKSPACE_ID` | supply the opencode.ai session directly (fallback) |

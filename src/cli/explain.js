@@ -114,7 +114,13 @@ export function explainLines(families, options = {}) {
     `  Antigravity source preference: ${agySource} (PI_QUOTA_ANTIGRAVITY_SOURCE=${env.PI_QUOTA_ANTIGRAVITY_SOURCE ?? "auto"})`,
   );
   if (agyCli) {
-    lines.push(`  Antigravity CLI (${agySource}): ${agyCli.source} (zero-token /usage fallback)`);
+    const agyNote =
+      agySource === "both"
+        ? "zero-token /usage, alongside Pi"
+        : agySource === "agy"
+          ? "zero-token /usage, pinned"
+          : "zero-token /usage, preferred in auto; Pi fallback";
+    lines.push(`  Antigravity CLI (${agySource}): ${agyCli.source} (${agyNote})`);
   }
   lines.push("  fields read from auth.json: type, access, refresh, expires, accountId, projectId, email, key");
   lines.push("  derived from the Codex JWT (payload only): chatgpt_account_id, chatgpt_plan_type, email");
