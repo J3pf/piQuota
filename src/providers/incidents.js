@@ -296,7 +296,7 @@ export async function checkIncidentsForFamilies(families, options = {}) {
     const latestDisk = readIncidentsCache(cachePath);
     for (const [url, entry] of Object.entries(updatedEntries)) {
       const existing = latestDisk[url];
-      if (!existing || entry.checkedAt >= existing.checkedAt) {
+      if (!existing || existing.checkedAt > now || entry.checkedAt >= existing.checkedAt) {
         latestDisk[url] = entry;
       }
     }

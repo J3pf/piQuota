@@ -783,7 +783,11 @@ function buildCompactQuotaRows(report: QuotaReport | null): CompactQuotaRow[] {
         label: "GH Actions:",
         color: BRAND["github-actions"],
         provider,
-        window: provider.windows.find((window) => window.id === "monthly") ?? null,
+        window:
+          provider.windows.find((window) => window.id === "monthly") ??
+          provider.windows.find((window) => window.id.startsWith("monthly")) ??
+          provider.windows[0] ??
+          null,
         windowTag: null,
       });
       return;

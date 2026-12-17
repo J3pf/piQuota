@@ -264,7 +264,9 @@ export async function authOpenCode(argv, options = {}) {
     return 2;
   }
 
-  const stores = discoverCookieStores({ inspectReadability: true });
+  const env = options.env ?? process.env;
+  const home = options.home;
+  const stores = discoverCookieStores({ env, home, inspectReadability: true });
   out("  browser stores found:");
   if (stores.length === 0) {
     out("    (none)");
@@ -272,13 +274,13 @@ export async function authOpenCode(argv, options = {}) {
   for (const store of stores) {
     const readable = store.readability === "plaintext";
     const statusLabel = readable ? "readable " : store.readability === "unknown" ? "UNREADABLE" : "ENCRYPTED";
-    out(`    ${statusLabel} ${store.browser} ${store.profile}`);
-    if (!readable && store.note) out(`              ${store.note}`);
+    out(`    ${statusLabel} ${store.browser} ${redact(store.profile)}`);
+    if (!readable && store.note) out(`              ${redact(store.note)}`);
   }
 
-  const before = resolveCookie({ allowBrowser: false });
+  const before = resolveCookie({ env, home, allowBrowser: false });
   if (before.found) {
-    out(`  a session is already available via ${before.origin} (${before.detail})`);
+    out(`  a session is already available via ${before.origin} (${redact(before.detail)})`);
   }
 
   const readableStores = stores.filter((store) => store.readability === "plaintext");
@@ -364,14 +366,15 @@ export async function authStatus(options = {}) {
   const hasOpenCodeKey =
     loaded.credentials.some((c) => c.family === "opencode-go" && Boolean(c.key || c.access)) ||
     Boolean(env.OPENCODE_API_KEY);
-  const stores = discoverCookieStores({ env, home });
+  const stores = discoverCookieStores({ env, home, inspectReadability: true });
   const cookie = resolveCookie({ stores, env, home });
   out(
     `  opencode   ${hasOpenCodeKey ? "API key configured (GET /zen/go/v1/usage)" : "no API key"}` +
       ` · ${cookie.found ? `cookie via ${cookie.origin} — ${redact(cookie.detail)}` : `no cookie (${redact(cookie.detail)})`}`,
   );
-  const workspace = configPaths({ env, home }).workspacePath;
-  out(`  workspace  ${existsSync(workspace) ? "cached" : "not cached"}`);
+  const ocPaths = configPaths({ env, home });
+  const workspaceCached = existsSync(ocPaths.workspacePath) || existsSync(ocPaths.legacyWorkspacePath);
+  out(`  workspace  ${workspaceCached ? "cached" : "not cached"}`);
 
   out("  browser stores:");
   for (const store of stores) {

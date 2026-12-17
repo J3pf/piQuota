@@ -1025,3 +1025,22 @@ test("L4-10 & L4-11: renderWindow/renderCompact guard non-finite resetsInSec and
   }
 });
 
+test("JD5-I01: renderBoxWidget falls back to monthly-<slug> when multi-org GitHub Actions org 0 fails", () => {
+  const plainPaint = (_key, text) => text;
+  const ghaFallback = providerFixture({
+    family: "github-actions",
+    label: "GitHub Actions",
+    windows: [
+      windowFixture({
+        id: "monthly-org-b",
+        label: "org-b · Monthly",
+        usedPercent: 35,
+        remainingPercent: 65,
+      }),
+    ],
+  });
+  const box = renderBoxWidget([ghaFallback], plainPaint).join("\n");
+  assert.match(box, /GH Actions:.*35%/);
+  assert.equal(box.includes("? n/a"), false);
+});
+

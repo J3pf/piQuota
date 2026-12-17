@@ -1005,9 +1005,9 @@ export async function withCache(options, loader) {
     const freshExisting = shouldMerge
       ? readCache({ ...options, now: writeNow, ttlMs: Math.max(effectiveTtlMs, DEFAULT_TTL_MS), ignoreTtl: false })
       : null;
-    const transientOnly =
-      isAllTransientFailureReport(report) &&
-      (!freshExisting?.report || isAllTransientFailureReport(freshExisting.report));
+    const mergedForTtl =
+      shouldMerge && freshExisting?.report ? mergeReportIntoCache(freshExisting.report, report) : report;
+    const transientOnly = isAllTransientFailureReport(mergedForTtl);
     writeCache(report, {
       ...options,
       now: writeNow,

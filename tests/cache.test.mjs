@@ -1008,3 +1008,40 @@ test("P1-1, P1-5, P1-7: isWarmHealthyReport accepts notConfigured, skipCachedHis
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("JD5-I05: partial refresh replacing the only previously healthy family with a transient failure caps maxTtlMs to 10s", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-jd5-i05-"));
+  const path = join(dir, "usage.json");
+  try {
+    writeCache(makeReport(["claude"], [], NOW), { path, now: NOW });
+    const transientClaude = {
+      ...makeReport(["claude"], [], NOW + 5_000),
+      providers: [
+        {
+          family: "claude",
+          label: "Claude (Pi)",
+          account: "acct",
+          plan: "pro",
+          ok: false,
+          notConfigured: false,
+          error: "Claude usage request failed: HTTP 503",
+          windows: [],
+          updatedAt: new Date(NOW + 5_000).toISOString(),
+          expiresInMin: 60,
+        },
+      ],
+    };
+    transientClaude.byFamily = { claude: [transientClaude.providers[0]] };
+
+    await withCache(
+      { path, now: NOW + 5_000, ttlMs: 60_000, families: ["claude"], force: true },
+      async () => transientClaude,
+    );
+
+    const envelope = JSON.parse(readFileSync(path, "utf-8"));
+    assert.equal(envelope.maxTtlMs, TRANSIENT_ONLY_TTL_MS);
+    assert.equal(readCache({ path, now: NOW + 16_000, ttlMs: 60_000 }), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1538,3 +1538,18 @@ test("CLI forwards explicit families into recommendProvider so explicit github-a
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("JD5-I02: authStatus recognizes legacy ~/.config/pi-quota/opencode-workspace cache", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-legacy-ws-"));
+  try {
+    const legacyDir = join(home, ".config", "pi-quota");
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, "opencode-workspace"), "wrk_legacy_123\n");
+
+    const res = runCli(["auth", "status"], { home });
+    assert.equal(res.status, 0, `stderr was: ${res.stderr}`);
+    assert.match(res.stdout, /workspace\s+cached/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

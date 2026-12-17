@@ -4,9 +4,9 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -223,6 +223,49 @@ test("L2-7 & P2-6: concurrent checkIncidentsForFamilies merges incidents.json wi
     assert.equal(repeatCalls, 0);
     assert.equal(cached.claude?.indicator, "major");
     assert.equal(cached.codex?.indicator, "minor");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JD5-I04: future-dated incidents.json entry after backward clock skew is overwritten cleanly on next probe", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-incidents-skew-"));
+  try {
+    const cachePath = resolveIncidentsCachePath({ home: dir });
+    mkdirSync(dirname(cachePath), { recursive: true });
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        "https://status.anthropic.com/api/v2/status.json": {
+          checkedAt: NOW + 3_600_000,
+          incident: { indicator: "critical", description: "Future-skewed stale entry" },
+        },
+      }),
+    );
+
+    let calls = 0;
+    const res1 = await checkIncidentsForFamilies(["claude"], {
+      home: dir,
+      now: NOW,
+      fetchFn: async () => {
+        calls += 1;
+        return jsonResponse({ status: { indicator: "none", description: "All Systems Operational" } });
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(res1.claude, null);
+
+    // Next call must hit the freshly rewritten cache (no longer poisoned by the future timestamp).
+    const res2 = await checkIncidentsForFamilies(["claude"], {
+      home: dir,
+      now: NOW + 1_000,
+      fetchFn: async () => {
+        calls += 1;
+        return jsonResponse({});
+      },
+    });
+    assert.equal(calls, 1, "repaired cache entry must prevent repeated network refetches");
+    assert.equal(res2.claude, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

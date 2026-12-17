@@ -8,10 +8,10 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { resolveStateDir, writeFileAtomically } from "../fs-utils.js";
@@ -225,14 +225,47 @@ function loadBundledSvgAssets(assetsSrc, svgSignature) {
  * @returns {{ written: boolean, error?: unknown }}
  */
 function writeAdditiveExclusive(srcBuf, dstPath) {
+  const tmpPath = join(
+    dirname(dstPath),
+    `.${basename(dstPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  let createdTmp = false;
   try {
-    writeFileSync(dstPath, srcBuf, { flag: "wx", mode: 0o644 });
-    return { written: true };
-  } catch (error) {
-    if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
-      return { written: false };
+    writeFileSync(tmpPath, srcBuf, { flag: "wx", mode: 0o644 });
+    createdTmp = true;
+    try {
+      linkSync(tmpPath, dstPath);
+      return { written: true };
+    } catch (linkError) {
+      const code = /** @type {{ code?: string }} */ (linkError)?.code;
+      if (code === "EEXIST") {
+        return { written: false };
+      }
+      if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "ENOTSUP") {
+        // Fallback for filesystems that do not support hard links (e.g., FAT/9P/some FUSE mounts).
+        try {
+          writeFileSync(dstPath, srcBuf, { flag: "wx", mode: 0o644 });
+          return { written: true };
+        } catch (wxError) {
+          if (/** @type {{ code?: string }} */ (wxError)?.code === "EEXIST") {
+            return { written: false };
+          }
+          try {
+            unlinkSync(dstPath);
+          } catch {}
+          return { written: false, error: wxError };
+        }
+      }
+      return { written: false, error: linkError };
     }
+  } catch (error) {
     return { written: false, error };
+  } finally {
+    if (createdTmp) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {}
+    }
   }
 }
 
