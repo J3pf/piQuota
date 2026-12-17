@@ -47,6 +47,7 @@ function windowFromSnapshot(snapshot, id, label, resetIso, now) {
     });
   }
   const entitlement = finiteNumber(snapshot.entitlement);
+  if (entitlement !== null && entitlement <= 0) return null;
   const remaining = finiteNumber(snapshot.remaining);
   let remainingPct = clampPercent(snapshot.percent_remaining);
   if (remainingPct === null && entitlement !== null && entitlement > 0 && remaining !== null) {
@@ -88,10 +89,10 @@ export async function fetchQuota(credential, options = {}) {
     sourceKind: credential.sourceKind ?? "pi",
     // When `credential.refresh` holds the long-lived GitHub OAuth token, the 30m
     // completion token expiry in `expiresInMin` does not affect quota reads.
-    expiresInMin: credential.refresh ? null : (options.expiresInMin ?? null),
+    expiresInMin: stringValue(credential.refresh) ? null : (options.expiresInMin ?? null),
   };
 
-  const ghToken = stringValue(credential.refresh ?? credential.access ?? credential.key);
+  const ghToken = stringValue(credential.refresh) ?? stringValue(credential.access) ?? stringValue(credential.key);
   if (!ghToken) {
     return degradedResult({
       ...base,
@@ -134,6 +135,11 @@ export async function fetchQuota(credential, options = {}) {
   const chat = asRecord(snapshots.chat);
   if (chat && (windows.length === 0 || chat.unlimited !== true)) {
     const win = windowFromSnapshot(chat, "chat", "Chat", resets.resetsAt, now);
+    if (win) windows.push(win);
+  }
+  const completions = asRecord(snapshots.completions);
+  if (completions && (windows.length === 0 || completions.unlimited !== true)) {
+    const win = windowFromSnapshot(completions, "completions", "Completions", resets.resetsAt, now);
     if (win) windows.push(win);
   }
 

@@ -184,12 +184,18 @@ test("Linux Chromium discovery covers browser config roots and profile cookie la
   const expected = [];
   for (const browserDir of browserDirs) {
     const base = join(config, browserDir);
-    for (const relative of ["Default/Cookies", "Default/Network/Cookies", "Profile 1/Cookies", "Profile 1/Network/Cookies"]) {
+    // Default has BOTH Network/Cookies and legacy Cookies -> only Network/Cookies is scanned (P3-6).
+    for (const relative of ["Default/Cookies", "Default/Network/Cookies"]) {
       const db = join(base, relative);
       mkdirSync(join(db, ".."), { recursive: true });
       writeFileSync(db, "synthetic database");
-      expected.push(db);
     }
+    expected.push(join(base, "Default/Network/Cookies"));
+    // Profile 1 has only legacy pre-Chrome-96 Cookies -> legacy fallback is still discovered.
+    const legacyOnly = join(base, "Profile 1/Cookies");
+    mkdirSync(join(legacyOnly, ".."), { recursive: true });
+    writeFileSync(legacyOnly, "synthetic database");
+    expected.push(legacyOnly);
   }
 
   const stores = discoverCookieStores({ home, env: { XDG_CONFIG_HOME: config }, platform: "linux" });
@@ -986,7 +992,7 @@ test("P-H10: firefoxRoots deduplicates XDG_CONFIG_HOME, sorts default profiles f
     assert.equal(profiles[0].isDefault, true, "default Firefox profile must sort first");
     assert.equal(profiles[1].isDefault, false);
 
-    // Chromium Network/Cookies precedes legacy Cookies.
+    // Chromium Network/Cookies skips legacy Cookies for the same profile (P3-6).
     const legacyDb = join(home, ".config", "chromium", "Default", "Cookies");
     const networkDb = join(home, ".config", "chromium", "Default", "Network", "Cookies");
     mkdirSync(join(networkDb, ".."), { recursive: true });
@@ -994,7 +1000,8 @@ test("P-H10: firefoxRoots deduplicates XDG_CONFIG_HOME, sorts default profiles f
     writeFileSync(networkDb, "");
     const stores = discoverCookieStores({ home, usersRoot, platform: "linux", env: {} });
     const chromiumPaths = stores.filter((s) => s.browser === "chromium").map((s) => s.path);
-    assert.equal(chromiumPaths.indexOf(networkDb) < chromiumPaths.indexOf(legacyDb), true);
+    assert.equal(chromiumPaths.includes(networkDb), true);
+    assert.equal(chromiumPaths.includes(legacyDb), false, "legacy Cookies must be skipped when Network/Cookies exists");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1492,5 +1499,242 @@ test("resolveWorkspaceIdFromConfig falls back read-only to legacy config path an
     assert.match(oversized.error ?? "", /exceeded size limit/i);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("P3-1, P3-3, L3-2, L3-8, L3-11: opencode-go short-circuits 429/timeout, reuses orgs workspaceId, follows 302 Location, and reports Linux Secret Service", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-oc-s3-"));
+  try {
+    // 1. P3-1: 429 and timeout short-circuit before scanning browser stores; empty key falls back to access.
+    let browserStoreRead = false;
+    const trapStore = {
+      browser: "firefox",
+      get path() {
+        browserStoreRead = true;
+        return join(home, "missing.sqlite");
+      },
+      profile: "linux:default",
+      readability: "plaintext",
+    };
+    const res429 = await fetchOpenCodeGo(
+      { provider: "opencode-go", family: "opencode-go", label: "OpenCode Go (Pi)", source: "/tmp/a", identity: "u", key: "", access: "sk-fallback-key", kind: "api_key" },
+      {
+        now: NOW,
+        home,
+        env: {},
+        stores: [trapStore],
+        fetchFn: async (_url, init) => {
+          assert.equal(/** @type {Record<string, string>} */ (init?.headers).Authorization, "Bearer sk-fallback-key");
+          return new Response("slow down", { status: 429, headers: { "retry-after": "30" } });
+        },
+      },
+    );
+    assert.equal(res429.ok, false);
+    assert.equal(browserStoreRead, false, "429 on direct API must short-circuit without scanning browser stores");
+    assert.match(res429.error ?? "", /429/);
+
+    // 2. P3-3: readGoPlan reuses discoveredWorkspaceId from /console/api/orgs without calling discoverWorkspaceId/history.
+    const calledPaths = [];
+    const planFromOrgs = await readGoPlan({
+      home,
+      env: {},
+      cookie: "valid-cookie",
+      allowBrowser: false,
+      now: NOW,
+      fetchFn: async (url) => {
+        const href = String(url);
+        calledPaths.push(href);
+        if (href.endsWith("/console/api/orgs")) {
+          return new Response(JSON.stringify([{ id: "wrk_from_orgs_api" }]), { status: 200 });
+        }
+        if (href.endsWith("/console/api/go/status")) {
+          return new Response(JSON.stringify({ access: {} }), { status: 200 });
+        }
+        if (href.endsWith("/workspace/wrk_from_orgs_api/go")) {
+          return new Response(
+            `<div data-slot="usage-item"><span data-slot="usage-label">5-hour Usage</span>
+             <span data-slot="usage-value">22%</span><span data-slot="reset-time">Resets in 1 hour</span></div>`,
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(planFromOrgs.ok, true);
+    assert.equal(planFromOrgs.workspaceId, "wrk_from_orgs_api");
+    assert.equal(calledPaths.some((p) => p.endsWith("/console/")), false, "must skip /console/ HTML scrape when /orgs already supplied workspaceId");
+
+    // 3. L3-2: discoverWorkspaceId extracts workspace ID from 302 Location header and ignores cross-origin redirects.
+    const homeRedirect = mkdtempSync(join(tmpdir(), "pi-quota-oc-redir-"));
+    try {
+      const redirected = await discoverWorkspaceId({
+        home: homeRedirect,
+        env: {},
+        cookie: "valid-cookie",
+        allowBrowser: false,
+        fetchFn: async (url) => {
+          if (String(url).endsWith("/console/")) {
+            return new Response("", {
+              status: 302,
+              headers: { location: "/workspace/wrk_redir_777/go?token=secret123" },
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      assert.equal(redirected.workspaceId, "wrk_redir_777");
+
+      // Cross-origin redirect must NOT be accepted.
+      const homeEvil = mkdtempSync(join(tmpdir(), "pi-quota-oc-evil-"));
+      try {
+        const evil = await discoverWorkspaceId({
+          home: homeEvil,
+          env: {},
+          cookie: "valid-cookie",
+          allowBrowser: false,
+          fetchFn: async () => new Response("", { status: 302, headers: { location: "https://evil.example/workspace/wrk_evil_999" } }),
+        });
+        assert.equal(evil.workspaceId, null);
+      } finally {
+        rmSync(homeEvil, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(homeRedirect, { recursive: true, force: true });
+    }
+
+    // 4. L3-8: Linux Chromium encrypted-only stores surface Secret Service guidance instead of Windows/WSL DPAPI text.
+    const linuxEncrypted = resolveCookie({
+      home,
+      env: {},
+      sqliteAvailable: true,
+      stores: [
+        {
+          browser: "chromium",
+          path: "/tmp/fake-linux-cookies",
+          profile: "linux:Chromium/Default",
+          readability: "encrypted",
+          note: "Chromium OSCrypt cookies need a supported v10 value or an unlocked Secret Service Safe Storage entry for this browser.",
+        },
+      ],
+    });
+    assert.equal(linuxEncrypted.found, false);
+    assert.equal(linuxEncrypted.encryptedOnly, true);
+    assert.equal(linuxEncrypted.encryptedKind, "secret-service");
+    assert.match(linuxEncrypted.detail, /Secret Service/);
+    assert.doesNotMatch(linuxEncrypted.detail, /DPAPI|WSL/i);
+
+    const linuxGoErr = await fetchOpenCodeGo(
+      { provider: "opencode-go", family: "opencode-go", label: "OpenCode Go (Pi)", source: "/tmp/a", identity: "u", kind: "api_key" },
+      {
+        now: NOW,
+        home,
+        env: {},
+        allowBrowser: true,
+        stores: [
+          {
+            browser: "chromium",
+            path: "/tmp/fake-linux-cookies",
+            profile: "linux:Chromium/Default",
+            readability: "encrypted",
+            note: "Chromium OSCrypt cookies need an unlocked Secret Service Safe Storage entry.",
+          },
+        ],
+      },
+    );
+    assert.equal(linuxGoErr.ok, false);
+    assert.match(linuxGoErr.error ?? "", /Secret Service/);
+    assert.doesNotMatch(linuxGoErr.error ?? "", /DPAPI|WSL/i);
+
+    // 5. L3-11: Stale cached workspace 404/403 must not mask later /console/api/orgs 401 auth error.
+    const homeStaleWs = mkdtempSync(join(tmpdir(), "pi-quota-oc-stale-ws-"));
+    try {
+      writeSecretFile(configPaths({ home: homeStaleWs, env: {} }).workspacePath, "wrk_stale_404");
+      const apiRes = await fetchGoStatusApi({
+        home: homeStaleWs,
+        env: {},
+        cookie: "expired-cookie",
+        now: NOW,
+        fetchFn: async (url) => {
+          if (String(url).endsWith("/console/api/go/status")) {
+            return new Response("not found", { status: 404 });
+          }
+          return new Response("unauthorized", { status: 401 });
+        },
+      });
+      assert.equal(apiRes.ok, false);
+      assert.equal(apiRes.authError, true);
+      assert.match(apiRes.error ?? "", /401|sign-in expired/i);
+    } finally {
+      rmSync(homeStaleWs, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("L3-3 & L3-11: Strategy 3 iterates all alias matches past intro prose, enforces next-window boundaries in 3a/3b, and sets windowSeconds", () => {
+  // Strategy 3b: earlier prose mentions 5-hour/weekly/monthly without percentages; actual usage blocks appear later.
+  const proseBeforeUsage = `
+    <p>Monitor your 5-hour, weekly, and monthly quota usage in real time.</p>
+    <section>
+      <div><span>5-hour Usage</span> <span>18%</span> <span>Resets in 2 hours</span></div>
+      <div><span>Weekly Usage</span> <span>54%</span> <span>Resets in 3 days</span></div>
+      <div><span>Monthly Usage</span> <span>31%</span> <span>Resets in 14 days</span></div>
+    </section>
+  `;
+  const parsed3b = parseGoDashboard(proseBeforeUsage, { now: NOW });
+  assert.deepEqual(parsed3b.windows.map((w) => [w.id, w.usedPercent, w.windowSeconds]), [
+    ["5h", 18, 18000],
+    ["weekly", 54, 604800],
+    ["monthly", 31, 2592000],
+  ]);
+
+  // Strategy 3a: hydrated text where 5-hour has no usagePercent before weekly's usagePercent must not steal weekly's %.
+  const hydratedBoundary = `
+    <script>
+      const info = {"title":"5-hour overview","weekly":{"usagePercent":62,"resetInSec":86400}};
+    </script>
+  `;
+  const parsed3a = parseGoDashboard(hydratedBoundary, { now: NOW });
+  assert.equal(parsed3a.windows.some((w) => w.id === "5h"), false, "3a must stop at next window's alias boundary");
+  assert.equal(parsed3a.windows.find((w) => w.id === "weekly")?.usedPercent, 62);
+  assert.equal(parsed3a.windows.find((w) => w.id === "weekly")?.windowSeconds, 604800);
+});
+
+test("P3-5: SQLite cookie queries push names into SQL and history queries use indexed rev_host when present", { skip: SQLITE_SKIP }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-p35-sqlite-"));
+  try {
+    // 1. Cookies with names[] pushed into SQL on both Firefox and Chromium.
+    const ffDb = join(dir, "cookies.sqlite");
+    const ffWriter = new DatabaseSync(ffDb);
+    ffWriter.exec("create table moz_cookies (host text, name text, value text, path text)");
+    const ffIns = ffWriter.prepare("insert into moz_cookies values (?, ?, ?, ?)");
+    for (let i = 0; i < 20; i += 1) {
+      ffIns.run(".opencode.ai", `noise_${i}`, `val_${i}`, "/");
+    }
+    ffIns.run(".opencode.ai", "auth", "ff-auth-ok", "/");
+    ffIns.run("opencode.ai", "__Host-console_session", "ff-host-ok", "/");
+    ffWriter.close();
+
+    const ffStore = { browser: "firefox", path: ffDb, profile: "linux:default", readability: "plaintext" };
+    assert.deepEqual(
+      await findCookiesInStoreAsync(ffStore, { host: "opencode.ai", names: ["__Host-console_session", "auth"] }),
+      { auth: "ff-auth-ok", "__Host-console_session": "ff-host-ok" },
+    );
+
+    // 2. Firefox places.sqlite with rev_host column uses indexed rev_host = 'ia.edocnepo.'.
+    const placesDb = join(dir, "places.sqlite");
+    const placesWriter = new DatabaseSync(placesDb);
+    placesWriter.exec("create table moz_places (url text, rev_host text, title text, last_visit_date integer)");
+    placesWriter.exec("create index moz_places_hostindex on moz_places (rev_host)");
+    const pIns = placesWriter.prepare("insert into moz_places values (?, ?, ?, ?)");
+    pIns.run("https://opencode.ai/workspace/wrk_indexed_ok/go", "ia.edocnepo.", "go", 5000);
+    pIns.run("https://opencode.ai/workspace/wrk_wrong_revhost/go", "moc.live.", "evil", 9000);
+    placesWriter.close();
+
+    const found = await findRecentWorkspaceIdsAsync({ stores: [{ profile: "test", path: placesDb }] });
+    assert.deepEqual(found.ids, ["wrk_indexed_ok"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -87,18 +87,80 @@ function parseExpirationTimestamp(value) {
 }
 
 /**
+ * Wrap a fetch function so an external `AbortSignal` immediately cancels the
+ * underlying request and lets `requestJson` clear its internal timer.
+ *
+ * @param {typeof fetch | undefined} baseFetch
+ * @param {AbortSignal} externalSignal
+ * @returns {typeof fetch}
+ */
+function createAbortableFetch(baseFetch, externalSignal) {
+  const fn = baseFetch ?? fetch;
+  return (input, init = {}) => {
+    const inner = init.signal;
+    let signal = externalSignal;
+    if (inner) {
+      if (typeof AbortSignal.any === "function") {
+        signal = AbortSignal.any([inner, externalSignal]);
+      } else {
+        const merged = new AbortController();
+        const onAbort = () => merged.abort();
+        if (inner.aborted || externalSignal.aborted) {
+          merged.abort();
+        } else {
+          inner.addEventListener("abort", onAbort, { once: true });
+          externalSignal.addEventListener("abort", onAbort, { once: true });
+        }
+        signal = merged.signal;
+      }
+    }
+    const call = Promise.resolve().then(() => fn(input, { ...init, signal }));
+    if (externalSignal.aborted) {
+      call.catch(() => {});
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        call.catch(() => {});
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
+      externalSignal.addEventListener("abort", onAbort, { once: true });
+      call.then(
+        (res) => {
+          externalSignal.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          externalSignal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+}
+
+/**
  * Parse a Codex `/backend-api/wham/rate-limit-reset-credits` response into a
  * canonical `{ available, nextExpiresAt, expirations }` object, or `null` when
  * no credits are available or the body is unrecognized.
  *
  * @param {unknown} raw
+ * @param {number} [now]
  * @returns {import("../model.js").ResetCredits | null}
  */
-export function parseResetCredits(raw) {
+export function parseResetCredits(raw, now) {
   if (!raw || typeof raw !== "object") return null;
 
   const obj = Array.isArray(raw) ? null : asRecord(raw);
   if (obj?.available === false) return null;
+
+  const hasNow = typeof now === "number" && Number.isFinite(now);
+  /** @param {string | null} ts */
+  const isExpired = (ts) => Boolean(ts && hasNow && Date.parse(ts) <= /** @type {number} */ (now));
 
   const rawItems = Array.isArray(raw)
     ? raw
@@ -119,7 +181,7 @@ export function parseResetCredits(raw) {
     for (const entry of rawItems) {
       if (typeof entry === "string" || typeof entry === "number") {
         const ts = parseExpirationTimestamp(entry);
-        if (ts) {
+        if (ts && !isExpired(ts)) {
           expirationSet.add(ts);
           activeCount += 1;
         }
@@ -128,6 +190,7 @@ export function parseResetCredits(raw) {
       const item = asRecord(entry);
       if (!item) continue;
       const status = (stringValue(item.status) ?? "").toLowerCase();
+      const ts = parseExpirationTimestamp(item.expires_at ?? item.expiresAt ?? item.expiration);
       const consumed =
         item.used === true ||
         item.consumed === true ||
@@ -135,10 +198,10 @@ export function parseResetCredits(raw) {
         status === "used" ||
         status === "expired" ||
         status === "redeemed" ||
-        status === "consumed";
+        status === "consumed" ||
+        isExpired(ts);
       if (consumed) continue;
       activeCount += 1;
-      const ts = parseExpirationTimestamp(item.expires_at ?? item.expiresAt ?? item.expiration);
       if (ts) expirationSet.add(ts);
     }
     activeItemsCount = activeCount;
@@ -154,7 +217,7 @@ export function parseResetCredits(raw) {
                 /** @type {Record<string, unknown>} */ (entry).expiration,
             )
           : parseExpirationTimestamp(entry);
-      if (ts) expirationSet.add(ts);
+      if (ts && !isExpired(ts)) expirationSet.add(ts);
     }
   }
 
@@ -187,9 +250,10 @@ export function parseResetCredits(raw) {
   if (!Number.isFinite(available) || available <= 0) return null;
 
   const expirations = [...expirationSet].sort((a, b) => Date.parse(a) - Date.parse(b));
-  const explicitNext = obj
+  const rawExplicitNext = obj
     ? parseExpirationTimestamp(obj.next_expires_at ?? obj.nextExpiresAt ?? obj.expires_at ?? obj.expiresAt)
     : null;
+  const explicitNext = rawExplicitNext && !isExpired(rawExplicitNext) ? rawExplicitNext : null;
   const nextExpiresAt = explicitNext ?? expirations[0] ?? null;
 
   return {
@@ -210,14 +274,15 @@ function windowFromRateLimit(window, fallbackId, now, overrides = {}) {
   const used = clampPercent(window.used_percent ?? window.usedPercent);
   if (used === null) return null;
 
-  const windowSeconds = finiteNumber(window.limit_window_seconds);
-  const derived = windowFromSeconds(windowSeconds);
-  const id = overrides.id ?? (windowSeconds === null ? fallbackId : derived.id);
+  const rawWindowSeconds = finiteNumber(window.limit_window_seconds);
+  const windowSeconds = rawWindowSeconds !== null && rawWindowSeconds > 0 ? rawWindowSeconds : null;
+  const derived = windowSeconds !== null ? windowFromSeconds(windowSeconds) : null;
+  const id = overrides.id ?? (derived ? derived.id : fallbackId);
   const label =
     overrides.label ??
-    (windowSeconds === null
-      ? (fallbackId === "5h" ? "5h window" : "Weekly window")
-      : derived.label);
+    (derived
+      ? derived.label
+      : (fallbackId === "5h" ? "5h window" : "Weekly window"));
 
   const rawResetAt = finiteNumber(window.reset_at);
   const explicitReset = rawResetAt === 0
@@ -274,15 +339,15 @@ export async function fetchQuota(credential, options = {}) {
   const shouldFetchResetCredits =
     options.fetchResetCredits !== false && !tokenKnownExpired && !unsupported.has(memoKey);
 
-  const fetchResetCreditsSafe = async () => {
+  const fetchResetCreditsSafe = async (abortSignal) => {
     try {
       const creditsResponse = await requestJson(RESET_CREDITS_URL, {
         headers,
-        fetchFn: options.fetchFn,
+        fetchFn: createAbortableFetch(options.fetchFn, abortSignal),
         timeoutMs: Math.min(options.timeoutMs ?? 15_000, RESET_CREDITS_MAX_TIMEOUT_MS),
       });
       if (creditsResponse.ok) {
-        return { credits: parseResetCredits(creditsResponse.body), status: creditsResponse.status };
+        return { credits: parseResetCredits(creditsResponse.body, now), status: creditsResponse.status };
       }
       return { credits: null, status: creditsResponse.status ?? null };
     } catch {
@@ -291,30 +356,38 @@ export async function fetchQuota(credential, options = {}) {
     }
   };
 
-  const [response, resetCreditsOutcome] = shouldFetchResetCredits
-    ? await Promise.all([
-        requestJson(USAGE_URL, { headers, fetchFn: options.fetchFn, timeoutMs: options.timeoutMs }),
-        fetchResetCreditsSafe(),
-      ])
-    : [await requestJson(USAGE_URL, { headers, fetchFn: options.fetchFn, timeoutMs: options.timeoutMs }), { credits: null, status: null }];
+  const usagePromise = requestJson(USAGE_URL, { headers, fetchFn: options.fetchFn, timeoutMs: options.timeoutMs });
+  const creditsAbort = shouldFetchResetCredits ? new AbortController() : null;
+  const creditsPromise = creditsAbort ? fetchResetCreditsSafe(creditsAbort.signal) : null;
+
+  const response = await usagePromise;
 
   if (!response.ok) {
+    creditsAbort?.abort();
     const error = response.authError
       ? "Codex token expired or rejected; use any Codex model in Pi to refresh it"
       : `Codex usage request failed: ${response.error}`;
     return degradedResult({ ...base, error, now });
   }
 
-  if (resetCreditsOutcome.status === 404 || resetCreditsOutcome.status === 403) {
-    if (unsupported.size >= MAX_MEMO_KEYS) {
-      const oldest = unsupported.values().next().value;
-      if (oldest !== undefined) unsupported.delete(oldest);
+  const body = asRecord(response.body) ?? {};
+  const inlineResetCredits = parseResetCredits(body.reset_credits ?? body.resetCredits, now);
+  /** @type {{ credits: import("../model.js").ResetCredits | null, status: number | null }} */
+  let resetCreditsOutcome = { credits: null, status: null };
+  if (inlineResetCredits) {
+    creditsAbort?.abort();
+  } else if (creditsPromise) {
+    resetCreditsOutcome = await creditsPromise;
+    if (resetCreditsOutcome.status === 404 || resetCreditsOutcome.status === 403) {
+      if (unsupported.size >= MAX_MEMO_KEYS) {
+        const oldest = unsupported.values().next().value;
+        if (oldest !== undefined) unsupported.delete(oldest);
+      }
+      unsupported.add(memoKey);
     }
-    unsupported.add(memoKey);
   }
   const remoteResetCredits = resetCreditsOutcome.credits;
 
-  const body = asRecord(response.body) ?? {};
   const rateLimit = asRecord(body.rate_limit) ?? {};
   const plan = stringValue(body.plan_type) ?? credential.planType ?? null;
 
@@ -328,7 +401,16 @@ export async function fetchQuota(credential, options = {}) {
   }
   if (secondary) {
     const window = windowFromRateLimit(secondary, "weekly", now, { env: options.env });
-    if (window) windows.push(window);
+    if (window) {
+      const existingIds = new Set(windows.map((w) => w.id));
+      if (existingIds.has(window.id)) {
+        let suffix = 2;
+        while (existingIds.has(`${window.id}-${suffix}`)) suffix += 1;
+        windows.push({ ...window, id: `${window.id}-${suffix}` });
+      } else {
+        windows.push(window);
+      }
+    }
   }
 
   const codeReviewRateLimit = asRecord(body.code_review_rate_limit);
@@ -358,7 +440,8 @@ export async function fetchQuota(credential, options = {}) {
       ]) {
         const rawWin = asRecord(extraRate[slot]);
         if (!rawWin) continue;
-        const winSec = finiteNumber(rawWin.limit_window_seconds);
+        const rawWinSec = finiteNumber(rawWin.limit_window_seconds);
+        const winSec = rawWinSec !== null && rawWinSec > 0 ? rawWinSec : null;
         const derived = winSec !== null ? windowFromSeconds(winSec) : { id: fallbackId, label: fallbackId };
         const kindTag =
           derived.id === "5h" || derived.id === "weekly" || derived.id === "monthly" ? derived.id : derived.label;
@@ -407,7 +490,7 @@ export async function fetchQuota(credential, options = {}) {
     });
   }
 
-  const resetCredits = parseResetCredits(body.reset_credits ?? body.resetCredits) ?? remoteResetCredits;
+  const resetCredits = inlineResetCredits ?? remoteResetCredits;
 
   return {
     ...base,

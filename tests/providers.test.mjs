@@ -1428,3 +1428,360 @@ test("calendarMonthSeconds returns exact UTC month durations for 31-day months a
   );
   assert.ok(paceJan1 !== null, "pace on day 1 of a 31-day month must be computed, not rejected as > 30d");
 });
+
+test("L3-4 & P3-2 & L3-5: antigravity evicts 401 OAuth cache, refreshes missing access, caps daily host timeout, and re-resolves stale projectId", async () => {
+  const { ensureFreshAccessToken } = await import("../src/providers/antigravity-oauth.js");
+
+  // 1. L3-4a: Missing access token with future expiresAtMs still triggers OAuth refresh.
+  let refreshCalls = 0;
+  const accountMissingAccess = { access: undefined, refresh: "1//refresh-missing-access", expiresAtMs: NOW + 3_600_000 };
+  const refreshed = await ensureFreshAccessToken(accountMissingAccess, {
+    now: NOW,
+    client: { clientId: "cid", clientSecret: "csec" },
+    fetchFn: async () => {
+      refreshCalls += 1;
+      return jsonResponse({ access_token: "ya29.recovered-token", expires_in: 3600 });
+    },
+  });
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.refreshed, true);
+  assert.equal(refreshCalls, 1);
+  assert.equal(accountMissingAccess.access, "ya29.recovered-token");
+
+  // 2. L3-4b: Cached refreshed token returning 401 from Cloud Code is evicted and refreshed once.
+  let oauthCount = 0;
+  let quotaCount = 0;
+  const retry401Fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("oauth2.googleapis.com")) {
+      oauthCount += 1;
+      return jsonResponse({ access_token: oauthCount === 1 ? "ya29.stale-cached" : "ya29.brand-new", expires_in: 3600 });
+    }
+    quotaCount += 1;
+    const auth = /** @type {Record<string, string>} */ (init?.headers)?.Authorization;
+    if (auth === "Bearer ya29.stale-cached") {
+      return jsonResponse({}, { status: 401 });
+    }
+    return jsonResponse(antigravityUsageBody());
+  };
+  const retryCred = {
+    provider: "antigravity",
+    family: "antigravity",
+    label: "Antigravity (Pi)",
+    source: "/tmp/auth.json",
+    identity: "agy-401-retry@example.com",
+    access: "ya29.old-disk",
+    refresh: "1//retry-401-refresh",
+    expiresAtMs: NOW - 60_000,
+    projectId: "proj-ok",
+    kind: "oauth",
+  };
+  const recovered = await fetchAntigravity(retryCred, { now: NOW, fetchFn: retry401Fetch });
+  assert.equal(recovered.ok, true);
+  assert.equal(oauthCount, 2, "must invalidate refresh cache and mint a fresh token after 401");
+  assert.equal(quotaCount, 2, "must retry Cloud Code once with fresh token");
+
+  // 3. P3-2: Stalled daily host is capped so fallback cloudcode-pa host still has budget and succeeds.
+  const hostCalls = [];
+  const capFetch = async (url, init) => {
+    const u = String(url);
+    hostCalls.push(u);
+    if (u.startsWith("https://daily-cloudcode-pa.googleapis.com")) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return jsonResponse(antigravityUsageBody());
+  };
+  const capRes = await fetchAntigravity(
+    {
+      provider: "antigravity",
+      family: "antigravity",
+      label: "Antigravity (Pi)",
+      source: "/tmp/auth.json",
+      identity: "agy-cap@example.com",
+      access: "ya29.valid",
+      expiresAtMs: NOW + 3_600_000,
+      projectId: "proj-cap",
+      kind: "oauth",
+    },
+    { now: NOW, timeoutMs: 150, fetchFn: capFetch, refresh: false },
+  );
+  assert.equal(capRes.ok, true, "fallback cloudcode-pa must succeed after capped daily timeout");
+  assert.equal(hostCalls.some((u) => u.startsWith("https://cloudcode-pa.googleapis.com")), true);
+
+  // 4. L3-5: Stale cached projectId is cleared and re-resolved via loadCodeAssist on 404 or empty buckets.
+  for (const mode of ["404", "empty"]) {
+    const home = mkdtempSync(join(tmpdir(), `pi-quota-agy-stale-${mode}-`));
+    const stateDir = join(home, ".local", "state", "pi-quota");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "antigravity-projects.json"),
+      JSON.stringify({ "stale-proj@example.com": { projectId: "stale-proj-old", base: "https://cloudcode-pa.googleapis.com" } }),
+    );
+    let resolveCalls = 0;
+    const staleFetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("loadCodeAssist")) {
+        resolveCalls += 1;
+        return jsonResponse({ cloudaicompanionProject: "fresh-proj-new" });
+      }
+      const parsedBody = JSON.parse(String(init?.body ?? "{}"));
+      if (parsedBody.project === "stale-proj-old") {
+        return mode === "404" ? jsonResponse({}, { status: 404 }) : jsonResponse({ groups: [] });
+      }
+      return jsonResponse(antigravityUsageBody());
+    };
+    const res = await fetchAntigravity(
+      {
+        provider: "antigravity",
+        family: "antigravity",
+        label: "Antigravity (Pi)",
+        source: "/tmp/auth.json",
+        identity: "stale-proj@example.com",
+        access: "ya29.valid",
+        expiresAtMs: NOW + 3_600_000,
+        projectId: null,
+        kind: "oauth",
+      },
+      { now: NOW, home, env: {}, fetchFn: staleFetch, refresh: false },
+    );
+    assert.equal(res.ok, true, `stale cached projectId recovery (${mode}) must succeed`);
+    assert.equal(resolveCalls, 1, `loadCodeAssist must be re-run once (${mode})`);
+    assert.match(res.account, /fresh-pr/);
+  }
+});
+
+test("P3-4: codex and openrouter abort slow optional endpoints immediately on primary failure or inline data", async () => {
+  // 1. Codex aborts slow reset-credits immediately when /wham/usage fails.
+  let codexSecondaryAborted = false;
+  const codexStart = Date.now();
+  const codexFail = await fetchCodex(
+    {
+      provider: "openai-codex",
+      family: "codex",
+      label: "Codex (Pi)",
+      source: "/tmp/auth.json",
+      identity: "u",
+      access: "codex-abort-fail-tok",
+      kind: "oauth",
+    },
+    {
+      now: NOW,
+      timeoutMs: 3_000,
+      fetchFn: (url, init) => {
+        if (String(url).includes("rate-limit-reset-credits")) {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              codexSecondaryAborted = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        return Promise.resolve(jsonResponse({}, { status: 401 }));
+      },
+    },
+  );
+  assert.equal(codexFail.ok, false);
+  assert.equal(codexSecondaryAborted, true, "slow reset-credits must be aborted immediately on usage failure");
+  assert.ok(Date.now() - codexStart < 1_000, "codex failure must not stall waiting on slow reset-credits");
+
+  // 2. Codex aborts slow reset-credits immediately when /wham/usage includes inline reset_credits.
+  let codexInlineAborted = false;
+  const codexInlineStart = Date.now();
+  const codexInline = await fetchCodex(
+    {
+      provider: "openai-codex",
+      family: "codex",
+      label: "Codex (Pi)",
+      source: "/tmp/auth.json",
+      identity: "u",
+      access: "codex-abort-inline-tok",
+      kind: "oauth",
+    },
+    {
+      now: NOW,
+      timeoutMs: 3_000,
+      fetchFn: (url, init) => {
+        if (String(url).includes("rate-limit-reset-credits")) {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              codexInlineAborted = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        return Promise.resolve(
+          jsonResponse({
+            ...codexUsageBody(),
+            reset_credits: { available: 1, next_expires_at: "2030-01-10T00:00:00.000Z" },
+          }),
+        );
+      },
+    },
+  );
+  assert.equal(codexInline.ok, true);
+  assert.equal(codexInline.resetCredits?.available, 1);
+  assert.equal(codexInlineAborted, true, "slow reset-credits must be aborted when inline reset_credits exist");
+  assert.ok(Date.now() - codexInlineStart < 1_000);
+
+  // 3. OpenRouter aborts slow /credits immediately when /key fails or already has limit > 0.
+  for (const mode of ["fail", "limit"]) {
+    let orAborted = false;
+    const orStart = Date.now();
+    const orRes = await fetchOpenRouter(
+      {
+        provider: "openrouter",
+        family: "openrouter",
+        label: "OpenRouter (Pi)",
+        source: "/tmp/auth.json",
+        identity: "or-user",
+        key: `sk-or-abort-${mode}`,
+        kind: "api_key",
+      },
+      {
+        now: NOW,
+        timeoutMs: 3_000,
+        fetchFn: (url, init) => {
+          if (String(url).endsWith("/credits")) {
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                orAborted = true;
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            });
+          }
+          return mode === "fail"
+            ? Promise.resolve(jsonResponse({}, { status: 401 }))
+            : Promise.resolve(jsonResponse({ data: { label: "k", limit: 25, limit_remaining: 20 } }));
+        },
+      },
+    );
+    assert.equal(orRes.ok, mode === "limit");
+    assert.equal(orAborted, true, `openrouter must abort slow /credits on ${mode}`);
+    assert.ok(Date.now() - orStart < 1_000);
+  }
+});
+
+test("L3-9, L3-10, L3-11: claude fractional extra_usage, codex 24h/0s windows & expired credits, copilot entitlement:0 & completions, openrouter period usage", async () => {
+  // 1. L3-9: Claude fractional extra_usage without decimal_places preserves fractional precision.
+  const claudeFrac = await fetchClaude(
+    { provider: "anthropic", family: "claude", label: "Claude (Pi)", source: "/tmp/a", identity: "u", access: "sk-ant-ok", kind: "oauth" },
+    {
+      now: NOW,
+      fetchFn: async () =>
+        jsonResponse({
+          five_hour: { utilization: 10, resets_at: "2030-01-01T05:00:00Z" },
+          seven_day: { utilization: 20, resets_at: "2030-01-07T00:00:00Z" },
+          extra_usage: { is_enabled: true, used_credits: 0.49, monthly_limit: 10, currency: "USD" },
+        }),
+    },
+  );
+  assert.equal(claudeFrac.ok, true);
+  assert.equal(claudeFrac.extraUsage?.used, 0.49);
+  assert.equal(claudeFrac.extraUsage?.limit, 10);
+  assert.equal(claudeFrac.spend?.amount, 0.49);
+  assert.match(claudeFrac.windows[1].note ?? "", /extra usage 0\.49\/10\.00 USD/);
+
+  // 2. L3-10 & L3-11: Codex 24h primary -> "daily", 0s secondary -> "weekly", duplicate window IDs disambiguated, and expired reset credits filtered.
+  const codexWin = await fetchCodex(
+    { provider: "openai-codex", family: "codex", label: "Codex (Pi)", source: "/tmp/a", identity: "u", access: "tok-win", kind: "oauth" },
+    {
+      now: NOW,
+      fetchResetCredits: false,
+      fetchFn: async () =>
+        jsonResponse({
+          plan_type: "plus",
+          rate_limit: {
+            primary_window: { used_percent: 30, limit_window_seconds: 86_400, reset_after_seconds: 40_000 },
+            secondary_window: { used_percent: 15, limit_window_seconds: 0, reset_after_seconds: 300_000 },
+          },
+          reset_credits: {
+            items: [
+              { expires_at: new Date(NOW - 10_000).toISOString(), status: "available" },
+              { expires_at: new Date(NOW + 86_400_000).toISOString(), status: "available" },
+            ],
+          },
+        }),
+    },
+  );
+  assert.equal(codexWin.ok, true);
+  assert.deepEqual(codexWin.windows.map((w) => w.id), ["daily", "weekly"]);
+  assert.equal(codexWin.resetCredits?.available, 1, "past-expired reset credits must be filtered out");
+  assert.equal(
+    parseResetCredits({ items: [{ expires_at: new Date(NOW - 1000).toISOString(), status: "available" }] }, NOW),
+    null,
+  );
+
+  // Duplicate primary/secondary window durations get unique IDs.
+  const codexDup = await fetchCodex(
+    { provider: "openai-codex", family: "codex", label: "Codex (Pi)", source: "/tmp/a", identity: "u", access: "tok-dup", kind: "oauth" },
+    {
+      now: NOW,
+      fetchResetCredits: false,
+      fetchFn: async () =>
+        jsonResponse({
+          plan_type: "plus",
+          rate_limit: {
+            primary_window: { used_percent: 10, limit_window_seconds: 86_400, reset_after_seconds: 1000 },
+            secondary_window: { used_percent: 20, limit_window_seconds: 86_400, reset_after_seconds: 2000 },
+          },
+        }),
+    },
+  );
+  assert.deepEqual(codexDup.windows.map((w) => w.id), ["daily", "daily-2"]);
+
+  // 3. L3-11 (Copilot): skips entitlement: 0 non-unlimited snapshot, falls back to completions, and handles empty refresh string.
+  const copilotZero = await fetchCopilot(
+    { provider: "github-copilot", family: "copilot", label: "GitHub Copilot (Pi)", source: "/tmp/a", identity: "u", refresh: "", access: "gho_fallback_tok", kind: "oauth" },
+    {
+      now: NOW,
+      fetchFn: async (_url, init) => {
+        assert.equal(/** @type {Record<string, string>} */ (init?.headers).Authorization, "token gho_fallback_tok");
+        return jsonResponse({
+          copilot_plan: "free",
+          quota_snapshots: {
+            premium_interactions: { entitlement: 0, remaining: 0, percent_remaining: 0, unlimited: false },
+            completions: { entitlement: 2000, remaining: 1500, percent_remaining: 75, unlimited: false },
+          },
+        });
+      },
+    },
+  );
+  assert.equal(copilotZero.ok, true);
+  assert.deepEqual(copilotZero.windows.map((w) => w.id), ["completions"]);
+  assert.equal(copilotZero.windows[0].remainingPercent, 75);
+
+  // 4. L3-11 (OpenRouter): prefers period-matched usage when limit_remaining is null and handles empty key string.
+  const orPeriod = await fetchOpenRouter(
+    { provider: "openrouter", family: "openrouter", label: "OpenRouter (Pi)", source: "/tmp/a", identity: "u", key: "", access: "sk-or-access-fallback", kind: "api_key" },
+    {
+      now: NOW,
+      fetchFn: async () =>
+        jsonResponse({
+          data: {
+            label: "daily-key",
+            limit: 10,
+            limit_remaining: null,
+            limit_reset: "daily",
+            usage: 99,
+            usage_daily: 2.5,
+            is_free_tier: false,
+          },
+        }),
+    },
+  );
+  assert.equal(orPeriod.ok, true);
+  assert.equal(orPeriod.windows[0].usedPercent, 25);
+  assert.equal(orPeriod.windows[0].note, "$2.50 / $10.00");
+});

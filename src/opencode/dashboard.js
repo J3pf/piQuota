@@ -57,18 +57,21 @@ export const GO_WINDOWS = [
     field: "rollingUsage",
     id: "5h",
     label: "5h window",
+    windowSeconds: 18000,
     aliases: /\b(?:rolling|session|hourly)\b|\b5[\s-]*(?:h|hours?|hrs?)\b|\bfive[\s-]*hours?\b/i,
   },
   {
     field: "weeklyUsage",
     id: "weekly",
     label: "Weekly window",
+    windowSeconds: 604800,
     aliases: /\bweekly\b|\bweek\b|\b7[\s-]*d(?:ay)?s?\b|\bseven[\s-]*days?\b/i,
   },
   {
     field: "monthlyUsage",
     id: "monthly",
     label: "Monthly window",
+    windowSeconds: 2592000,
     aliases: /\bmonthly\b|\bmonth\b|\b30[\s-]*d(?:ay)?s?\b/i,
   },
 ];
@@ -221,6 +224,30 @@ function numberField(object, key) {
 }
 
 /**
+ * Slice a bounded window segment starting at `startIndex` and stopping before
+ * the earliest mention of any other window's alias so a missing value never
+ * steals a neighboring window's percentage or reset time.
+ *
+ * @param {string} source
+ * @param {number} startIndex
+ * @param {number} maxLen
+ * @param {string} currentWindowId
+ * @returns {string}
+ */
+function boundedWindowSegment(source, startIndex, maxLen, currentWindowId) {
+  const slice = source.slice(startIndex, startIndex + maxLen);
+  let boundary = slice.length;
+  for (const other of GO_WINDOWS) {
+    if (other.id === currentWindowId) continue;
+    const nextMatch = slice.match(other.aliases);
+    if (nextMatch && nextMatch.index !== undefined && nextMatch.index < boundary) {
+      boundary = nextMatch.index;
+    }
+  }
+  return slice.slice(0, boundary);
+}
+
+/**
  * Parse the dashboard HTML into quota windows.
  *
  * @param {unknown} html
@@ -296,45 +323,41 @@ export function parseGoDashboard(html, options = {}) {
 
       let usagePercent = null;
       let resetInSec = null;
+      const globalAliases = new RegExp(window.aliases.source, "gi");
 
-      // 3a. Structured JSON-like fields near a recognizable label in hydrated text.
-      const jsonLabelIndex = hydrated.search(window.aliases);
-      if (jsonLabelIndex >= 0) {
-        const jsonVicinity = hydrated.slice(jsonLabelIndex, jsonLabelIndex + 600);
+      // 3a. Structured JSON-like fields near a recognizable label in hydrated
+      // text, iterating all alias occurrences and stopping at the next window's
+      // alias so an earlier prose/nav mention cannot mask or steal another window.
+      for (const match of hydrated.matchAll(globalAliases)) {
+        const start = (match.index ?? 0) + match[0].length;
+        const jsonVicinity = boundedWindowSegment(hydrated, start, 600, window.id);
         const jsonPct = numberField(jsonVicinity, "usagePercent") ?? numberField(jsonVicinity, "usedPercent");
         if (jsonPct !== null) {
           usagePercent = clampPercent(jsonPct);
           resetInSec = numberField(jsonVicinity, "resetInSec") ?? numberField(jsonVicinity, "resetSeconds");
+          break;
         }
       }
 
-      // 3b. Plain visible text after HTML/CSS/JS stripping, bounded before the
-      // next window's label so a missing value never steals another window's %.
+      // 3b. Plain visible text after HTML/CSS/JS stripping, iterating all alias
+      // occurrences and bounded before the next window's label so a missing
+      // value never steals another window's %.
       if (usagePercent === null) {
-        const labelMatch = plainText.match(window.aliases);
-        if (!labelMatch || labelMatch.index === undefined) continue;
-        let afterLabel = plainText.slice(
-          labelMatch.index + labelMatch[0].length,
-          labelMatch.index + labelMatch[0].length + 400,
-        );
-        let boundary = afterLabel.length;
-        for (const other of GO_WINDOWS) {
-          if (other.id === window.id) continue;
-          const nextMatch = afterLabel.match(other.aliases);
-          if (nextMatch && nextMatch.index !== undefined && nextMatch.index < boundary) {
-            boundary = nextMatch.index;
-          }
+        for (const labelMatch of plainText.matchAll(globalAliases)) {
+          const start = (labelMatch.index ?? 0) + labelMatch[0].length;
+          const afterLabel = boundedWindowSegment(plainText, start, 400, window.id);
+          const pct = parsePercent(stringValue(afterLabel.match(/(-?(?:\d+(?:\.\d*)?|\.\d+))\s*%/)?.[0]) ?? "");
+          if (pct === null) continue;
+          usagePercent = pct;
+          const resetPhrase = afterLabel.match(
+            /\b(?:resets?|resetting)\s+(?:(?:right\s+)?now|in\s+(?:\d+(?:\.\d*)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*)+)/i,
+          );
+          resetInSec = resetPhrase ? parseResetSeconds(resetPhrase[0]) : null;
+          break;
         }
-        afterLabel = afterLabel.slice(0, boundary);
-        usagePercent = parsePercent(stringValue(afterLabel.match(/(-?(?:\d+(?:\.\d*)?|\.\d+))\s*%/)?.[0]) ?? "");
-        if (usagePercent === null) continue;
-        const resetPhrase = afterLabel.match(
-          /\b(?:resets?|resetting)\s+(?:(?:right\s+)?now|in\s+(?:\d+(?:\.\d*)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*)+)/i,
-        );
-        resetInSec = resetPhrase ? parseResetSeconds(resetPhrase[0]) : null;
       }
 
-      if (!collected.has(window.id)) {
+      if (usagePercent !== null && !collected.has(window.id)) {
         collected.set(window.id, { usagePercent, resetInSec });
         if (!strategies.includes("generic")) strategies.push("generic");
       }
@@ -352,6 +375,7 @@ export function parseGoDashboard(html, options = {}) {
         label: window.label,
         usedPercent: found.usagePercent,
         resetsInSec: found.resetInSec,
+        windowSeconds: window.windowSeconds,
         now,
       }),
     );

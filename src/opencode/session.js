@@ -84,6 +84,7 @@ export function writeSecretFile(path, value) {
  *   origin: "env" | "config" | "browser" | null,
  *   detail: string,
  *   encryptedOnly: boolean,
+ *   encryptedKind?: "dpapi" | "secret-service" | null,
  *   storeCount: number,
  *   name?: string,
  * }} CookieResolution
@@ -130,9 +131,25 @@ function resolveCookieDirect(options) {
 function createBrowserCookieSelector(storeCount) {
   let readableScanned = 0;
   let encryptedSeen = false;
+  let encryptedWindowsSeen = false;
   let sqliteUnavailable = false;
+  /** @type {string[]} */
+  const encryptedNotes = [];
   /** @type {CookieResolution | null} */
   let partialMatch = null;
+
+  /** @param {import("../browser/cookies.js").CookieStore} store */
+  const recordEncryptedStore = (store) => {
+    encryptedSeen = true;
+    const isWindowsDpapi =
+      store.profile.startsWith("windows:") || /dpapi/i.test(store.note ?? "");
+    if (isWindowsDpapi) {
+      encryptedWindowsSeen = true;
+    }
+    if (store.note && !encryptedNotes.includes(store.note)) {
+      encryptedNotes.push(store.note);
+    }
+  };
 
   return {
     /** @param {import("../browser/cookies.js").CookieStore} store @param {boolean} sqliteAvailable */
@@ -142,7 +159,7 @@ function createBrowserCookieSelector(storeCount) {
         return false;
       }
       if (store.readability === "encrypted") {
-        encryptedSeen = true;
+        recordEncryptedStore(store);
         return false;
       }
       return store.readability === "plaintext";
@@ -157,7 +174,7 @@ function createBrowserCookieSelector(storeCount) {
      */
     recordHits(store, hits) {
       if (store.readability === "encrypted") {
-        encryptedSeen = true;
+        recordEncryptedStore(store);
         return null;
       }
       readableScanned += 1;
@@ -189,6 +206,11 @@ function createBrowserCookieSelector(storeCount) {
     finalize() {
       if (partialMatch) return partialMatch;
       const encryptedOnly = readableScanned === 0 && !sqliteUnavailable && encryptedSeen;
+      const encryptedKind = encryptedOnly ? (encryptedWindowsSeen ? "dpapi" : "secret-service") : null;
+      const encryptedDetail = encryptedWindowsSeen
+        ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
+        : (encryptedNotes[0] ??
+          "only encrypted Linux Chromium stores found (unlock Secret Service Safe Storage or run: piquota auth opencode)");
       return {
         found: false,
         origin: null,
@@ -198,9 +220,10 @@ function createBrowserCookieSelector(storeCount) {
             : readableScanned === 0 && sqliteUnavailable
               ? "node:sqlite requires Node >= 22.5"
               : encryptedOnly
-                ? "only encrypted Chromium stores found (DPAPI is unavailable from WSL)"
+                ? encryptedDetail
                 : `no "${OPENCODE_COOKIE_NAMES.join("\" or \"")}" cookie for ${OPENCODE_COOKIE_HOST} in ${readableScanned} readable store(s)`,
         encryptedOnly,
+        ...(encryptedKind ? { encryptedKind } : {}),
         storeCount,
       };
     },
@@ -351,7 +374,7 @@ async function readBoundedPageText(response, maxBytes) {
  *
  * @param {string} url
  * @param {{ cookie: string, cookieName?: string, fetchFn?: typeof fetch, timeoutMs?: number, deadlineMs?: number }} options
- * @returns {Promise<{ ok: boolean, status: number, html: string, redirected: boolean, error?: string }>}
+ * @returns {Promise<{ ok: boolean, status: number, html: string, redirected: boolean, location?: string | null, error?: string }>}
  */
 async function fetchPage(url, options) {
   const timeoutMs = remainingTimeoutMs(options.deadlineMs, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -372,7 +395,8 @@ async function fetchPage(url, options) {
       },
       signal: controller.signal,
     });
-    const location = response.headers?.get?.("location") ?? null;
+    const rawLocation = response.headers?.get?.("location") ?? null;
+    const location = rawLocation ? rawLocation.replace(/[?#].*$/, "") : null;
     const redirected = response.status >= 300 && response.status < 400;
     if (redirected) {
       response.body?.cancel?.().catch?.(() => {});
@@ -381,7 +405,8 @@ async function fetchPage(url, options) {
         status: response.status,
         html: "",
         redirected: true,
-        error: location ? `redirected to ${redact(location.replace(/[?#].*$/, ""))}` : `HTTP ${response.status}`,
+        location,
+        error: location ? `redirected to ${redact(location)}` : `HTTP ${response.status}`,
       };
     }
     if (!response.ok) {
@@ -443,9 +468,26 @@ export async function discoverWorkspaceId(options) {
     }
   }
 
+  const isSameOriginLocation = (loc) => {
+    if (loc.startsWith("/") && !loc.startsWith("//")) return true;
+    try {
+      return new URL(loc).hostname.toLowerCase() === OPENCODE_COOKIE_HOST;
+    } catch {
+      return false;
+    }
+  };
+
   for (const candidate of [`${OPENCODE_ORIGIN}/console/`, `${OPENCODE_ORIGIN}/`]) {
     if (remainingTimeoutMs(options.deadlineMs, options.timeoutMs) <= 0) break;
     const page = await fetchPage(candidate, options);
+    if (page.redirected && page.location && isSameOriginLocation(page.location)) {
+      const redirectIds = findWorkspaceIds(page.location);
+      if (redirectIds.length > 0) {
+        const paths = configPaths(options);
+        writeSecretFile(paths.workspacePath, redirectIds[0]);
+        return { workspaceId: redirectIds[0], origin: `redirect ${candidate}` };
+      }
+    }
     if (!page.ok) {
       if (page.status === 401 || page.status === 403) break;
       continue;
@@ -510,6 +552,7 @@ export function toCookieHeader(cookie, cookieName) {
  *   ok: boolean,
  *   windows: import("../model.js").QuotaWindow[],
  *   workspaceId: string | null,
+ *   discoveredWorkspaceId?: string | null,
  *   planHint: string | null,
  *   strategies: string[],
  *   cookieOrigin: string,
@@ -529,7 +572,7 @@ export async function fetchGoStatusApi(options = {}) {
     : await resolveCookieAsync(options);
   if (!cookie.found || !cookie.value) {
     return {
-      ok: false, windows: [], workspaceId: null, planHint: null, strategies: [], cookieOrigin: "none",
+      ok: false, windows: [], workspaceId: null, discoveredWorkspaceId: null, planHint: null, strategies: [], cookieOrigin: "none",
       error: `no OpenCode session cookie: ${cookie.detail ?? "not found"}`,
     };
   }
@@ -547,6 +590,13 @@ export async function fetchGoStatusApi(options = {}) {
 
   const errors = [];
   let sawAuthError = false;
+  /** @type {string | null} */
+  let authErrorMessage = null;
+  /** @type {string | null} */
+  let orgsError = null;
+  /** @type {string | null} */
+  let discoveredWorkspaceId = null;
+
   const tryStatus = async (orgId) => {
     const budgetMs = remainingTimeoutMs(deadlineMs, options.timeoutMs);
     if (budgetMs <= 0) {
@@ -562,8 +612,12 @@ export async function fetchGoStatusApi(options = {}) {
       // HTTP 401 on /go/status indicates a rejected/expired session cookie;
       // HTTP 403 can be org-scoped (e.g. stale cached workspace or an org
       // without Go access), so continue probing /console/api/orgs and sibling orgs.
-      if (response.status === 401) sawAuthError = true;
-      errors.push(response.error ?? `HTTP ${response.status}`);
+      const errText = response.error ?? `HTTP ${response.status}`;
+      if (response.status === 401) {
+        sawAuthError = true;
+        authErrorMessage = errText;
+      }
+      errors.push(errText);
       return null;
     }
     const body = response.body && typeof response.body === "object" ? response.body : null;
@@ -589,9 +643,9 @@ export async function fetchGoStatusApi(options = {}) {
     if (result) return result;
     if (sawAuthError || remainingTimeoutMs(deadlineMs, options.timeoutMs) <= 0) {
       return {
-        ok: false, windows: [], workspaceId: null, planHint: null, strategies: [],
+        ok: false, windows: [], workspaceId: null, discoveredWorkspaceId: null, planHint: null, strategies: [],
         cookieOrigin: String(cookie.origin), authError: sawAuthError,
-        error: errors[0] ?? "Console API request failed",
+        error: authErrorMessage ?? errors[0] ?? "Console API request failed",
       };
     }
   }
@@ -599,9 +653,9 @@ export async function fetchGoStatusApi(options = {}) {
   const orgsBudgetMs = remainingTimeoutMs(deadlineMs, options.timeoutMs);
   if (orgsBudgetMs <= 0) {
     return {
-      ok: false, windows: [], workspaceId: null, planHint: null, strategies: [],
+      ok: false, windows: [], workspaceId: null, discoveredWorkspaceId: null, planHint: null, strategies: [],
       cookieOrigin: String(cookie.origin), authError: sawAuthError,
-      error: errors[0] ?? "request timed out",
+      error: authErrorMessage ?? errors[0] ?? "request timed out",
     };
   }
   const orgs = await requestJson(`${OPENCODE_ORIGIN}/console/api/orgs`, {
@@ -612,11 +666,16 @@ export async function fetchGoStatusApi(options = {}) {
   if (orgs.ok && Array.isArray(orgs.body)) {
     /** @type {string[]} */
     const candidateOrgIds = [];
+    /** @type {string | null} */
+    let firstOrgId = null;
     for (const org of orgs.body) {
-      const orgId = org && typeof org === "object" && typeof org.id === "string" ? org.id : null;
-      if (!orgId || ids.includes(orgId) || candidateOrgIds.includes(orgId)) continue;
+      const orgId = org && typeof org === "object" && typeof org.id === "string" ? org.id.trim() : null;
+      if (!orgId) continue;
+      if (!firstOrgId) firstOrgId = orgId;
+      if (ids.includes(orgId) || candidateOrgIds.includes(orgId)) continue;
       candidateOrgIds.push(orgId);
     }
+    discoveredWorkspaceId = candidateOrgIds[0] ?? firstOrgId ?? null;
     for (let index = 0; index < candidateOrgIds.length; index += ORG_PROBE_CONCURRENCY) {
       if (sawAuthError || remainingTimeoutMs(deadlineMs, options.timeoutMs) <= 0) break;
       const batch = candidateOrgIds.slice(index, index + ORG_PROBE_CONCURRENCY);
@@ -625,14 +684,19 @@ export async function fetchGoStatusApi(options = {}) {
       if (hit) return hit;
     }
   } else {
-    if (orgs.authError) sawAuthError = true;
-    errors.push(orgs.error ?? `HTTP ${orgs.status}`);
+    const errText = orgs.error ?? `HTTP ${orgs.status}`;
+    if (orgs.authError) {
+      sawAuthError = true;
+      authErrorMessage = errText;
+    }
+    orgsError = errText;
+    errors.push(errText);
   }
 
   return {
-    ok: false, windows: [], workspaceId: null, planHint: null, strategies: [],
+    ok: false, windows: [], workspaceId: null, discoveredWorkspaceId, planHint: null, strategies: [],
     cookieOrigin: String(cookie.origin), authError: sawAuthError,
-    error: errors[0] ?? "Console API returned no organizations",
+    error: authErrorMessage ?? orgsError ?? errors[0] ?? "Console API returned no organizations",
   };
 }
 
@@ -723,7 +787,9 @@ export async function readGoPlan(options = {}) {
 
   const workspace = options.workspaceId
     ? { workspaceId: options.workspaceId }
-    : await discoverWorkspaceId({ ...options, deadlineMs, cookie: cookie.value, cookieName: cookie.name });
+    : apiResult.discoveredWorkspaceId
+      ? { workspaceId: apiResult.discoveredWorkspaceId, origin: "console-api-orgs" }
+      : await discoverWorkspaceId({ ...options, deadlineMs, cookie: cookie.value, cookieName: cookie.name });
   if (!workspace.workspaceId) {
     return {
       ok: false,

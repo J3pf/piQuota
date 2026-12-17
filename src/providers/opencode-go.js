@@ -42,7 +42,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
  * @returns {string | null}
  */
 function resolveOpenCodeApiKey(credential, options = {}) {
-  const fromPi = stringValue(credential?.key ?? credential?.access);
+  const fromPi = stringValue(credential?.key) ?? stringValue(credential?.access);
   if (fromPi) return fromPi;
 
   const env = options.env ?? process.env;
@@ -58,7 +58,7 @@ function resolveOpenCodeApiKey(credential, options = {}) {
     const parsed = asRecord(JSON.parse(readFileSync(cliAuthPath, { encoding: "utf-8", flag: "r" })));
     for (const keyName of ["opencode-go", "opencode", "zen"]) {
       const entry = asRecord(parsed?.[keyName]);
-      const token = stringValue(entry?.key ?? entry?.access ?? entry?.apiKey);
+      const token = stringValue(entry?.key) ?? stringValue(entry?.access) ?? stringValue(entry?.apiKey);
       if (token) return token;
     }
   } catch {
@@ -264,10 +264,34 @@ export async function fetchQuota(credential, options = {}) {
   }
 
   // 2. Fallback path: resolve session cookie / web console when the API endpoint
-  // did not return windows (or when using a cookie-only setup). When the API key
-  // already failed with 401/403 (`direct.authError`), do not scan/copy browser
-  // SQLite databases unless the caller explicitly requested `allowBrowser: true`.
-  const allowBrowser = options.allowBrowser ?? (direct?.authError ? false : undefined);
+  // did not return windows (or when using a cookie-only setup). Short-circuit
+  // immediately when the timeout budget is already exhausted or when the direct
+  // API failed with 429, 5xx, timeout, or a network error so we never copy
+  // browser SQLite databases or hammer a degraded/rate-limited endpoint.
+  const directTransientOrRateLimited =
+    direct !== null &&
+    !direct.ok &&
+    !direct.authError &&
+    (direct.status === 0 || direct.status === 429 || direct.status >= 500);
+  if (
+    direct &&
+    !direct.ok &&
+    (remainingTimeoutMs(deadlineMs, timeoutMs) <= 0 || directTransientOrRateLimited)
+  ) {
+    return degradedResult({
+      ...base,
+      error: direct.error ?? `OpenCode Go usage request failed: timed out after ${timeoutMs}ms`,
+      now,
+    });
+  }
+
+  // Only fall through to browser cookie scanning when the direct API was not
+  // attempted, returned 404, or returned an unparseable 2xx payload.
+  const canFallbackToBrowser =
+    !direct ||
+    direct.status === 404 ||
+    (direct.status >= 200 && direct.status < 300);
+  const allowBrowser = options.allowBrowser ?? (canFallbackToBrowser ? undefined : false);
   const session = await resolveCookieAsync({
     env: options.env,
     home: options.home,
@@ -325,7 +349,9 @@ export async function fetchQuota(credential, options = {}) {
     session.origin === "browser"
       ? `the browser session was read from ${session.detail} but was not accepted`
       : session.encryptedOnly
-        ? "Chrome on Windows encrypts cookies with DPAPI, which WSL cannot read; log in with Firefox instead"
+        ? session.encryptedKind === "secret-service"
+          ? "Linux Chromium encrypts cookies with Secret Service Safe Storage; unlock your keyring, use Firefox, or run: piquota auth opencode"
+          : "Chrome on Windows encrypts cookies with DPAPI, which WSL cannot read; log in with Firefox instead"
         : "run: piquota auth opencode";
 
   return degradedResult({

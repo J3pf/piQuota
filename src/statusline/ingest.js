@@ -534,10 +534,14 @@ export function writeStatuslineSnapshot(family, result, options = {}) {
   }
 }
 
+/** Maximum allowed future clock skew for a persisted statusline snapshot (60s). */
+const MAX_FUTURE_SKEW_MS = 60_000;
+
 /**
  * Read a fresh statusline snapshot for `family`, recomputing each window's
  * `resetsInSec` and `pace` against `now`. Returns `null` when missing,
- * corrupt, invalid, or older than the configured TTL.
+ * corrupt, invalid, future-dated beyond clock skew, past a window reset
+ * boundary, or older than the configured TTL.
  *
  * @param {string} family
  * @param {{
@@ -572,29 +576,33 @@ export function readStatuslineSnapshot(family, options = {}) {
   if (!envelope) return null;
 
   const savedAt = finiteNumber(envelope.savedAt);
-  if (savedAt === null || now - savedAt > ttlMs) return null;
+  if (savedAt === null || now - savedAt > ttlMs || savedAt - now > MAX_FUTURE_SKEW_MS) return null;
 
   const result = asRecord(envelope.result);
   if (!result || result.ok !== true || !Array.isArray(result.windows) || result.windows.length === 0) {
     return null;
   }
 
-  const windows = result.windows
-    .map((rawWin) => {
-      const win = asRecord(rawWin);
-      if (!win) return null;
-      /** @type {import("../model.js").QuotaWindow} */
-      const next = /** @type {import("../model.js").QuotaWindow} */ ({ ...win });
-      if (typeof next.resetsAt === "string" && next.resetsAt) {
-        const parsedMs = Date.parse(next.resetsAt);
-        if (!Number.isNaN(parsedMs)) {
-          next.resetsInSec = Math.max(0, Math.round((parsedMs - now) / 1000));
+  /** @type {import("../model.js").QuotaWindow[]} */
+  const windows = [];
+  for (const rawWin of result.windows) {
+    const win = asRecord(rawWin);
+    if (!win) continue;
+    /** @type {import("../model.js").QuotaWindow} */
+    const next = /** @type {import("../model.js").QuotaWindow} */ ({ ...win });
+    if (typeof next.resetsAt === "string" && next.resetsAt) {
+      const parsedMs = Date.parse(next.resetsAt);
+      if (!Number.isNaN(parsedMs)) {
+        // Invalidate snapshot if any window crossed its reset boundary after capture.
+        if (savedAt < parsedMs && parsedMs <= now) {
+          return null;
         }
+        next.resetsInSec = Math.max(0, Math.round((parsedMs - now) / 1000));
       }
-      next.pace = computeWindowPace(next, now, { env: options.env });
-      return next;
-    })
-    .filter(/** @returns {w is import("../model.js").QuotaWindow} */ (w) => w !== null);
+    }
+    next.pace = computeWindowPace(next, now, { env: options.env });
+    windows.push(next);
+  }
 
   if (windows.length === 0) return null;
 

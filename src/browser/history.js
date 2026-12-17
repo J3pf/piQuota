@@ -88,13 +88,17 @@ export function extractWorkspaceIds(urls) {
   return ids;
 }
 
+const OPENCODE_REV_HOST = "ia.edocnepo.";
 const WORKSPACE_URL_LIKES = ["%opencode.ai/workspace/%", "%opencode.ai/console/%"];
 
 /**
  * Execute a visited-URL query on an open Firefox `places.sqlite` handle.
+ * When `query.revHost` is supplied and `moz_places` has Firefox's indexed
+ * `rev_host` column, filters by `rev_host = ?` first so SQLite uses
+ * `moz_places_hostindex` instead of scanning the entire history table.
  *
  * @param {any} database
- * @param {{ urlLike?: string, urlLikes?: string[], limit?: number }} query
+ * @param {{ revHost?: string, urlLike?: string, urlLikes?: string[], limit?: number }} query
  * @returns {string[]}
  */
 function queryVisitedUrls(database, query) {
@@ -106,9 +110,24 @@ function queryVisitedUrls(database, query) {
       : [];
   if (likes.length === 0) return [];
   const where = likes.map(() => "url like ?").join(" or ");
-  const rows = database
-    .prepare(`select url from moz_places where (${where}) order by last_visit_date desc limit ?`)
-    .all(...likes, limit);
+
+  let hasRevHost = false;
+  if (typeof query.revHost === "string" && query.revHost.length > 0) {
+    try {
+      const info = database.prepare("pragma table_info(moz_places)").all();
+      hasRevHost = info.some((col) => String(col.name).toLowerCase() === "rev_host");
+    } catch {
+      hasRevHost = false;
+    }
+  }
+
+  const rows = hasRevHost
+    ? database
+        .prepare(`select url from moz_places where rev_host = ? and (${where}) order by last_visit_date desc limit ?`)
+        .all(query.revHost, ...likes, limit)
+    : database
+        .prepare(`select url from moz_places where (${where}) order by last_visit_date desc limit ?`)
+        .all(...likes, limit);
   return /** @type {Array<{ url: string }>} */ (rows).map((row) => row.url).filter(Boolean);
 }
 
@@ -187,7 +206,7 @@ export function findRecentWorkspaceIds(options = {}) {
   let scanned = 0;
   for (const store of stores) {
     scanned += 1;
-    const urls = readVisitedUrls(store.path, { urlLikes: WORKSPACE_URL_LIKES, limit: 100 });
+    const urls = readVisitedUrls(store.path, { revHost: OPENCODE_REV_HOST, urlLikes: WORKSPACE_URL_LIKES, limit: 100 });
     const ids = extractWorkspaceIds(urls);
     if (ids.length > 0) return { ids, profile: store.profile, scanned };
   }
@@ -211,7 +230,7 @@ export async function findRecentWorkspaceIdsAsync(options = {}) {
   let scanned = 0;
   for (const store of stores) {
     scanned += 1;
-    const urls = await readVisitedUrlsAsync(store.path, { urlLikes: WORKSPACE_URL_LIKES, limit: 100 });
+    const urls = await readVisitedUrlsAsync(store.path, { revHost: OPENCODE_REV_HOST, urlLikes: WORKSPACE_URL_LIKES, limit: 100 });
     const ids = extractWorkspaceIds(urls);
     if (ids.length > 0) return { ids, profile: store.profile, scanned };
   }

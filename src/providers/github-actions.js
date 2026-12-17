@@ -86,16 +86,23 @@ async function requestGhJson(path, options) {
   }
 
   if (result?.status === null) {
-    if (result.timedOut || /ETIMEDOUT|timed out|killed/i.test(result.error ?? "")) {
+    if (result.timedOut || /ETIMEDOUT|timed out/i.test(result.error ?? "")) {
       return {
         ok: false,
         error: `GitHub Actions gh CLI timed out after ${options.timeoutMs}ms; retry or increase --timeout.`,
       };
     }
+    if (/ENOENT|not found/i.test(result.error ?? "")) {
+      return {
+        ok: false,
+        missingCli: true,
+        error: "GitHub Actions requires the gh CLI, but it is not installed or could not start; install it from https://cli.github.com/ and try again.",
+      };
+    }
+    const detail = redact(result.error || result.stderr || "gh process terminated unexpectedly");
     return {
       ok: false,
-      missingCli: true,
-      error: "GitHub Actions requires the gh CLI, but it is not installed or could not start; install it from https://cli.github.com/ and try again.",
+      error: `GitHub Actions gh CLI failed (${detail}); retry or check gh output size and system limits.`,
     };
   }
   if (result?.status !== 0) {
@@ -304,7 +311,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
     [summary, detailed] = await fetchBillingPair(`/organizations/${encodedOrg}`);
     if (!summary.ok && summary.notFound) {
       const userBilling = await fetchBillingPair(`/users/${encodedOrg}`);
-      if (userBilling[0].ok) {
+      if (userBilling[0].ok || !userBilling[0].notFound) {
         [summary, detailed] = userBilling;
       }
     }
@@ -325,11 +332,19 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
       if (!orgResp.notFound) {
         return { ok: false, error: orgResp.error };
       }
-      const userResp = await requestGhJson(`/users/${encodedOrg}`, reqOpts);
+      // Parallelize `/users/<org>` with user billing calls to avoid an extra
+      // sequential `gh` round-trip when falling back to a personal account.
+      const [userResp, userSummary, userDetailed] = await Promise.all([
+        requestGhJson(`/users/${encodedOrg}`, reqOpts),
+        requestGhJson(`/users/${encodedOrg}/settings/billing/usage/summary?product=Actions`, reqOpts),
+        requestGhJson(`/users/${encodedOrg}/settings/billing/usage?year=${year}&month=${month}`, reqOpts),
+      ]);
       if (!userResp.ok) {
-        return { ok: false, error: orgResp.error };
+        return { ok: false, error: userResp.notFound ? orgResp.error : userResp.error };
       }
       accountResp = userResp;
+      summary = userSummary;
+      detailed = userDetailed;
       isUser = true;
     }
 
@@ -343,9 +358,7 @@ async function fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, tim
     allowance = planAllowance;
     plan = normalizedPlan;
 
-    if (isUser) {
-      [summary, detailed] = await fetchBillingPair(`/users/${encodedOrg}`);
-    } else {
+    if (!isUser) {
       summary = orgSummary;
       detailed = orgDetailed;
     }
@@ -418,9 +431,19 @@ export async function fetchQuota(credential, options = {}) {
       : Date.now() + timeoutMs;
 
   const envOrgs = env.PI_QUOTA_GITHUB_ORG?.trim();
-  const explicitOrgs = envOrgs
-    ? envOrgs.split(",").map((s) => redact(s.trim())).filter(Boolean)
-    : [];
+  /** @type {string[]} */
+  const explicitOrgs = [];
+  if (envOrgs) {
+    const seenOrgs = new Set();
+    for (const rawOrg of envOrgs.split(",")) {
+      const cleaned = redact(rawOrg.trim());
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (seenOrgs.has(key)) continue;
+      seenOrgs.add(key);
+      explicitOrgs.push(cleaned);
+    }
+  }
 
   const base = {
     family: FAMILY,
@@ -521,16 +544,24 @@ export async function fetchQuota(credential, options = {}) {
       MAX_ORG_CONCURRENCY,
       (org) => fetchOrgQuota(org, { now, env, overrideAllowance, runCommand, timeoutMs, deadlineMs, repoFilter }),
     );
+    const usedIds = new Set();
     for (let i = 0; i < orgs.length; i++) {
       const org = orgs[i];
       const res = orgResults[i];
+      const slug = org.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") || `org-${i + 1}`;
+      let windowId = i === 0 ? "monthly" : `monthly-${slug}`;
+      if (usedIds.has(windowId)) {
+        let suffix = 2;
+        while (usedIds.has(`${windowId}-${suffix}`)) suffix += 1;
+        windowId = `${windowId}-${suffix}`;
+      }
+      usedIds.add(windowId);
       if (!res.ok) {
         failedOrgs.push(org);
         errors.push(`${org}: ${res.error}`);
         continue;
       }
       if (res.plan) plans.push(res.plan);
-      const windowId = windows.length === 0 ? "monthly" : `monthly-${org.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
       windows.push(buildWindow({
         id: windowId,
         label: `${org} monthly`,

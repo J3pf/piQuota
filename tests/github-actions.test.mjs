@@ -199,7 +199,7 @@ test("GitHub Actions: missing gh authentication gives a login hint", async () =>
 
 test("GitHub Actions: an unknown or inaccessible organization is actionable", async () => {
   const gh = fakeGh({
-    failure: (path) => path.startsWith("/orgs/")
+    failure: (path) => path.startsWith("/orgs/") || path.startsWith("/users/")
       ? { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null }
       : { status: 1, stdout: "", stderr: "unexpected request", error: null },
   });
@@ -488,7 +488,7 @@ test("GitHub Actions: multi-org partial failure surfaces failed orgs in result a
   });
   assert.equal(result.ok, true);
   assert.equal(result.windows.length, 1);
-  assert.equal(result.windows[0].id, "monthly");
+  assert.equal(result.windows[0].id, "monthly-healthyorg");
   assert.match(result.windows[0].note ?? "", /failed: BrokenOrg/);
   assert.match(/** @type {{ note?: string }} */ (result).note ?? "", /partial failure:.*BrokenOrg/);
 });
@@ -680,5 +680,113 @@ test("GitHub Actions: 403 rate limit classifies as throttle, multi-org concurren
   assert.equal(expiredDeadline.ok, false);
   assert.equal(spawned, 0);
   assert.match(expiredDeadline.error ?? "", /timed out/i);
+});
+
+test("GitHub Actions (P3-6, L3-6, L3-7): non-ENOENT kill is not missingCli, /users fallback parallelizes & preserves errors, and multi-org IDs stay deterministic", async () => {
+  // 1. L3-6: maxBuffer / signal termination with status:null must NOT be classified as missingCli / notConfigured.
+  const maxBufRes = await fetchQuota(null, {
+    now: NOW,
+    env: {},
+    runCommand: async () => ({
+      status: null,
+      stdout: "",
+      stderr: "",
+      error: "stdout maxBuffer length exceeded",
+      timedOut: false,
+    }),
+  });
+  assert.equal(maxBufRes.ok, false);
+  assert.equal((maxBufRes.error ?? "").includes("not installed"), false);
+  assert.match(maxBufRes.error ?? "", /maxBuffer/);
+
+  // 2. L3-6: 404 on /orgs/<org> falling back to /users/<org> preserves 401/403/429 errors instead of masking them with 404.
+  const user401 = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "PersonalAcct" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      if (path.startsWith("/orgs/") || path.startsWith("/organizations/")) {
+        return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null, timedOut: false };
+      }
+      return { status: 1, stdout: "", stderr: "gh: HTTP 401 Unauthorized", error: null, timedOut: false };
+    },
+  });
+  assert.equal(user401.ok, false);
+  assert.match(user401.error ?? "", /not authenticated|401/i);
+
+  // Override path also preserves non-404 errors on /users/<org> billing fallback.
+  const override403 = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "PersonalAcct", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      if (path.startsWith("/organizations/")) {
+        return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null, timedOut: false };
+      }
+      return { status: 1, stdout: "", stderr: "gh: API rate limit exceeded (HTTP 403)", error: null, timedOut: false };
+    },
+  });
+  assert.equal(override403.ok, false);
+  assert.match(override403.error ?? "", /rate limit/i);
+
+  // 3. P3-6: 404 on /orgs/<org> runs /users/<org> + both user billing calls in parallel (3 concurrent calls).
+  let userInFlight = 0;
+  let userMaxInFlight = 0;
+  const userParallel = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "PersonalAcct" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      if (path.startsWith("/orgs/") || path.startsWith("/organizations/")) {
+        return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null, timedOut: false };
+      }
+      userInFlight += 1;
+      userMaxInFlight = Math.max(userMaxInFlight, userInFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      userInFlight -= 1;
+      if (path === "/users/PersonalAcct") {
+        return { status: 0, stdout: JSON.stringify({ login: "PersonalAcct", plan: { name: "free" } }), stderr: "", error: null };
+      }
+      if (path.includes("/usage/summary")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 40, unitType: "minutes" }])),
+          stderr: "",
+          error: null,
+        };
+      }
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null };
+    },
+  });
+  assert.equal(userParallel.ok, true);
+  assert.equal(userMaxInFlight, 3, "/users/<org> and its billing calls must run in parallel on 404 fallback");
+
+  // 4. L3-7: Case-insensitive deduplication of explicitOrgs + deterministic org-indexed window IDs.
+  const seenOrgRequests = [];
+  const dedupRes = await fetchQuota(null, {
+    now: NOW,
+    env: { PI_QUOTA_GITHUB_ORG: "AlphaOrg, alphaorg, BetaOrg, BETAORG", PI_QUOTA_GITHUB_ACTIONS_MINUTES: "2000" },
+    runCommand: async (_cmd, args) => {
+      const path = args.at(-1);
+      seenOrgRequests.push(path);
+      if (path.includes("/AlphaOrg/")) {
+        return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", error: null, timedOut: false };
+      }
+      if (path.includes("/usage/summary")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify(githubActionsSummaryBody([{ product: "Actions", sku: "actions_linux", grossQuantity: 50, unitType: "minutes" }])),
+          stderr: "",
+          error: null,
+        };
+      }
+      return { status: 0, stdout: JSON.stringify(githubActionsUsageBody([])), stderr: "", error: null };
+    },
+  });
+  assert.equal(dedupRes.ok, true);
+  assert.equal(dedupRes.account, "AlphaOrg, BetaOrg");
+  assert.equal(dedupRes.windows.length, 1);
+  assert.equal(dedupRes.windows[0].id, "monthly-betaorg", "failed org 0 must not shift org 1 onto 'monthly'");
+  assert.equal(seenOrgRequests.some((p) => p.includes("alphaorg") || p.includes("BETAORG")), false);
 });
 

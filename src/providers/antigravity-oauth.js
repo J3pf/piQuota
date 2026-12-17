@@ -61,6 +61,21 @@ function refreshCacheKey(refreshToken) {
 }
 
 /**
+ * Evict one refresh token's cached access token from the process-local
+ * in-memory refresh cache (for example after Cloud Code rejects a cached token
+ * with HTTP 401).
+ *
+ * @param {string | null | undefined} refreshToken
+ * @param {typeof fetch} [fetchFn]
+ * @returns {boolean}
+ */
+export function invalidateRefreshCache(refreshToken, fetchFn) {
+  if (!refreshToken) return false;
+  const cache = refreshCacheFor(fetchFn);
+  return cache.delete(refreshCacheKey(refreshToken));
+}
+
+/**
  * Clear the process-local in-memory Antigravity refresh cache.
  *
  * @param {typeof fetch} [fetchFn]
@@ -222,7 +237,7 @@ export async function refreshAccessToken(refreshToken, options = {}) {
 export async function ensureFreshAccessToken(account, options = {}) {
   const now = options.now ?? Date.now();
   const bufferMs = options.bufferMs ?? 5 * 60 * 1000;
-  const expiring = !account.expiresAtMs || account.expiresAtMs - bufferMs <= now;
+  const expiring = !account.access || !account.expiresAtMs || account.expiresAtMs - bufferMs <= now;
   if (!expiring) return { ok: true, refreshed: false };
   if (options.enabled === false) return { ok: Boolean(account.access), refreshed: false, error: "refresh disabled" };
   if (!account.refresh) return { ok: Boolean(account.access), refreshed: false, error: "no refresh token stored" };

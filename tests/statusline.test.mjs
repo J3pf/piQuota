@@ -470,3 +470,56 @@ test("JD3-I01: parseAgyStatusline and writeStatuslineSnapshot redact emails and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("L3-1: readStatuslineSnapshot invalidates snapshots after a window reset boundary and rejects future-dated snapshots", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sl-l31-"));
+  try {
+    // Capture a snapshot 30s before the 5h window resets (at 95% used).
+    const resetAtMs = NOW + 30_000;
+    const parsed = parseClaudeStatusline(
+      {
+        rate_limits: {
+          five_hour: { used_percentage: 95, resets_at: new Date(resetAtMs).toISOString() },
+          seven_day: { used_percentage: 40, resets_at: new Date(NOW + 5 * 86_400_000).toISOString() },
+        },
+      },
+      NOW,
+    );
+    assert.ok(parsed);
+    assert.equal(writeStatuslineSnapshot("claude", parsed, { statuslineDir: dir, now: NOW }).ok, true);
+
+    // 10s after capture (before reset): still valid.
+    const beforeReset = readStatuslineSnapshot("claude", { statuslineDir: dir, now: NOW + 10_000 });
+    assert.ok(beforeReset);
+    assert.equal(beforeReset.windows[0].usedPercent, 95);
+    assert.equal(beforeReset.windows[0].resetsInSec, 20);
+
+    // Exactly at reset boundary (savedAt < parsedMs && parsedMs <= now): invalidated!
+    assert.equal(readStatuslineSnapshot("claude", { statuslineDir: dir, now: resetAtMs }), null);
+
+    // 45s after capture (within 180s TTL, but after the 30s reset): invalidated!
+    assert.equal(readStatuslineSnapshot("claude", { statuslineDir: dir, now: NOW + 45_000 }), null);
+
+    // Future-dated snapshot (> 60s ahead of now) is rejected.
+    assert.equal(readStatuslineSnapshot("claude", { statuslineDir: dir, now: NOW - 61_000 }), null);
+    // Small clock skew (<= 60s) is tolerated.
+    assert.ok(readStatuslineSnapshot("claude", { statuslineDir: dir, now: NOW - 30_000 }));
+
+    // A window whose resetsAt was ALREADY <= savedAt when captured is NOT falsely invalidated.
+    const alreadyPastReset = parseClaudeStatusline(
+      {
+        rate_limits: {
+          five_hour: { used_percentage: 0, resets_at: new Date(NOW - 5_000).toISOString() },
+        },
+      },
+      NOW,
+    );
+    assert.ok(alreadyPastReset);
+    assert.equal(writeStatuslineSnapshot("claude", alreadyPastReset, { statuslineDir: dir, now: NOW }).ok, true);
+    const stillValid = readStatuslineSnapshot("claude", { statuslineDir: dir, now: NOW + 10_000 });
+    assert.ok(stillValid);
+    assert.equal(stillValid.windows[0].usedPercent, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

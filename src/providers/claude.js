@@ -117,10 +117,12 @@ function parseExtraUsage(extra) {
     explicitUtil ?? (limitRaw !== null && limitRaw > 0 ? clampPercent((usedRaw / limitRaw) * 100) : null);
   const utilization = rawUtilization !== null ? Math.round(rawUtilization * 100) / 100 : null;
 
-  const digits = decimals ?? 0;
-  const used = Number(usedRaw.toFixed(digits));
-  const limit = limitRaw !== null ? Number(limitRaw.toFixed(digits)) : null;
-  const amountPart = limitRaw !== null ? `${usedRaw.toFixed(digits)}/${limitRaw.toFixed(digits)}` : usedRaw.toFixed(digits);
+  const allIntegers = Number.isInteger(usedRaw) && (limitRaw === null || Number.isInteger(limitRaw));
+  const formatDigits = decimals ?? (allIntegers ? 0 : 2);
+  const used = decimals !== null ? Number(usedRaw.toFixed(decimals)) : usedRaw;
+  const limit = limitRaw !== null ? (decimals !== null ? Number(limitRaw.toFixed(decimals)) : limitRaw) : null;
+  const amountPart =
+    limitRaw !== null ? `${usedRaw.toFixed(formatDigits)}/${limitRaw.toFixed(formatDigits)}` : usedRaw.toFixed(formatDigits);
   const currencyPart = currency ? ` ${currency}` : "";
   const pctPart =
     utilization !== null && (limitRaw !== null || explicitUtil !== null)

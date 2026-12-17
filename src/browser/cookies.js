@@ -254,7 +254,7 @@ function linuxChromiumStores(options = {}) {
             readability: "unknown",
             note: "node:sqlite requires Node >= 22.5 to inspect Chromium cookie stores.",
           });
-          continue;
+          break;
         }
         const status = inspectEagerly
           ? chromiumStoreReadability(dbPath, browser.app, options)
@@ -266,6 +266,7 @@ function linuxChromiumStores(options = {}) {
           app: browser.app,
           ...status,
         });
+        break;
       }
     }
   }
@@ -719,7 +720,7 @@ function isChromiumCookieExpired(expiresWebkitMs, nowMs) {
  * cookies and ordering most-recently accessed/created rows first.
  *
  * @param {any} database
- * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @param {{ host?: string, hostLike?: string, name?: string, names?: string[], now?: number }} query
  * @returns {Array<{ host: string, name: string, value: string, path: string }>}
  */
 function queryFirefoxDatabase(database, query) {
@@ -733,34 +734,35 @@ function queryFirefoxDatabase(database, query) {
   orderParts.push("rowid desc");
   const orderClause = ` order by ${orderParts.join(", ")}`;
 
+  const targetNames = query.name
+    ? [query.name]
+    : Array.isArray(query.names)
+      ? query.names.filter((n) => typeof n === "string" && n.length > 0)
+      : [];
+  const nameClause =
+    targetNames.length === 1
+      ? " and name = ?"
+      : targetNames.length > 1
+        ? ` and name in (${targetNames.map(() => "?").join(", ")})`
+        : "";
+
   /** @type {Array<{ host: string, name: string, value: string, path: string, expiry?: unknown }>} */
   let rows;
   if (typeof query.host === "string" && query.host.length > 0) {
     const bareHost = normalizeCookieHost(query.host);
-    if (query.name) {
-      if (query.name.startsWith("__Host-")) {
-        rows = database
-          .prepare(`select ${selectCols} from moz_cookies where lower(host) = ? and name = ?${orderClause}`)
-          .all(bareHost, query.name);
-      } else {
-        rows = database
-          .prepare(`select ${selectCols} from moz_cookies where lower(host) in (?, ?) and name = ?${orderClause}`)
-          .all(bareHost, `.${bareHost}`, query.name);
-      }
+    if (targetNames.length === 1 && targetNames[0].startsWith("__Host-")) {
+      rows = database
+        .prepare(`select ${selectCols} from moz_cookies where host = ? and name = ?${orderClause}`)
+        .all(bareHost, targetNames[0]);
     } else {
       rows = database
-        .prepare(`select ${selectCols} from moz_cookies where lower(host) in (?, ?)${orderClause}`)
-        .all(bareHost, `.${bareHost}`)
+        .prepare(`select ${selectCols} from moz_cookies where host in (?, ?)${nameClause}${orderClause}`)
+        .all(bareHost, `.${bareHost}`, ...targetNames)
         .filter((row) => !row.name?.startsWith("__Host-") || String(row.host ?? "").toLowerCase() === bareHost);
     }
   } else {
-    const sql = query.name
-      ? `select ${selectCols} from moz_cookies where host like ? and name = ?${orderClause}`
-      : `select ${selectCols} from moz_cookies where host like ?${orderClause}`;
-    const statement = database.prepare(sql);
-    rows = query.name
-      ? statement.all(query.hostLike, query.name)
-      : statement.all(query.hostLike);
+    const sql = `select ${selectCols} from moz_cookies where host like ?${nameClause}${orderClause}`;
+    rows = database.prepare(sql).all(query.hostLike, ...targetNames);
   }
 
   return rows
@@ -773,7 +775,7 @@ function queryFirefoxDatabase(database, query) {
  * cookies, ordering by recency descending, and reading `meta.version`.
  *
  * @param {any} database
- * @param {{ host?: string, hostLike?: string, name?: string, now?: number }} query
+ * @param {{ host?: string, hostLike?: string, name?: string, names?: string[], now?: number }} query
  * @returns {{ rows: Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string }>, metaVersion: number | null }}
  */
 function queryChromiumDatabase(database, query) {
@@ -799,33 +801,35 @@ function queryChromiumDatabase(database, query) {
   orderParts.push("rowid desc");
   const orderClause = ` order by ${orderParts.join(", ")}`;
 
+  const targetNames = query.name
+    ? [query.name]
+    : Array.isArray(query.names)
+      ? query.names.filter((n) => typeof n === "string" && n.length > 0)
+      : [];
+  const nameClause =
+    targetNames.length === 1
+      ? " and name = ?"
+      : targetNames.length > 1
+        ? ` and name in (${targetNames.map(() => "?").join(", ")})`
+        : "";
+
   /** @type {Array<{ host: string, name: string, value: string, encrypted_value: Buffer, path: string, expires_webkit_ms?: unknown }>} */
   let rows;
   if (typeof query.host === "string" && query.host.length > 0) {
     const bareHost = normalizeCookieHost(query.host);
-    if (query.name) {
-      if (query.name.startsWith("__Host-")) {
-        rows = database
-          .prepare(`select ${selectCols} from cookies where lower(host_key) = ? and name = ?${orderClause}`)
-          .all(bareHost, query.name);
-      } else {
-        rows = database
-          .prepare(`select ${selectCols} from cookies where lower(host_key) in (?, ?) and name = ?${orderClause}`)
-          .all(bareHost, `.${bareHost}`, query.name);
-      }
+    if (targetNames.length === 1 && targetNames[0].startsWith("__Host-")) {
+      rows = database
+        .prepare(`select ${selectCols} from cookies where host_key = ? and name = ?${orderClause}`)
+        .all(bareHost, targetNames[0]);
     } else {
       rows = database
-        .prepare(`select ${selectCols} from cookies where lower(host_key) in (?, ?)${orderClause}`)
-        .all(bareHost, `.${bareHost}`)
+        .prepare(`select ${selectCols} from cookies where host_key in (?, ?)${nameClause}${orderClause}`)
+        .all(bareHost, `.${bareHost}`, ...targetNames)
         .filter((row) => !row.name?.startsWith("__Host-") || String(row.host ?? "").toLowerCase() === bareHost);
     }
   } else {
-    const sql = query.name
-      ? `select ${selectCols} from cookies where host_key like ? and name = ?${orderClause}`
-      : `select ${selectCols} from cookies where host_key like ?${orderClause}`;
-    rows = query.name
-      ? database.prepare(sql).all(query.hostLike, query.name)
-      : database.prepare(sql).all(query.hostLike);
+    const sql = `select ${selectCols} from cookies where host_key like ?${nameClause}${orderClause}`;
+    rows = database.prepare(sql).all(query.hostLike, ...targetNames);
   }
 
   return {
@@ -1078,7 +1082,7 @@ export function findCookiesInStore(store, options) {
   if (store.readability !== "plaintext") return hits;
   const targetNames = new Set(options.names);
   const bareHost = normalizeCookieHost(options.host);
-  const query = { host: options.host, now: options.now };
+  const query = { host: options.host, names: options.names, now: options.now };
 
   if (store.browser === "firefox") {
     const rows = readFirefoxCookies(store.path, query);
@@ -1166,7 +1170,7 @@ export async function findCookiesInStoreAsync(store, options) {
   if (store.readability !== "plaintext") return hits;
   const targetNames = new Set(options.names);
   const bareHost = normalizeCookieHost(options.host);
-  const query = { host: options.host, now: options.now };
+  const query = { host: options.host, names: options.names, now: options.now };
 
   if (store.browser === "firefox") {
     const rows = await readFirefoxCookiesAsync(store.path, query);

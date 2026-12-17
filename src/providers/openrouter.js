@@ -17,12 +17,15 @@ import {
   displayIdentity,
   finiteNumber,
   parseReset,
+  remainingTimeoutMs,
   stringValue,
 } from "../model.js";
 import { requestJson } from "../http.js";
 
 const KEY_URL = "https://openrouter.ai/api/v1/key";
 const CREDITS_URL = "https://openrouter.ai/api/v1/credits";
+const DEFAULT_TIMEOUT_MS = 15_000;
+const CREDITS_MAX_TIMEOUT_MS = 4_000;
 const MAX_KEY_META_ENTRIES = 64;
 
 /** @type {Map<string, { hasLimit?: boolean, creditsForbidden?: boolean }>} */
@@ -100,12 +103,77 @@ function usd(amount) {
 }
 
 /**
+ * Wrap a fetch function so an external `AbortSignal` immediately cancels the
+ * underlying request and lets `requestJson` clear its internal timer.
+ *
+ * @param {typeof fetch | undefined} baseFetch
+ * @param {AbortSignal} externalSignal
+ * @returns {typeof fetch}
+ */
+function createAbortableFetch(baseFetch, externalSignal) {
+  const fn = baseFetch ?? fetch;
+  return (input, init = {}) => {
+    const inner = init.signal;
+    let signal = externalSignal;
+    if (inner) {
+      if (typeof AbortSignal.any === "function") {
+        signal = AbortSignal.any([inner, externalSignal]);
+      } else {
+        const merged = new AbortController();
+        const onAbort = () => merged.abort();
+        if (inner.aborted || externalSignal.aborted) {
+          merged.abort();
+        } else {
+          inner.addEventListener("abort", onAbort, { once: true });
+          externalSignal.addEventListener("abort", onAbort, { once: true });
+        }
+        signal = merged.signal;
+      }
+    }
+    const call = Promise.resolve().then(() => fn(input, { ...init, signal }));
+    if (externalSignal.aborted) {
+      call.catch(() => {});
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        call.catch(() => {});
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
+      externalSignal.addEventListener("abort", onAbort, { once: true });
+      call.then(
+        (res) => {
+          externalSignal.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          externalSignal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+}
+
+/**
  * @param {import("../auth/pi-auth.js").PiCredential} credential
- * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, expiresInMin?: number | null }} [options]
+ * @param {{ now?: number, fetchFn?: typeof fetch, timeoutMs?: number, deadlineMs?: number, expiresInMin?: number | null }} [options]
  * @returns {Promise<import("../model.js").QuotaResult>}
  */
 export async function fetchQuota(credential, options = {}) {
   const now = options.now ?? Date.now();
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+  const deadlineMs =
+    typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+      ? options.deadlineMs
+      : Date.now() + timeoutMs;
   const base = {
     family: "openrouter",
     label: credential.label ?? "OpenRouter (Pi)",
@@ -115,7 +183,7 @@ export async function fetchQuota(credential, options = {}) {
     expiresInMin: options.expiresInMin ?? null,
   };
 
-  const token = stringValue(credential.key ?? credential.access);
+  const token = stringValue(credential.key) ?? stringValue(credential.access);
   if (!token) {
     return degradedResult({
       ...base,
@@ -130,32 +198,36 @@ export async function fetchQuota(credential, options = {}) {
   const cachedMeta = metaCache.get(metaKey);
   const skipParallelCredits = cachedMeta?.hasLimit === true || cachedMeta?.creditsForbidden === true;
 
-  let keyResp;
-  /** @type {import("../http.js").HttpResult | null} */
-  let creditsResp = null;
-
-  if (skipParallelCredits) {
-    keyResp = await requestJson(KEY_URL, {
-      headers,
-      fetchFn: options.fetchFn,
-      timeoutMs: options.timeoutMs,
+  const keyBudgetMs = remainingTimeoutMs(deadlineMs, timeoutMs);
+  if (keyBudgetMs <= 0) {
+    return degradedResult({
+      ...base,
+      error: `OpenRouter key request failed: timed out after ${timeoutMs}ms`,
+      now,
     });
-  } else {
-    [keyResp, creditsResp] = await Promise.all([
-      requestJson(KEY_URL, {
-        headers,
-        fetchFn: options.fetchFn,
-        timeoutMs: options.timeoutMs,
-      }),
-      requestJson(CREDITS_URL, {
-        headers,
-        fetchFn: options.fetchFn,
-        timeoutMs: options.timeoutMs,
-      }),
-    ]);
   }
 
+  const keyPromise = requestJson(KEY_URL, {
+    headers,
+    fetchFn: options.fetchFn,
+    timeoutMs: keyBudgetMs,
+  });
+
+  const creditsAbort = !skipParallelCredits ? new AbortController() : null;
+  const parallelCreditsBudgetMs = Math.min(keyBudgetMs, CREDITS_MAX_TIMEOUT_MS);
+  const creditsPromise =
+    creditsAbort && parallelCreditsBudgetMs > 0
+      ? requestJson(CREDITS_URL, {
+          headers,
+          fetchFn: createAbortableFetch(options.fetchFn, creditsAbort.signal),
+          timeoutMs: parallelCreditsBudgetMs,
+        }).catch(() => null)
+      : null;
+
+  const keyResp = await keyPromise;
+
   if (!keyResp.ok) {
+    creditsAbort?.abort();
     const error = keyResp.authError
       ? "OpenRouter API key rejected; check your openrouter key in Pi"
       : `OpenRouter key request failed: ${keyResp.error}`;
@@ -180,12 +252,24 @@ export async function fetchQuota(credential, options = {}) {
   const windows = [];
   /** @type {import("../model.js").QuotaSpend | null} */
   let spend = null;
+  /** @type {import("../http.js").HttpResult | null} */
+  let creditsResp = null;
 
   if (limit !== null && limit > 0) {
+    creditsAbort?.abort();
     nextMeta.hasLimit = true;
-    const usedAmount = Math.round((limitRemaining !== null ? Math.max(0, limit - limitRemaining) : (usage ?? 0)) * 10000) / 10000;
-    const usedPct = clampPercent((usedAmount / limit) * 100);
     const resets = parseLimitReset(limitReset, now);
+    const periodUsage =
+      resets.labelSuffix === "daily"
+        ? usageDaily
+        : resets.labelSuffix === "weekly"
+          ? usageWeekly
+          : resets.labelSuffix === "monthly"
+            ? usageMonthly
+            : null;
+    const fallbackUsed = periodUsage ?? usage ?? 0;
+    const usedAmount = Math.round((limitRemaining !== null ? Math.max(0, limit - limitRemaining) : fallbackUsed) * 10000) / 10000;
+    const usedPct = clampPercent((usedAmount / limit) * 100);
     spend = { amount: usedAmount, cap: limit, currency: "USD" };
     windows.push(
       buildWindow({
@@ -200,14 +284,19 @@ export async function fetchQuota(credential, options = {}) {
     );
   } else {
     nextMeta.hasLimit = false;
-    // If we previously skipped `/credits` because a limit was cached, fetch it now
-    // unless `/credits` is already memoized as 403 Forbidden for this key.
-    if (!creditsResp && nextMeta.creditsForbidden !== true) {
-      creditsResp = await requestJson(CREDITS_URL, {
-        headers,
-        fetchFn: options.fetchFn,
-        timeoutMs: options.timeoutMs,
-      });
+    if (creditsPromise) {
+      creditsResp = await creditsPromise;
+    } else if (nextMeta.creditsForbidden !== true) {
+      // If we previously skipped `/credits` because a limit was cached, fetch it now
+      // within the shared deadline and 4s credits cap unless 403 is already memoized.
+      const fallbackBudgetMs = Math.min(remainingTimeoutMs(deadlineMs, timeoutMs), CREDITS_MAX_TIMEOUT_MS);
+      if (fallbackBudgetMs > 0) {
+        creditsResp = await requestJson(CREDITS_URL, {
+          headers,
+          fetchFn: options.fetchFn,
+          timeoutMs: fallbackBudgetMs,
+        });
+      }
     }
     if (creditsResp?.status === 403) {
       nextMeta.creditsForbidden = true;

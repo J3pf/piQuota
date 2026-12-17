@@ -35,7 +35,7 @@ import {
   windowFromName,
 } from "../model.js";
 import { requestJson } from "../http.js";
-import { describeOAuthClient, ensureFreshAccessToken, resolveOAuthClient } from "./antigravity-oauth.js";
+import { describeOAuthClient, ensureFreshAccessToken, invalidateRefreshCache, resolveOAuthClient } from "./antigravity-oauth.js";
 
 const CLOUD_CODE_BASES = [
   "https://daily-cloudcode-pa.googleapis.com",
@@ -374,6 +374,7 @@ export async function fetchQuota(credential, options = {}) {
 
   const cachedInfo = readCachedProjectInfo(credential.identity, options);
   let projectId = credential.projectId ?? cachedInfo.projectId;
+  let usedCachedProject = !credential.projectId && Boolean(cachedInfo.projectId);
   const orderedBases =
     cachedInfo.base && CLOUD_CODE_BASES.includes(cachedInfo.base)
       ? [cachedInfo.base, ...CLOUD_CODE_BASES.filter((b) => b !== cachedInfo.base)]
@@ -382,16 +383,61 @@ export async function fetchQuota(credential, options = {}) {
   /** @type {string | null} */
   let lastError = null;
   let authFailed = false;
+  let retriedAfterRefresh401 = false;
 
-  for (const cloudBase of orderedBases) {
+  const tryRecoverFrom401 = async () => {
+    if (retriedAfterRefresh401 || !freshness.refreshed || !credential.refresh || options.refresh === false) {
+      return false;
+    }
+    retriedAfterRefresh401 = true;
+    invalidateRefreshCache(credential.refresh, fetchFn);
+    const retryBudgetMs = remainingTimeoutMs(deadlineMs, timeoutMs);
+    if (retryBudgetMs <= 0) return false;
+    account.access = undefined;
+    account.expiresAtMs = null;
+    const retryFreshness = await ensureFreshAccessToken(account, {
+      client,
+      fetchFn,
+      timeoutMs: retryBudgetMs,
+      now,
+      enabled: options.refresh,
+    });
+    if (account.expiresAtMs !== null) {
+      base.expiresInMin = expiresInMinutes(account.expiresAtMs, now);
+    }
+    if (retryFreshness.ok && account.access) {
+      return true;
+    }
+    if (retryFreshness.error) {
+      authFailed = false;
+      lastError = `Antigravity access token refresh failed: ${retryFreshness.error}`;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < orderedBases.length; i += 1) {
+    const cloudBase = orderedBases[i];
     const stepBudgetMs = remainingTimeoutMs(deadlineMs, timeoutMs);
     if (stepBudgetMs <= 0) {
       lastError = lastError ?? `Antigravity quota request failed: timed out after ${timeoutMs}ms`;
       break;
     }
 
+    const hasFallbackBase = i < orderedBases.length - 1;
+    const nonFinalCapMs = timeoutMs > 5_000
+      ? Math.max(4_000, Math.floor(timeoutMs * 0.6))
+      : Math.max(1, Math.floor(timeoutMs * 0.6));
+    const hostBudgetMs = hasFallbackBase ? Math.min(stepBudgetMs, nonFinalCapMs) : stepBudgetMs;
+    const hostDeadlineMs = hasFallbackBase ? Math.min(deadlineMs, Date.now() + hostBudgetMs) : deadlineMs;
+
     if (!projectId) {
-      const resolved = await resolveProjectId(account.access, cloudBase, fetchFn, stepBudgetMs);
+      const resolveBudgetMs = remainingTimeoutMs(hostDeadlineMs, hostBudgetMs);
+      if (resolveBudgetMs <= 0) {
+        lastError = lastError ?? `Antigravity quota request failed: timed out after ${hostBudgetMs}ms`;
+        if (hasFallbackBase) continue;
+        break;
+      }
+      const resolved = await resolveProjectId(account.access, cloudBase, fetchFn, resolveBudgetMs);
       projectId = resolved.projectId;
       if (projectId) {
         // Persist projectId now, but defer persisting `base` until retrieveUserQuotaSummary succeeds.
@@ -399,7 +445,13 @@ export async function fetchQuota(credential, options = {}) {
       } else if (resolved.authError) {
         authFailed = true;
         lastError = "Antigravity token rejected; run /login antigravity in Pi";
-        if (resolved.status === 401) break;
+        if (resolved.status === 401) {
+          if (await tryRecoverFrom401()) {
+            i -= 1;
+            continue;
+          }
+          break;
+        }
         continue;
       } else if (resolved.error) {
         authFailed = false;
@@ -413,9 +465,10 @@ export async function fetchQuota(credential, options = {}) {
       continue;
     }
 
-    const quotaBudgetMs = remainingTimeoutMs(deadlineMs, timeoutMs);
+    const quotaBudgetMs = remainingTimeoutMs(hostDeadlineMs, hostBudgetMs);
     if (quotaBudgetMs <= 0) {
-      lastError = lastError ?? `Antigravity quota request failed: timed out after ${timeoutMs}ms`;
+      lastError = lastError ?? `Antigravity quota request failed: timed out after ${hostBudgetMs}ms`;
+      if (hasFallbackBase) continue;
       break;
     }
 
@@ -437,7 +490,38 @@ export async function fetchQuota(credential, options = {}) {
       lastError = response.authError
         ? "Antigravity token rejected; run /login antigravity in Pi"
         : `Antigravity quota request failed: ${response.error}`;
-      if (response.status === 401) break;
+      if (response.status === 401) {
+        if (await tryRecoverFrom401()) {
+          i -= 1;
+          continue;
+        }
+        break;
+      }
+      if (usedCachedProject && (response.status === 400 || response.status === 403 || response.status === 404)) {
+        const staleProjectId = projectId;
+        projectId = null;
+        usedCachedProject = false;
+        const reResolveBudgetMs = remainingTimeoutMs(hostDeadlineMs, hostBudgetMs);
+        if (reResolveBudgetMs > 0) {
+          const resolved = await resolveProjectId(account.access, cloudBase, fetchFn, reResolveBudgetMs);
+          if (resolved.projectId) {
+            projectId = resolved.projectId;
+            writeCachedProjectInfo(credential.identity, { projectId }, options);
+            if (projectId !== staleProjectId) {
+              i -= 1;
+              continue;
+            }
+          } else if (resolved.status === 401) {
+            authFailed = true;
+            lastError = "Antigravity token rejected; run /login antigravity in Pi";
+            if (await tryRecoverFrom401()) {
+              i -= 1;
+              continue;
+            }
+            break;
+          }
+        }
+      }
       continue;
     }
 
@@ -458,6 +542,31 @@ export async function fetchQuota(credential, options = {}) {
 
     if (windows.length === 0) {
       lastError = "Antigravity quota response contained no buckets (free tier may expose none for this account)";
+      if (usedCachedProject) {
+        const staleProjectId = projectId;
+        projectId = null;
+        usedCachedProject = false;
+        const reResolveBudgetMs = remainingTimeoutMs(hostDeadlineMs, hostBudgetMs);
+        if (reResolveBudgetMs > 0) {
+          const resolved = await resolveProjectId(account.access, cloudBase, fetchFn, reResolveBudgetMs);
+          if (resolved.projectId) {
+            projectId = resolved.projectId;
+            writeCachedProjectInfo(credential.identity, { projectId }, options);
+            if (projectId !== staleProjectId) {
+              i -= 1;
+              continue;
+            }
+          } else if (resolved.status === 401) {
+            authFailed = true;
+            lastError = "Antigravity token rejected; run /login antigravity in Pi";
+            if (await tryRecoverFrom401()) {
+              i -= 1;
+              continue;
+            }
+            break;
+          }
+        }
+      }
       continue;
     }
 
