@@ -159,3 +159,15 @@ test("the published test count matches the tests that exist", () => {
 
   assert.equal(Number(match[1]), actual, `the README says ${match[1]} tests and ${actual} are declared`);
 });
+
+test("install.sh default PI_QUOTA_REF matches package.json version", () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
+  const installer = readFileSync(join(ROOT, "install.sh"), "utf-8");
+  const match = installer.match(/PI_QUOTA_REF="\$\{PI_QUOTA_REF:-([^}]+)\}"/);
+  assert.ok(match, "install.sh should define default PI_QUOTA_REF");
+  assert.equal(
+    match[1],
+    `v${pkg.version}`,
+    `install.sh default PI_QUOTA_REF (${match[1]}) must match package.json version (v${pkg.version})`,
+  );
+});

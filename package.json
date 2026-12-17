@@ -1,11 +1,11 @@
 {
   "name": "@j3pf/piquota",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "publishConfig": {
     "access": "public"
   },
   "type": "module",
-  "description": "Read-only quota monitor for the AI provider credentials Pi already owns: terminal CLI, Pi TUI line, and JSON engine for rp-host and automations",
+  "description": "Zero-dependency read-only quota monitor for AI providers: terminal CLI, stdio MCP server, headroom routing, Waybar, Omarchy 4, Pi TUI, and JSON feed",
   "engines": {
     "node": ">=20.0.0"
   },
@@ -25,6 +25,9 @@
     "quota",
     "ai-agents",
     "rate-limits",
+    "mcp",
+    "waybar",
+    "omarchy",
     "claude",
     "codex",
     "antigravity",
