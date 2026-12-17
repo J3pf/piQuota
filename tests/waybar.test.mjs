@@ -240,3 +240,59 @@ test("renderWaybarJson formats resetsInSec <= 0 as resetting now instead of rese
   assert.match(payload.tooltip, /5h window: .* 100% · resetting now/);
   assert.doesNotMatch(payload.tooltip, /reset in now/);
 });
+
+test("renderWaybarJson: L4-4 promotes critical non-auxiliary secondary/weekly window and ignores auxiliary sub-limits", () => {
+  const blockedWeekly = renderWaybarJson([
+    {
+      family: "claude",
+      label: "Claude (Pi)",
+      plan: "pro",
+      primaryWindowId: "5h",
+      ok: true,
+      provenance: "live-api",
+      windows: [
+        { id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsInSec: 3600 },
+        { id: "weekly", label: "Weekly window", usedPercent: 100, remainingPercent: 0, resetsInSec: 86400 },
+      ],
+    },
+  ]);
+  assert.equal(blockedWeekly.class, "critical");
+  assert.equal(blockedWeekly.percentage, 100);
+  assert.equal(blockedWeekly.text, "C 100%");
+
+  const warningWeekly = renderWaybarJson([
+    {
+      family: "claude",
+      label: "Claude (Pi)",
+      plan: "pro",
+      primaryWindowId: "5h",
+      ok: true,
+      provenance: "live-api",
+      windows: [
+        { id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsInSec: 3600 },
+        { id: "weekly", label: "Weekly window", usedPercent: 76, remainingPercent: 24, resetsInSec: 86400 },
+      ],
+    },
+  ]);
+  assert.equal(warningWeekly.class, "warning");
+  assert.equal(warningWeekly.percentage, 76);
+  assert.equal(warningWeekly.text, "C 10%");
+
+  const auxExhaustedOnly = renderWaybarJson([
+    {
+      family: "claude",
+      label: "Claude (Pi)",
+      plan: "pro",
+      primaryWindowId: "5h",
+      ok: true,
+      provenance: "live-api",
+      windows: [
+        { id: "5h", label: "5h window", usedPercent: 10, remainingPercent: 90, resetsInSec: 3600 },
+        { id: "weekly-opus", label: "Opus weekly", usedPercent: 100, remainingPercent: 0, resetsInSec: 86400 },
+      ],
+    },
+  ]);
+  assert.equal(auxExhaustedOnly.class, "ok");
+  assert.equal(auxExhaustedOnly.percentage, 10);
+  assert.equal(auxExhaustedOnly.text, "C 10%");
+});

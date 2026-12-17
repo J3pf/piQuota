@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+KillMode=process
 TimeoutStartSec=90
 TimeoutStopSec=10
 NoNewPrivileges=yes

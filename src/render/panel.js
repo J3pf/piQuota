@@ -252,7 +252,7 @@ function renderWindow(window, paint, contentWidth) {
   if (typeof window.sparkline === "string" && window.sparkline.length > 0) {
     parts.push(paint("dim", window.sparkline));
   }
-  if (window.resetsInSec !== null) {
+  if (typeof window.resetsInSec === "number" && Number.isFinite(window.resetsInSec)) {
     parts.push(paint("dim", `· ${humanReset(window.resetsInSec)}`));
   }
   if (
@@ -488,7 +488,7 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
       mid = `${paint(key, ringGlyph(rem))} ${paint(key, `${Math.round(used)}%`.padStart(4))}${pace}${tag}`;
     }
     const effectiveResetsInSec =
-      window?.resetsInSec ??
+      (typeof window?.resetsInSec === "number" && Number.isFinite(window.resetsInSec) ? window.resetsInSec : null) ??
       (used === 0 && typeof window?.windowSeconds === "number" && window.windowSeconds > 0
         ? window.windowSeconds
         : null);
@@ -497,16 +497,31 @@ export function renderBoxWidget(providers, paint, totalWidth = typeof process?.s
       right: paint("dim", `R:${humanDuration(effectiveResetsInSec)}`),
     };
   });
-  const innerWidth = Math.max(25, ...content.map(({ left, right }) => visibleLength(left) + (right ? 2 + visibleLength(right) : 0)));
+  const hasMaxWidth = typeof totalWidth === "number" && Number.isFinite(totalWidth) && totalWidth > 0;
+  const rawInnerWidth = Math.max(
+    25,
+    ...content.map(({ left, right }) => visibleLength(left) + (right ? 2 + visibleLength(right) : 0)),
+  );
+  const innerWidth = hasMaxWidth ? Math.min(rawInnerWidth, Math.max(1, totalWidth - 4)) : rawInnerWidth;
+  const headerRaw =
+    innerWidth >= 6
+      ? paint("accent", `╭─ Quota ${"─".repeat(innerWidth - 6)}╮`)
+      : paint("accent", `╭${"─".repeat(innerWidth + 2)}╮`);
+  const header = hasMaxWidth && visibleLength(headerRaw) > totalWidth ? clip(headerRaw, totalWidth) : headerRaw;
+  const bottomRaw = paint("accent", `╰${"─".repeat(innerWidth + 2)}╯`);
+  const bottom = hasMaxWidth && visibleLength(bottomRaw) > totalWidth ? clip(bottomRaw, totalWidth) : bottomRaw;
   const box = [
-    paint("accent", `╭─ Quota ${"─".repeat(Math.max(0, innerWidth - 6))}╮`),
+    header,
     ...content.map(({ left, right }) => {
-      const padding = right
-        ? " ".repeat(Math.max(1, innerWidth - visibleLength(left) - visibleLength(right)))
-        : " ".repeat(Math.max(0, innerWidth - visibleLength(left)));
-      return `${paint("accent", "│")} ${left}${padding}${right} ${paint("accent", "│")}`;
+      const fitsRight = right !== "" && visibleLength(left) + 2 + visibleLength(right) <= innerWidth;
+      const rightText = fitsRight ? right : "";
+      const leftRoom = Math.max(1, innerWidth - (rightText ? visibleLength(rightText) + 1 : 0));
+      const leftText = visibleLength(left) > leftRoom ? clip(left, leftRoom) : left;
+      const padding = " ".repeat(Math.max(0, innerWidth - visibleLength(leftText) - visibleLength(rightText)));
+      const row = `${paint("accent", "│")} ${leftText}${padding}${rightText} ${paint("accent", "│")}`;
+      return hasMaxWidth && visibleLength(row) > totalWidth ? clip(row, totalWidth) : row;
     }),
-    paint("accent", `╰${"─".repeat(innerWidth + 2)}╯`),
+    bottom,
   ];
   return box.map((line) => `${" ".repeat(Math.max(0, totalWidth - visibleLength(line)))}${line}`);
 }
@@ -589,7 +604,10 @@ export function renderCompact(providers, paint) {
     } else if (remaining === null) {
       status = "no percentage reported";
     } else {
-      const reset = window?.resetsInSec !== null && window ? ` · ${humanReset(window.resetsInSec)}` : "";
+      const reset =
+        window && typeof window.resetsInSec === "number" && Number.isFinite(window.resetsInSec)
+          ? ` · ${humanReset(window.resetsInSec)}`
+          : "";
       status = `${ringGlyph(remaining)} ${Math.round(remaining)}% left${reset}`;
     }
     return `${paint("bold", provider.label.padEnd(20))} ${paint(key, status)}`;

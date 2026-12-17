@@ -61,7 +61,7 @@ export function resolveEventDebounceMs(env: Record<string, string | undefined> =
   return parseBoundedMs(env.PI_QUOTA_EVENT_DEBOUNCE_MS, AGENT_END_DEBOUNCE_MS, MIN_EVENT_DEBOUNCE_MS, MAX_EVENT_DEBOUNCE_MS);
 }
 
-function redactErrorText(value: unknown): string {
+export function redactErrorText(value: unknown): string {
   let text = typeof value === "string" ? value : String(value ?? "");
   if (text.includes("@")) {
     text = text.replace(/(?<![\w.+-])[\w.+-]+@(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}/g, "<email>");
@@ -71,8 +71,13 @@ function redactErrorText(value: unknown): string {
   text = text.replace(/\b(gh[pousr]_)[A-Za-z0-9_]+/g, "$1<redacted>");
   text = text.replace(/\b(github_pat_)[A-Za-z0-9_]+/g, "$1<redacted>");
   text = text.replace(/\b(GOCSPX-)[A-Za-z0-9_-]+/g, "$1<redacted>");
+  text = text.replace(/\b(Fe26\.2\*)[A-Za-z0-9._~*-]+/g, "$1<redacted>");
   text = text.replace(/\b(ya29\.)[A-Za-z0-9._-]+/g, "$1<redacted>");
+  text = text.replace(/\b(1\/\/)[A-Za-z0-9._/-]+/g, "$1<redacted>");
+  text = text.replace(/\b(rt\.[\w.]{4})[A-Za-z0-9_-]+/g, "$1<redacted>");
+  text = text.replace(/\b(st_)[A-Za-z0-9._-]{8,}/g, "$1<redacted>");
   text = text.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1<redacted>");
+  text = text.replace(/\b((?:__Host-console_session|auth)=)[^;\s]+/gi, "$1<redacted>");
   return text;
 }
 
@@ -248,7 +253,7 @@ export function resolveActiveFamily(model: { provider?: string; id?: string } | 
   const id = String(model.id ?? "").toLowerCase();
   if (provider === "anthropic" || provider === "claude" || provider === "claude-code") return "claude";
   if (provider === "openai-codex" || provider === "codex" || provider === "openai") return "codex";
-  if (provider === "antigravity" || provider === "google") return "antigravity";
+  if (provider === "agy" || provider.includes("antigravity") || provider === "google") return "antigravity";
   if (provider === "opencode-go" || provider === "opencode") return "opencode-go";
   if (provider === "github-copilot" || provider === "copilot") return "copilot";
   if (provider === "openrouter") return "openrouter";
@@ -420,7 +425,11 @@ export function errorKind(error: string | null | undefined): ErrorKind {
   if (/HTTP 429|rate limit(?:ed)?|backing off|throttle/i.test(error)) {
     return "throttle";
   }
-  if (/\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|revoked|token rejected|not signed in|API key rejected|access token unusable/i.test(error)) {
+  if (
+    /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|revoked|token rejected|not signed in|not authenticated|not logged in|denied organization billing access|API key rejected|access token unusable/i.test(
+      error,
+    )
+  ) {
     return "auth";
   }
   const transientRe =
@@ -429,7 +438,7 @@ export function errorKind(error: string | null | undefined): ErrorKind {
     return transientRe.test(error) ? "transient" : "auth";
   }
   if (
-    /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i.test(
+    /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI|has no claudeAiOauth block|no "Claude Code-credentials" item|agy CLI was not found/i.test(
       error,
     )
   ) {
@@ -1104,6 +1113,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
   let sessionEpoch = 0;
   let latestCtx: UiContext | null = null;
   let activeRefresh: Promise<void> | null = null;
+  let activeOnlyFamily: string | null = null;
   let pendingRefresh: RefreshRequest | null = null;
   let cachedOmarchyPresent: boolean | undefined;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -1528,7 +1538,9 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
       onlyFamily: options.onlyFamily ?? null,
     };
     if (activeRefresh) {
-      if (req.bypassBackoff || req.bypassCache || req.ttlSec !== null) {
+      const needsCoverage =
+        activeOnlyFamily !== null && (req.onlyFamily === null || req.onlyFamily !== activeOnlyFamily);
+      if (req.bypassBackoff || req.bypassCache || req.ttlSec !== null || needsCoverage) {
         queuePendingRefresh(req);
         while (activeRefresh && !disposed && epoch === sessionEpoch) {
           await activeRefresh;
@@ -1543,13 +1555,17 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
       let current: RefreshRequest | null = req;
       try {
         while (current && !disposed && epoch === sessionEpoch) {
+          activeOnlyFamily = current.onlyFamily && report ? current.onlyFamily : null;
           await executeRefresh(current, epoch);
           if (disposed || epoch !== sessionEpoch) break;
           current = pendingRefresh;
           pendingRefresh = null;
         }
       } finally {
-        if (activeRefresh === loop) activeRefresh = null;
+        if (activeRefresh === loop) {
+          activeRefresh = null;
+          activeOnlyFamily = null;
+        }
       }
     })();
     activeRefresh = loop;
@@ -1564,6 +1580,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     disposed = false;
     latestCtx = ui;
     activeRefresh = null;
+    activeOnlyFamily = null;
     pendingRefresh = null;
     widgetMode = "none";
     mountedTui = null;
@@ -1635,6 +1652,7 @@ export default function quotaPanelExtension(pi: ExtensionAPI): void {
     disposed = true;
     latestCtx = null;
     activeRefresh = null;
+    activeOnlyFamily = null;
     pendingRefresh = null;
     widgetMode = "none";
     mountedTui = null;

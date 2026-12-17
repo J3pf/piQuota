@@ -6,12 +6,9 @@
  * output to stdout, and strictly redacts every emitted payload.
  */
 
-import { explainData } from "../cli/explain.js";
-import { collectQuota } from "../engine.js";
 import { enabledFamilies, resolveFamilies } from "../families.js";
 import { redact } from "../http.js";
 import { sanitizeReportForExport, stringValue } from "../model.js";
-import { checkIncidentsForFamilies, INCIDENT_ENDPOINTS } from "../providers/incidents.js";
 import { recommendProvider } from "../recommend.js";
 import { loadQuotaReport, readPackageVersion } from "../report.js";
 
@@ -277,13 +274,12 @@ function parseBooleanArg(raw, name) {
  *   noHistory?: boolean,
  *   nowFn?: () => number,
  *   fetchFn?: typeof fetch,
- *   collectFn?: typeof collectQuota,
+ *   collectFn?: typeof import("../engine.js").collectQuota,
  * }} serverOptions
  * @returns {(args: { families?: string[], force?: boolean, checkIncidents?: boolean }) => Promise<any>}
  */
 function createDefaultLoadQuota(serverOptions) {
   const env = serverOptions.env ?? process.env;
-  const baseCollect = serverOptions.collectFn ?? collectQuota;
   return async ({ families, force = false, checkIncidents = false }) => {
     const hasExplicit = Array.isArray(families) && families.length > 0;
     const selected = enabledFamilies({
@@ -296,6 +292,7 @@ function createDefaultLoadQuota(serverOptions) {
     const { report } = await loadQuotaReport({
       families: requestedFamilies,
       requiredFamilies: requestedFamilies ? undefined : selected,
+      explicit: hasExplicit,
       noCache: serverOptions.noCache,
       force,
       bypassBackoff: false,
@@ -307,7 +304,7 @@ function createDefaultLoadQuota(serverOptions) {
       home: serverOptions.home,
       now: typeof serverOptions.nowFn === "function" ? serverOptions.nowFn() : undefined,
       fetchFn: serverOptions.fetchFn,
-      collectFn: (collectOpts) => baseCollect({ ...collectOpts, explicit: hasExplicit }),
+      collectFn: serverOptions.collectFn,
     });
     return report;
   };
@@ -349,7 +346,7 @@ function logDiagnostic(errStream, message) {
  *   noHistory?: boolean,
  *   nowFn?: () => number,
  *   fetchFn?: typeof fetch,
- *   collectFn?: typeof collectQuota,
+ *   collectFn?: typeof import("../engine.js").collectQuota,
  *   err?: NodeJS.WritableStream | ((text: string) => void),
  *   loadQuota?: (args: { families?: string[], force?: boolean, checkIncidents?: boolean }) => Promise<any>,
  *   explain?: (families: string[]) => Promise<any> | any,
@@ -365,10 +362,27 @@ export function createMcpHandler(options = {}) {
   const loadQuota = options.loadQuota ?? createDefaultLoadQuota(options);
   const explain =
     options.explain ??
-    ((families) => explainData(families, { env, home: options.home, now: nowFn(), allowBrowser: false }));
+    (async (families) => {
+      const { explainData } = await import("../cli/explain.js");
+      return explainData(families, { env, home: options.home, now: nowFn(), allowBrowser: false });
+    });
   const checkIncidents =
     options.checkIncidents ??
-    ((families) => checkIncidentsForFamilies(families, { env, home: options.home, now: nowFn() }));
+    (async (families) => {
+      const { checkIncidentsForFamilies } = await import("../providers/incidents.js");
+      const incidentTimeoutMs =
+        typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+          ? Math.min(options.timeoutMs, 4_000)
+          : undefined;
+      return checkIncidentsForFamilies(families, {
+        env,
+        home: options.home,
+        now: nowFn(),
+        fetchFn: options.fetchFn,
+        timeoutMs: incidentTimeoutMs,
+        useCache: options.noCache ? false : undefined,
+      });
+    });
 
   /**
    * Execute one validated `tools/call` invocation.
@@ -436,7 +450,9 @@ export function createMcpHandler(options = {}) {
         payload = redactDeep(diag);
       } else {
         const targetFamilies =
-          families && families.length > 0 ? families : Object.keys(INCIDENT_ENDPOINTS);
+          families && families.length > 0
+            ? families
+            : Object.keys((await import("../providers/incidents.js")).INCIDENT_ENDPOINTS);
         const incidents = await checkIncidents(targetFamilies);
         payload = redactDeep({
           checkedAt: new Date(nowFn()).toISOString(),

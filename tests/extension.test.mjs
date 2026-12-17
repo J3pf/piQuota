@@ -1898,3 +1898,99 @@ test("quota-panel errorKind stays in parity with src/providers/error-kind.js for
   assert.equal(module.errorKind("Antigravity access token refresh failed: revoked"), "auth");
 });
 
+test("L4-6, L4-12 & L2-2: resolveActiveFamily routes agy/antigravity providers first, redactErrorText masks Iron/Google/cookie secrets, and errorKind mirrors auth/missing patterns", { skip: TS_SKIP }, async () => {
+  const module = await import(EXTENSION);
+
+  // L4-6: Antigravity / agy providers running Claude/GPT models must route to antigravity.
+  assert.equal(module.resolveActiveFamily({ provider: "google-antigravity", id: "claude-sonnet-4-5" }), "antigravity");
+  assert.equal(module.resolveActiveFamily({ provider: "antigravity-bridge", id: "gpt-4o" }), "antigravity");
+  assert.equal(module.resolveActiveFamily({ provider: "agy", id: "claude-opus-4-6" }), "antigravity");
+  assert.equal(module.resolveActiveFamily({ provider: "anthropic", id: "claude-sonnet-4" }), "claude");
+
+  // L4-12: redactErrorText mirrors src/http.js Iron, Google refresh, rt., st_, and cookie secret redaction.
+  const leaked = [
+    "Fe26.2*1*abcd1234~secret_iron_payload",
+    "1//0gSECRET_GOOGLE_REFRESH_TOKEN",
+    "rt.1234SECRET_REFRESH_SUFFIX",
+    "st_SECRET_SESSION_TOKEN_98765",
+    "Cookie: __Host-console_session=secret_console_val; auth=secret_auth_val",
+  ].join(" ");
+  const cleaned = module.redactErrorText(leaked);
+  for (const secret of [
+    "secret_iron_payload",
+    "SECRET_GOOGLE_REFRESH_TOKEN",
+    "SECRET_REFRESH_SUFFIX",
+    "SECRET_SESSION_TOKEN_98765",
+    "secret_console_val",
+    "secret_auth_val",
+  ]) {
+    assert.equal(cleaned.includes(secret), false, `redactErrorText leaked ${secret}: ${cleaned}`);
+  }
+
+  // L2-2 mirror: errorKind parity for auth and missing classifications.
+  assert.equal(module.errorKind("gh CLI is not authenticated"), "auth");
+  assert.equal(module.errorKind("User is not logged in"), "auth");
+  assert.equal(module.errorKind("GitHub denied organization billing access"), "auth");
+  assert.equal(module.errorKind("credentials file has no claudeAiOauth block"), "missing");
+  assert.equal(module.errorKind('keychain has no "Claude Code-credentials" item'), "missing");
+  assert.equal(module.errorKind("agy CLI was not found on PATH"), "missing");
+});
+
+test("L4-7: full refresh arriving during an in-flight single-family refresh is queued instead of dropped", { skip: TS_SKIP }, async () => {
+  const previousDebounce = process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+  process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = "10";
+  try {
+    const module = await import(EXTENSION);
+    /** @type {string[][]} */
+    const calls = [];
+    let notifySingleStarted;
+    const singleStarted = new Promise((resolve) => {
+      notifySingleStarted = resolve;
+    });
+    let releaseSingle;
+    const singleGate = new Promise((resolve) => {
+      releaseSingle = resolve;
+    });
+    let notifyFullStarted;
+    const fullStarted = new Promise((resolve) => {
+      notifyFullStarted = resolve;
+    });
+
+    const harness = makeHarness();
+    harness.ctx.model = { provider: "anthropic", id: "claude-sonnet-4" };
+    harness.pi.exec = async (_cmd, args) => {
+      calls.push(args);
+      if (calls.length === 2) {
+        notifySingleStarted();
+        await singleGate;
+      } else if (calls.length === 3) {
+        notifyFullStarted();
+      }
+      return { stdout: JSON.stringify(withFamilies(REPORT)), stderr: "", code: 0 };
+    };
+
+    module.default(harness.pi);
+    await startSession(harness);
+    assert.equal(calls.length, 1);
+
+    // Start an in-flight single-family refresh (`claude` only) via agent_end.
+    await harness.handlers.get("agent_end")({}, harness.ctx);
+    await singleStarted;
+    assert.ok(calls[1].includes("claude"), `expected single-family claude call: ${JSON.stringify(calls[1])}`);
+
+    // Trigger an overlapping full refresh (same non-forcing call shape as the 5-minute periodic timer)
+    // via hide -> line while the single-family refresh is still in flight.
+    const quota = harness.commands.find((command) => command.name === "quota");
+    await quota.definition.handler("hide", harness.ctx);
+    await quota.definition.handler("line", harness.ctx);
+
+    releaseSingle();
+    await fullStarted;
+    assert.equal(calls.length, 3, "full refresh must be queued behind the in-flight single-family refresh");
+    assert.equal(calls[2].includes("claude"), false, `queued follow-up must be a full refresh: ${JSON.stringify(calls[2])}`);
+  } finally {
+    if (previousDebounce === undefined) delete process.env.PI_QUOTA_EVENT_DEBOUNCE_MS;
+    else process.env.PI_QUOTA_EVENT_DEBOUNCE_MS = previousDebounce;
+  }
+});
+

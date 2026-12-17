@@ -487,11 +487,11 @@ export function applyRailPatch({ layoutPath }) {
   const verified = inspectRailPatch({ layoutPath });
   if (verified.state !== "patched") {
     try {
-      writeFileAtomically(layoutPath, readFileSync(backupPath, "utf-8"), LAYOUT_WRITE_OPTIONS);
+      writeFileAtomically(layoutPath, original, LAYOUT_WRITE_OPTIONS);
     } catch {
       // The restore is best effort; the report below is the authoritative outcome.
     }
-    return { ok: false, changed: true, state: verified.state, detail: `the edit did not read back as patched (${verified.detail}); restored from backup`, backupPath };
+    return { ok: false, changed: true, state: verified.state, detail: `the edit did not read back as patched (${verified.detail}); restored original`, backupPath };
   }
   return { ok: true, changed: true, state: "patched", detail: `added "${GENTLE_PI_PART}" to the rail allowlist`, backupPath };
 }
@@ -531,11 +531,11 @@ export function revertRailPatch({ layoutPath }) {
   const verified = inspectRailPatch({ layoutPath });
   if (verified.state !== "unpatched") {
     try {
-      writeFileAtomically(layoutPath, readFileSync(backupPath, "utf-8"), LAYOUT_WRITE_OPTIONS);
+      writeFileAtomically(layoutPath, original, LAYOUT_WRITE_OPTIONS);
     } catch {
       // The restore is best effort; the report below is the authoritative outcome.
     }
-    return { ok: false, changed: true, state: verified.state, detail: `the revert did not read back as unpatched (${verified.detail}); restored from backup`, backupPath };
+    return { ok: false, changed: true, state: verified.state, detail: `the revert did not read back as unpatched (${verified.detail}); restored original`, backupPath };
   }
   try {
     if (existsSync(backupPath)) unlinkSync(backupPath);
@@ -609,9 +609,34 @@ export function runRailPatchAction(action, options = {}) {
  * @returns {number}
  */
 function runCli(argv) {
-  const action = argv.includes("--revert") ? "revert" : argv.includes("--apply") ? "apply" : "status";
-  const dirIndex = argv.indexOf("--dir");
-  const dir = dirIndex >= 0 ? argv[dirIndex + 1] : undefined;
+  let action = "status";
+  /** @type {string | undefined} */
+  let dir;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--revert") {
+      action = "revert";
+    } else if (arg === "--apply") {
+      action = "apply";
+    } else if (arg === "--status") {
+      action = "status";
+    } else if (arg === "--dir") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        process.stderr.write("error: --dir requires a path value\n");
+        return 2;
+      }
+      dir = next;
+      i += 1;
+    } else if (arg.startsWith("--dir=")) {
+      const value = arg.slice("--dir=".length);
+      if (!value) {
+        process.stderr.write("error: --dir requires a path value\n");
+        return 2;
+      }
+      dir = value;
+    }
+  }
   return runRailPatchAction(action, { dir });
 }
 

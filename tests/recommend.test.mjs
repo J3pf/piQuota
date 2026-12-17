@@ -526,3 +526,105 @@ test("JD4-I04: renderRecommendation renders resetsInSec <= 0 as 'resetting now' 
   assert.equal(lines[1].includes("resets in now"), false);
   assert.match(lines[2], /· resets in 2h 0m/);
 });
+
+test("recommendProvider: L4-1 disqualifies depleted spend caps, zero balances, empty credits, and note-only payloads", () => {
+  const report = {
+    providers: [
+      makeProvider({
+        family: "openrouter",
+        label: "OpenRouter $0 Funded Credits",
+        primaryWindowId: "credits",
+        spend: { amount: 0, cap: 0, currency: "USD" },
+        windows: [{ id: "credits", label: "Credits", usedPercent: null, remainingPercent: null, note: "$0.00 / $0.00" }],
+      }),
+      makeProvider({
+        family: "claude",
+        label: "Capped Spend Exhausted",
+        primaryWindowId: "spend",
+        spend: { amount: 25, cap: 25, currency: "USD" },
+        windows: [{ id: "spend", label: "Spend", usedPercent: null, remainingPercent: null, note: "$25 / $25" }],
+      }),
+      makeProvider({
+        family: "codex",
+        label: "Zero Numeric Balance",
+        primaryWindowId: "balance",
+        balance: 0,
+        windows: [{ id: "balance", label: "Balance", usedPercent: null, remainingPercent: null, note: "$0.00" }],
+      }),
+      makeProvider({
+        family: "antigravity",
+        label: "Zero Object Balance",
+        primaryWindowId: "balance",
+        balance: { remaining: 0, amount: 0, currency: "USD" },
+        windows: [{ id: "balance", label: "Balance", usedPercent: null, remainingPercent: null, note: "$0.00" }],
+      }),
+      makeProvider({
+        family: "copilot",
+        label: "Credits Window Without Balance Or Cap",
+        primaryWindowId: "credits",
+        windows: [{ id: "credits", label: "Credits", usedPercent: null, remainingPercent: null, note: "no cap" }],
+      }),
+      makeProvider({
+        family: "opencode-go",
+        label: "Note Only Without Spend Or Balance",
+        primaryWindowId: "info",
+        note: "connected",
+        windows: [{ id: "info", label: "Info", usedPercent: null, remainingPercent: null, note: "active" }],
+      }),
+    ],
+  };
+
+  const disqualified = recommendProvider(report);
+  assert.equal(disqualified.best, null);
+  assert.deepEqual(disqualified.ranked, []);
+
+  // Positive capped spend and positive balance remain eligible.
+  const activeReport = {
+    providers: [
+      makeProvider({
+        family: "openrouter",
+        label: "OpenRouter Positive Cap",
+        primaryWindowId: "credits",
+        spend: { amount: 2, cap: 10, currency: "USD" },
+        windows: [{ id: "credits", label: "Credits", usedPercent: null, remainingPercent: null, note: "$2 / $10" }],
+      }),
+      makeProvider({
+        family: "copilot",
+        label: "Positive Numeric Balance",
+        primaryWindowId: "balance",
+        balance: 12.5,
+        windows: [{ id: "balance", label: "Balance", usedPercent: null, remainingPercent: null }],
+      }),
+    ],
+  };
+  const active = recommendProvider(activeReport);
+  assert.equal(active.ranked.length, 2);
+  assert.equal(active.ranked[0].score, 50);
+  assert.equal(active.ranked[1].score, 50);
+});
+
+test("recommendProvider: L4-3 excludes non-LLM github-actions unless explicitly requested in options.families", () => {
+  const report = {
+    providers: [
+      makeProvider({
+        family: "github-actions",
+        label: "GitHub Actions",
+        primaryWindowId: "monthly",
+        windows: [{ id: "monthly", label: "Monthly", usedPercent: 1, remainingPercent: 99, resetsInSec: 86400 }],
+      }),
+      makeProvider({
+        family: "claude",
+        label: "Claude (Pi)",
+        windows: [{ id: "5h", label: "5h", usedPercent: 40, remainingPercent: 60, resetsInSec: 3600 }],
+      }),
+    ],
+  };
+
+  const defaultRec = recommendProvider(report);
+  assert.deepEqual(defaultRec.ranked.map((r) => r.family), ["claude"]);
+  assert.equal(defaultRec.best?.family, "claude");
+
+  const explicitRec = recommendProvider(report, { families: ["github-actions"] });
+  assert.deepEqual(explicitRec.ranked.map((r) => r.family), ["github-actions"]);
+  assert.equal(explicitRec.best?.family, "github-actions");
+});

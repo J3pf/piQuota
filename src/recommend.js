@@ -22,7 +22,6 @@ const NO_PROVIDERS_SUMMARY = "No healthy providers with remaining quota availabl
 const PAYG_BASE_SCORE = 50;
 const WEEKLY_LOW_THRESHOLD = 15;
 const WEEKLY_LOW_PENALTY = 25;
-const WEEKLY_EXHAUSTED_PENALTY = 40;
 const PACE_RESERVE_BONUS = 5;
 const PACE_DEFICIT_PENALTY = 10;
 const PACE_RUNS_OUT_PENALTY = 15;
@@ -103,19 +102,78 @@ function usedPercentOf(win) {
 }
 
 /**
- * True when a healthy provider carries pay-as-you-go / balance / note metadata
- * despite having no percentage-based remaining window.
+ * Evaluate `provider.spend` for active capacity vs explicit exhaustion.
+ *
+ * @param {unknown} rawSpend
+ * @returns {"active-capped" | "active-uncapped" | "depleted" | "none"}
+ */
+function classifySpend(rawSpend) {
+  if (!rawSpend || typeof rawSpend !== "object" || Array.isArray(rawSpend)) {
+    return "none";
+  }
+  const spend = /** @type {Record<string, unknown>} */ (rawSpend);
+  const cap = finiteNumber(spend.cap ?? spend.limitUsd);
+  const amount = finiteNumber(spend.amount ?? spend.usedUsd);
+  if (cap !== null) {
+    if (cap <= 0 || (amount !== null && amount >= cap)) {
+      return "depleted";
+    }
+    return "active-capped";
+  }
+  return "active-uncapped";
+}
+
+/**
+ * Evaluate `provider.balance` for positive remaining balance vs explicit depletion.
+ *
+ * @param {unknown} rawBalance
+ * @returns {"active" | "depleted" | "none"}
+ */
+function classifyBalance(rawBalance) {
+  if (rawBalance === undefined || rawBalance === null || rawBalance === false) {
+    return "none";
+  }
+  if (typeof rawBalance === "number") {
+    if (!Number.isFinite(rawBalance)) return "none";
+    return rawBalance > 0 ? "active" : "depleted";
+  }
+  if (typeof rawBalance === "object" && !Array.isArray(rawBalance)) {
+    const bal = /** @type {Record<string, unknown>} */ (rawBalance);
+    const remaining = finiteNumber(bal.remaining ?? bal.remainingUsd);
+    if (remaining !== null) {
+      return remaining > 0 ? "active" : "depleted";
+    }
+    const amount = finiteNumber(bal.amount ?? bal.totalUsd);
+    if (amount !== null) {
+      return amount > 0 ? "active" : "depleted";
+    }
+    return "none";
+  }
+  return "none";
+}
+
+/**
+ * True when a healthy provider carries active pay-as-you-go spend or positive
+ * balance metadata despite having no percentage-based remaining window.
+ *
+ * Explicitly disqualifies capped spend at/above cap (or `cap <= 0`), zero or
+ * negative balances, credit windows with no positive balance/remaining cap, and
+ * arbitrary note-only payloads.
  *
  * @param {import("./model.js").QuotaResult & { balance?: unknown }} provider
  * @param {import("./model.js").QuotaWindow | null} headline
  * @returns {boolean}
  */
 function hasPaygOrBalanceMetadata(provider, headline) {
-  if (provider.spend && typeof provider.spend === "object") return true;
-  if (provider.balance !== undefined && provider.balance !== null && provider.balance !== false) return true;
-  if (stringValue(provider.note) !== null) return true;
-  if (stringValue(headline?.note) !== null) return true;
-  return false;
+  const spendState = classifySpend(provider.spend);
+  const balanceState = classifyBalance(provider.balance);
+  if (spendState === "depleted" || balanceState === "depleted") {
+    return false;
+  }
+  if (headline?.id === "credits") {
+    return balanceState === "active" || spendState === "active-capped";
+  }
+  return spendState === "active-capped" || spendState === "active-uncapped" || balanceState === "active";
 }
 
 /**
@@ -148,7 +206,7 @@ function secondaryWindowDepletion(windows, headline) {
     return { penalty: 0, windowId: null, remainingPercent: null };
   }
   return {
-    penalty: worstRemaining <= 0 ? WEEKLY_EXHAUSTED_PENALTY : WEEKLY_LOW_PENALTY,
+    penalty: WEEKLY_LOW_PENALTY,
     windowId: worstId,
     remainingPercent: worstRemaining,
   };
@@ -221,9 +279,7 @@ function buildReason(info) {
 
   if (info.depletion.penalty > 0) {
     const winTag = info.depletion.windowId ? redact(info.depletion.windowId) : "weekly";
-    if (info.depletion.remainingPercent !== null && info.depletion.remainingPercent <= 0) {
-      parts.push(`${winTag} depleted`);
-    } else if (info.depletion.remainingPercent !== null) {
+    if (info.depletion.remainingPercent !== null) {
       parts.push(`${winTag} low (${Math.round(info.depletion.remainingPercent)}%)`);
     } else {
       parts.push(`${winTag} low`);
@@ -269,7 +325,10 @@ export function recommendProvider(report, options = {}) {
     if (provider.ok !== true) continue;
 
     const rawFamily = stringValue(provider.family) ?? "unknown";
-    if (familyFilter && familyFilter.size > 0 && !familyFilter.has(rawFamily.toLowerCase())) {
+    const normalizedFamily = rawFamily.toLowerCase();
+    if (familyFilter && familyFilter.size > 0) {
+      if (!familyFilter.has(normalizedFamily)) continue;
+    } else if (normalizedFamily === "github-actions") {
       continue;
     }
 
@@ -345,7 +404,7 @@ export function recommendProvider(report, options = {}) {
     const safePaceStatus = paceStatus ? redact(paceStatus) : null;
     const reason = buildReason({
       remainingPercent: roundedRemaining,
-      hasBalanceOnly: provider.balance != null && !provider.spend,
+      hasBalanceOnly: classifyBalance(provider.balance) === "active" && classifySpend(provider.spend) === "none",
       paceStatus: safePaceStatus,
       lastsUntilReset,
       recentBurn,

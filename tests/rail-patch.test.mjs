@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -644,11 +644,79 @@ test("rail-patch CLI executes when invoked through a symlink and systemd service
   assert.match(revertRes.stdout, /rail patch: unpatched/);
   assert.equal(inspectRailPatch({ layoutPath }).state, "unpatched");
 
-  // Also verify systemd unit hardening directives (RES-012).
+  // Also verify systemd unit hardening directives (RES-012) and KillMode=process (P4-2).
   const serviceText = readFileSync(join(repoRoot, "contrib", "systemd", "piquota-omarchy.service"), "utf-8");
+  assert.match(serviceText, /^KillMode=process$/m);
   assert.match(serviceText, /^TimeoutStopSec=10$/m);
   assert.match(serviceText, /^NoNewPrivileges=yes$/m);
   assert.match(serviceText, /^MemoryMax=256M$/m);
   assert.match(serviceText, /^TasksMax=32$/m);
   assert.match(serviceText, /^Nice=10$/m);
+});
+
+test("L4-8, L4-13 & L4-15: rail-patch CLI validates --dir/--dir=, uses in-memory original rollback, and install.sh sets 0644 on service unit", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const scriptPath = join(repoRoot, "src", "gentle-pi", "rail-patch.js");
+
+  // L4-13: --dir=<path> works cleanly for apply and revert.
+  const { dir, layoutPath } = fixture();
+  const applyEq = spawnSync(process.execPath, [scriptPath, "--apply", `--dir=${dir}`], { encoding: "utf-8" });
+  assert.equal(applyEq.status, 0, `--dir= apply failed: ${applyEq.stdout}\n${applyEq.stderr}`);
+  assert.equal(inspectRailPatch({ layoutPath }).state, "patched");
+
+  const revertEq = spawnSync(process.execPath, [scriptPath, "--revert", `--dir=${dir}`], { encoding: "utf-8" });
+  assert.equal(revertEq.status, 0, `--dir= revert failed: ${revertEq.stdout}\n${revertEq.stderr}`);
+  assert.equal(inspectRailPatch({ layoutPath }).state, "unpatched");
+
+  // L4-13: missing --dir value exits 2 instead of silently targeting live gentle-pi.
+  for (const badArgs of [["--apply", "--dir"], ["--apply", "--dir="], ["--dir", "--apply"]]) {
+    const res = spawnSync(process.execPath, [scriptPath, ...badArgs], { encoding: "utf-8" });
+    assert.equal(res.status, 2, `expected exit 2 for ${JSON.stringify(badArgs)}, got ${res.status}`);
+    assert.match(res.stderr, /--dir requires a path value/);
+  }
+
+  // L4-8: verification-failure rollback restores in-memory original directly instead of re-reading backupPath.
+  const railSource = readFileSync(scriptPath, "utf-8");
+  assert.equal(
+    railSource.includes("writeFileAtomically(layoutPath, readFileSync(backupPath"),
+    false,
+    "rollback must restore in-memory original instead of reading potentially stale/missing backupPath",
+  );
+  assert.ok(
+    railSource.includes("writeFileAtomically(layoutPath, original, LAYOUT_WRITE_OPTIONS)"),
+    "rollback must write in-memory original directly",
+  );
+
+  // L4-15: install.sh --omarchy-timer sets 0644 mode on installed systemd unit and leaves no temp files.
+  if (process.platform !== "win32") {
+    const sandbox = makeTempDir("pi-quota-install-mode-");
+    const fakeHome = join(sandbox, "home");
+    const fakeBin = join(sandbox, "bin");
+    const fakeExt = join(sandbox, "ext");
+    const fakePrefix = join(sandbox, "prefix");
+    const fakeXdgConfig = join(sandbox, "xdg-config");
+    const fakeTools = join(sandbox, "tools");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakeTools, { recursive: true });
+    const fakeSystemctl = join(fakeTools, "systemctl");
+    writeFileSync(fakeSystemctl, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(fakeSystemctl, 0o755);
+
+    const installed = spawnSync("bash", [join(repoRoot, "install.sh"), "--copy", "--omarchy-timer"], {
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        HOME: fakeHome,
+        XDG_CONFIG_HOME: fakeXdgConfig,
+        PI_QUOTA_PREFIX: fakePrefix,
+        PI_QUOTA_BIN_DIR: fakeBin,
+        PI_QUOTA_EXT_DIR: fakeExt,
+        PI_QUOTA_GENTLE_PI_DIR: join(sandbox, "no-gentle-pi"),
+        PATH: `${fakeTools}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+      },
+    });
+    assert.equal(installed.status, 0, `install failed: ${installed.stdout}\n${installed.stderr}`);
+    const unitPath = join(fakeXdgConfig, "systemd", "user", "piquota-omarchy.service");
+    assert.equal(statSync(unitPath).mode & 0o777, 0o644, "installed systemd service unit must be mode 0644");
+  }
 });

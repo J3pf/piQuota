@@ -1471,3 +1471,66 @@ test("syncOmarchyAssets sets 0700 state dir, 0600 stamp, atomic additive wx SVG 
   }
 });
 
+test("L4-5 & P4-3: resolveOmarchyDir honors env.HOME, syncOmarchyAssets honors XDG_CONFIG_HOME, and prune: false skips SVG sync", () => {
+  const root = tempDir();
+  try {
+    const customHome = join(root, "custom-home");
+    const customConfig = join(root, "custom-config");
+    const assetsDir = join(root, "bundled-assets");
+    const pluginDir = join(customConfig, "omarchy", "plugins", "omarchy.agents");
+
+    mkdirSync(assetsDir, { recursive: true });
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(assetsDir, "claude.svg"), "<svg>v1</svg>");
+    writeFileSync(join(pluginDir, "manifest.json"), JSON.stringify({ id: "omarchy.agents", name: "Agents" }));
+
+    assert.equal(
+      resolveOmarchyDir({ env: { HOME: customHome } }),
+      join(customHome, ".local", "state", "omarchy", "agents", "usage"),
+      "resolveOmarchyDir must fall back to env.HOME instead of host homedir()",
+    );
+
+    const copied = syncOmarchyAssets({
+      env: { HOME: customHome, XDG_CONFIG_HOME: customConfig },
+      assetsDir,
+    });
+    assert.ok(copied.includes(join(pluginDir, "assets", "pi-claude.svg")));
+    assert.equal(existsSync(join(pluginDir, "assets", "claude.svg")), true);
+
+    // Explicit options.home still takes precedence over ambient process.env.XDG_CONFIG_HOME.
+    const prevXdgConfig = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(root, "ambient-config");
+    try {
+      const homePlugins = join(customHome, ".config", "omarchy", "plugins", "omarchy.agents");
+      mkdirSync(homePlugins, { recursive: true });
+      writeFileSync(join(homePlugins, "manifest.json"), JSON.stringify({ id: "omarchy.agents", name: "Agents" }));
+      const homeCopied = syncOmarchyAssets({ home: customHome, assetsDir });
+      assert.ok(homeCopied.includes(join(homePlugins, "assets", "pi-claude.svg")));
+    } finally {
+      if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdgConfig;
+    }
+
+    // publishRecords with prune: false skips syncOmarchyAssets on incremental single-family turns.
+    const incHome = join(root, "inc-home");
+    const incPlugin = join(incHome, ".config", "omarchy", "plugins", "omarchy.agents");
+    mkdirSync(incPlugin, { recursive: true });
+    writeFileSync(join(incPlugin, "manifest.json"), JSON.stringify({ id: "omarchy.agents", name: "Agents" }));
+    const records = buildRecords(/** @type {any} */ ({ providers: [provider()] }), { now: NOW });
+    publishRecords(records, { home: incHome, env: {}, prune: false });
+    assert.equal(
+      existsSync(join(incPlugin, "assets")),
+      false,
+      "incremental prune: false publish must skip syncOmarchyAssets",
+    );
+    publishRecords(records, { home: incHome, env: {}, prune: true });
+    assert.equal(
+      existsSync(join(incPlugin, "assets", "pi-claude.svg")),
+      true,
+      "full publish (prune: true) must sync provider SVGs",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

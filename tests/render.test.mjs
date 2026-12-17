@@ -971,3 +971,57 @@ test("visibleLength and renderPanel iterate code points without splitting surrog
   }
 });
 
+test("L4-10 & L4-11: renderWindow/renderCompact guard non-finite resetsInSec and renderBoxWidget clamps narrow terminals", () => {
+  const plainPaint = (_key, text) => text;
+  const providerWithUndefinedReset = providerFixture({
+    family: "claude",
+    label: "Claude (Pi)",
+    windows: [
+      {
+        id: "5h",
+        label: "5h window",
+        usedPercent: 20,
+        remainingPercent: 80,
+        resetsAt: null,
+        resetsInSec: undefined,
+        note: null,
+      },
+    ],
+  });
+  const providerWithNaNReset = providerFixture({
+    family: "codex",
+    label: "Codex (Pi)",
+    windows: [
+      {
+        id: "5h",
+        label: "5h window",
+        usedPercent: 30,
+        remainingPercent: 70,
+        resetsAt: null,
+        resetsInSec: Number.NaN,
+        note: null,
+      },
+    ],
+  });
+
+  const detailText = [
+    ...renderProviderLines(providerWithUndefinedReset, plainPaint, 80),
+    ...renderProviderLines(providerWithNaNReset, plainPaint, 80),
+  ].join("\n");
+  assert.equal(detailText.includes("unknown"), false, `renderWindow must omit non-finite resetsInSec: ${detailText}`);
+
+  const compactText = renderCompact([providerWithUndefinedReset, providerWithNaNReset], plainPaint).join("\n");
+  assert.equal(compactText.includes("unknown"), false, `renderCompact must omit non-finite resetsInSec: ${compactText}`);
+
+  for (const width of [22, 10, 6, 4]) {
+    const narrowBox = renderBoxWidget([providerFixture({ family: "claude", label: "Claude (Pi)" })], plainPaint, width);
+    assert.ok(narrowBox.length >= 3);
+    for (const row of narrowBox) {
+      assert.ok(
+        visibleLength(row) <= width,
+        `narrow box row exceeded totalWidth=${width} (got ${visibleLength(row)}): ${JSON.stringify(row)}`,
+      );
+    }
+  }
+});
+

@@ -7,7 +7,7 @@
  */
 
 import { redact } from "../http.js";
-import { humanDuration, humanReset } from "../model.js";
+import { humanDuration, humanReset, isAuxiliaryWindow } from "../model.js";
 import { errorCaption, errorGlyph, errorKind } from "../providers/error-kind.js";
 import { headlineWindow } from "./panel.js";
 import { bar, FAMILY_SHORT } from "./theme.js";
@@ -90,13 +90,28 @@ export function renderWaybarJson(providers, meta = {}) {
     } else {
       healthyCount += 1;
       if (isStale) staleCount += 1;
-      if (headlineUsed === null) {
+      const windows = Array.isArray(provider.windows) ? provider.windows : [];
+      let worstNonAuxUsed = /** @type {number | null} */ (null);
+      for (const win of windows) {
+        if (!win || typeof win !== "object" || isAuxiliaryWindow(win)) continue;
+        const wUsed = usedPercentOf(win);
+        if (wUsed === null) continue;
+        if (worstNonAuxUsed === null || wUsed > worstNonAuxUsed) {
+          worstNonAuxUsed = wUsed;
+        }
+      }
+      const effectiveMaxUsed = worstNonAuxUsed ?? headlineUsed;
+      if (effectiveMaxUsed !== null && (maxUsed === null || effectiveMaxUsed > maxUsed)) {
+        maxUsed = effectiveMaxUsed;
+      }
+      const displayUsed =
+        worstNonAuxUsed !== null && worstNonAuxUsed >= 90 && (headlineUsed === null || worstNonAuxUsed > headlineUsed)
+          ? worstNonAuxUsed
+          : headlineUsed;
+      if (displayUsed === null) {
         textParts.push(`${short} ?`);
       } else {
-        if (maxUsed === null || headlineUsed > maxUsed) {
-          maxUsed = headlineUsed;
-        }
-        textParts.push(`${short} ${Math.round(headlineUsed)}%${isStale ? "~" : ""}`);
+        textParts.push(`${short} ${Math.round(displayUsed)}%${isStale ? "~" : ""}`);
       }
     }
 

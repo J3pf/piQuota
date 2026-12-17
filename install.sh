@@ -386,6 +386,7 @@ if [[ "$OMARCHY_TIMER" == "true" ]]; then
     # metacharacters (|, &, \) stay safe.
     NODE_BIN_DIR="$(dirname -- "$(command -v node)")"
     SERVICE_TMP="$(mktemp "$UNIT_DIR/piquota-omarchy.service.XXXXXX")"
+    trap 'rm -f "$SERVICE_TMP"' EXIT
     while IFS= read -r line || [[ -n "$line" ]]; do
       if [[ "$line" == Environment=\"PATH=*\" ]]; then
         BASE_UNIT_PATH="${line#Environment=\"PATH=}"
@@ -412,7 +413,9 @@ if [[ "$OMARCHY_TIMER" == "true" ]]; then
         printf '%s\n' "$line"
       fi
     done < "$HERE/contrib/systemd/piquota-omarchy.service" > "$SERVICE_TMP"
+    chmod 644 "$SERVICE_TMP"
     mv -f "$SERVICE_TMP" "$UNIT_DIR/piquota-omarchy.service"
+    trap - EXIT
     cp "$HERE/contrib/systemd/piquota-omarchy.timer" "$UNIT_DIR/piquota-omarchy.timer"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     if systemctl --user enable --now piquota-omarchy.timer >/dev/null 2>&1; then

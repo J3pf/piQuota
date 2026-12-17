@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -871,6 +871,87 @@ test("mcp: get_quota({ force: true }) preserves bypassBackoff: false and warm-ca
     });
     assert.equal(diag?.result?.isError, false);
     assert.equal(diag?.result?.structuredContent?.openCode?.cookie?.detail, "browser lookup disabled");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mcp: P4-1 avoids eager heavy static imports and L4-2 forwards fetchFn, capped timeoutMs, and noCache to check_incidents", async () => {
+  const serverSource = readFileSync(fileURLToPath(new URL("../src/mcp/server.js", import.meta.url)), "utf-8");
+  assert.doesNotMatch(serverSource, /^\s*import\s+.*from\s+["']\.\.\/engine\.js["']/m);
+  assert.doesNotMatch(serverSource, /^\s*import\s+.*from\s+["']\.\.\/cli\/explain\.js["']/m);
+  assert.doesNotMatch(serverSource, /^\s*import\s+.*from\s+["']\.\.\/providers\/incidents\.js["']/m);
+
+  const root = mkdtempSync(join(tmpdir(), "pi-quota-mcp-l4-2-"));
+  const home = join(root, "home");
+  const nowMs = Date.parse("2026-12-16T22:00:00.000Z");
+  try {
+    let fetchCount = 0;
+    const fetchFn = async (url) => {
+      fetchCount += 1;
+      if (String(url).includes("status.anthropic.com")) {
+        return new Response(
+          JSON.stringify({ status: { indicator: "minor", description: `Probe #${fetchCount}` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    // With noCache: true, repeated check_incidents calls must bypass incidents.json cache and invoke fetchFn each time.
+    const noCacheHandler = createMcpHandler({
+      home,
+      env: {},
+      nowFn: () => nowMs,
+      fetchFn,
+      timeoutMs: 12_000,
+      noCache: true,
+    });
+
+    const first = await noCacheHandler({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "check_incidents", arguments: { families: ["claude"] } },
+    });
+    const second = await noCacheHandler({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "check_incidents", arguments: { families: ["claude"] } },
+    });
+    assert.equal(first?.result?.isError, false);
+    assert.equal(second?.result?.isError, false);
+    assert.equal(fetchCount, 2, "noCache: true must forward useCache: false to checkIncidentsForFamilies");
+    assert.equal(first?.result?.structuredContent?.incidents?.claude?.description, "Probe #1");
+    assert.equal(second?.result?.structuredContent?.incidents?.claude?.description, "Probe #2");
+
+    // Verify timeoutMs is forwarded (a very short timeout aborts a hanging fetch cleanly instead of hanging).
+    let aborted = false;
+    const hangingFetch = async (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      });
+    const shortTimeoutHandler = createMcpHandler({
+      home,
+      env: {},
+      nowFn: () => nowMs,
+      fetchFn: hangingFetch,
+      timeoutMs: 30,
+      noCache: true,
+    });
+    const timedOut = await shortTimeoutHandler({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "check_incidents", arguments: { families: ["claude"] } },
+    });
+    assert.equal(timedOut?.result?.isError, false);
+    assert.equal(aborted, true, "timeoutMs must be forwarded to checkIncidentsForFamilies");
+    assert.equal(timedOut?.result?.structuredContent?.incidents?.claude, null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

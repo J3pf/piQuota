@@ -36,7 +36,9 @@ export function resolveOmarchyDir(options = {}) {
   const explicitXdg = options.env && options.env !== process.env ? options.env.XDG_STATE_HOME : undefined;
   const state =
     explicitXdg ||
-    (options.home ? join(options.home, ".local", "state") : env.XDG_STATE_HOME || join(homedir(), ".local", "state"));
+    (options.home
+      ? join(options.home, ".local", "state")
+      : env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state"));
   return join(state, "omarchy", "agents", "usage");
 }
 
@@ -353,17 +355,13 @@ function isAssetSyncStampFresh(
   for (const target of stamp.targets) {
     if (
       !target ||
-      typeof target.manifestPath !== "string" ||
       typeof target.assetsDir !== "string" ||
-      typeof target.manifestMtimeMs !== "number" ||
       typeof target.assetsMtimeMs !== "number" ||
       !Array.isArray(target.expectedFiles)
     ) {
       return false;
     }
     try {
-      const manifestStat = statSync(target.manifestPath);
-      if (manifestStat.mtimeMs !== target.manifestMtimeMs) return false;
       const assetsStat = statSync(target.assetsDir);
       if (assetsStat.mtimeMs !== target.assetsMtimeMs) return false;
       const existing = new Set(readdirSync(target.assetsDir));
@@ -390,7 +388,11 @@ function isAssetSyncStampFresh(
 export function syncOmarchyAssets(options = {}) {
   const env = options.env ?? process.env;
   const home = options.home ?? (env.HOME || homedir());
-  const pluginsDir = join(home, ".config", "omarchy", "plugins");
+  const explicitXdgConfig = options.env && options.env !== process.env ? options.env.XDG_CONFIG_HOME : undefined;
+  const configBase =
+    explicitXdgConfig ||
+    (options.home ? join(options.home, ".config") : env.XDG_CONFIG_HOME || join(home, ".config"));
+  const pluginsDir = join(configBase, "omarchy", "plugins");
   let pluginsDirStat;
   try {
     pluginsDirStat = statSync(pluginsDir);
@@ -470,12 +472,9 @@ export function syncOmarchyAssets(options = {}) {
       }
 
       if (!pluginHadError) {
-        const manifestStat = statSync(manifestPath);
         const assetsStat = statSync(targetAssetsDir);
         targets.push({
           pluginDir,
-          manifestPath,
-          manifestMtimeMs: manifestStat.mtimeMs,
           assetsDir: targetAssetsDir,
           assetsMtimeMs: assetsStat.mtimeMs,
           expectedFiles,
@@ -489,8 +488,6 @@ export function syncOmarchyAssets(options = {}) {
   if (!hadError) {
     try {
       const finalPluginsStat = statSync(pluginsDir);
-      const finalBundledSvgSignature = computeBundledSvgSignature(assetsSrc);
-      const finalManifestsSignature = computePluginManifestsSignature(pluginsDir);
       writeFileAtomically(
         stampPath,
         JSON.stringify({
@@ -499,8 +496,8 @@ export function syncOmarchyAssets(options = {}) {
           pluginsDirMtimeMs: finalPluginsStat.mtimeMs,
           bundledDir: assetsSrc,
           bundledDirMtimeMs: assetsSrcStat.mtimeMs,
-          bundledSvgSignature: finalBundledSvgSignature,
-          manifestsSignature: finalManifestsSignature,
+          bundledSvgSignature,
+          manifestsSignature,
           bundledHash,
           targets,
         }),
@@ -576,7 +573,7 @@ export function publishRecords(records, options = {}) {
   }
 
   const redirectedWithoutHome = Boolean((options.dir || env.PI_QUOTA_OMARCHY_DIR) && !options.home);
-  if (!redirectedWithoutHome) {
+  if (options.prune !== false && !redirectedWithoutHome) {
     syncOmarchyAssets(options);
   }
 
