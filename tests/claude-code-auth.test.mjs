@@ -664,3 +664,60 @@ test("large ~/.claude.json fast-path ignores nested prompt history and handles t
   assert.equal(loaded.ok, true);
   assert.equal(loaded.credential.email, "wsl-sibling@example.com");
 });
+
+test("L2-1, L2-4, L2-9 & P2-4: Keychain storeFound/timeout, multi-dir lock inspection, and deferred profile read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-claude-l2-"));
+
+  // L2-1: storeFound distinguishes missing Keychain item (false) from corrupt/incomplete item (true).
+  const missingKc = loadClaudeCodeCredential({ home: dir, env: {}, platform: "darwin", keychainReader: () => null });
+  assert.equal(missingKc.ok, false);
+  assert.equal(missingKc.storeFound, false);
+
+  for (const reader of [() => "{broken", () => "{}", () => keychainBlob({ accessToken: "" })]) {
+    const corruptKc = loadClaudeCodeCredential({ home: dir, env: {}, platform: "darwin", keychainReader: reader });
+    assert.equal(corruptKc.ok, false);
+    assert.equal(corruptKc.storeFound, true);
+  }
+
+  // L2-4: Keychain timeout surfaces transient timeout error (storeFound: true) and normalizes invalid timeoutMs.
+  let seenTimeout = null;
+  const timedOutKc = await readClaudeCodeKeychainAsync({
+    timeoutMs: 0,
+    runCommandAsync: async (_cmd, _args, opts) => {
+      seenTimeout = opts?.timeoutMs ?? null;
+      return { status: null, stdout: "", stderr: "", error: "ETIMEDOUT", timedOut: true };
+    },
+  });
+  assert.equal(seenTimeout, 10_000, "non-positive timeoutMs must fall back to 10000ms default");
+  assert.equal(timedOutKc.ok, false);
+  assert.equal(timedOutKc.storeFound, true);
+  assert.match(timedOutKc.error, /macOS Keychain lookup timed out after 10000ms/);
+
+  // L2-9: describeClaudeCodeSource checks ALL unique parent dirs of paths for .oauth_refresh.lock.
+  const dirA = join(dir, "storeA", ".claude");
+  const dirB = join(dir, "storeB", ".claude");
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+  const credA = join(dirA, ".credentials.json");
+  const credB = join(dirB, ".credentials.json");
+  writeFileSync(credA, JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-expired-a", expiresAt: FIXED_NOW - 60_000 } }));
+  writeFileSync(credB, JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-fresh-b", expiresAt: FIXED_NOW + 3_600_000 } }));
+  const lockInB = join(dirB, OAUTH_REFRESH_LOCK_NAME);
+  mkdirSync(lockInB);
+  const tenMinAgo = (FIXED_NOW - 600_000) / 1000;
+  utimesSync(lockInB, tenMinAgo, tenMinAgo);
+
+  const described = describeClaudeCodeSource({ paths: [credA, credB], env: {}, platform: "linux", now: FIXED_NOW });
+  assert.equal(described.ok, true);
+  assert.equal(described.path, credB);
+  assert.equal(described.hasStaleLock, true, "stale lock in paths[1] parent dir must be detected");
+  assert.ok((described.lockAgeSec ?? 0) >= 599);
+
+  // P2-4: deferred profile read uses winner's profile (storeB) without relying on discarded expired storeA.
+  writeFileSync(join(dir, "storeA", ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "expired-a@example.com" } }));
+  writeFileSync(join(dir, "storeB", ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "winner-b@example.com" } }));
+  const winner = loadClaudeCodeCredential({ paths: [credA, credB], home: join(dir, "empty-home"), env: {}, platform: "linux", now: FIXED_NOW });
+  assert.equal(winner.ok, true);
+  assert.equal(winner.credential.access, "sk-ant-fresh-b");
+  assert.equal(winner.credential.email, "winner-b@example.com");
+});

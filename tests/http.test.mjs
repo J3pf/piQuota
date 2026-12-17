@@ -122,3 +122,23 @@ test("redact email regex is linear-time on pathological non-email input and reda
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 500, `redact() took ${elapsed}ms on large inputs (possible catastrophic backtracking)`);
 });
+
+test("P2-5: requestJson slices non-JSON 200 OK body before redact without leaking boundary secrets", async () => {
+  const secret = "sk-ant-oat01-BOUNDARYSECRETVALUE12345";
+  const prefix = "x".repeat(16 * 1024 - 10);
+  // Nearly 2 MB non-JSON HTML/text payload with a secret straddling 16 KB.
+  const hugeNonJson = `${prefix} ${secret} ${"y".repeat(1_500_000)}`;
+
+  const start = Date.now();
+  const res = await requestJson("https://example.invalid/huge-html", {
+    fetchFn: async () => new Response(hugeNonJson, { status: 200 }),
+  });
+  const elapsed = Date.now() - start;
+
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 200);
+  assert.equal(res.error, "response was not valid JSON");
+  assert.ok((res.text ?? "").length <= 16 * 1024);
+  assert.equal((res.text ?? "").includes("BOUNDARYSECRETVALUE12345"), false);
+  assert.ok(elapsed < 500, `expected fast pre-sliced redact on 1.5MB non-JSON body, took ${elapsed}ms`);
+});

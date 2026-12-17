@@ -56,6 +56,20 @@ function untrackActiveChild(pid) {
  */
 
 /**
+ * Normalize `timeoutMs` so `undefined`, `NaN`, or non-positive values fall back
+ * to `DEFAULT_TIMEOUT_MS` instead of silently disabling the watchdog.
+ *
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizeTimeoutMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(1, Math.floor(value)), MAX_TIMER_MS);
+}
+
+/**
  * Synchronous command runner retained for sync callers (such as the macOS
  * Keychain lookup).
  *
@@ -70,7 +84,7 @@ export function runCommand(command, args = [], options = {}) {
     stdio: ["ignore", "pipe", "pipe"],
     shell: false,
     maxBuffer: MAX_BUFFER_BYTES,
-    timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    timeout: normalizeTimeoutMs(options.timeoutMs),
     env: options.env ?? process.env,
     windowsHide: true,
   });
@@ -104,7 +118,7 @@ export function runCommand(command, args = [], options = {}) {
  * @returns {Promise<CommandResult>}
  */
 export function runCommandAsync(command, args = [], options = {}) {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
   const maxBuffer = options.maxBuffer ?? MAX_BUFFER_BYTES;
   const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const isPosix = process.platform !== "win32";
@@ -207,6 +221,10 @@ export function runCommandAsync(command, args = [], options = {}) {
     const terminateChild = () => {
       if (terminating) return;
       terminating = true;
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
       killTree("SIGTERM");
       killTimer = setTimeout(() => {
         killTimer = null;
@@ -232,13 +250,12 @@ export function runCommandAsync(command, args = [], options = {}) {
       killTimer.unref?.();
     };
 
-    if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
-        timeoutTimer = null;
-        timedOut = true;
-        terminateChild();
-      }, Math.min(Math.max(1, Math.floor(timeoutMs)), MAX_TIMER_MS));
-    }
+    timeoutTimer = setTimeout(() => {
+      timeoutTimer = null;
+      if (settled || terminating) return;
+      timedOut = true;
+      terminateChild();
+    }, timeoutMs);
 
     /**
      * @param {"stdout" | "stderr"} streamName

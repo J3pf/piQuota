@@ -3,7 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,7 @@ import {
   resolveAuthPaths,
 } from "../src/auth/pi-auth.js";
 import { extractChatGptAccountId, extractChatGptPlanType, extractEmail, decodeJwtPayload } from "../src/auth/jwt.js";
+import { clearAgyBinaryCache, resolveAgyBinary } from "../src/auth/agy-auth.js";
 import { makeFakeJwt } from "./helpers.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/fake-auth.json", import.meta.url));
@@ -270,6 +271,53 @@ test("expiresInMinutes never returns 0 across (-30s, +30s) and normalizeCredenti
   assert.equal(agy?.refresh, "1//KEEP");
   const copilot = normalizeCredential("github-copilot", { type: "oauth", access: "tid=1", refresh: "ghu_KEEP" }, "/tmp/auth.json");
   assert.equal(copilot?.refresh, "ghu_KEEP");
+});
+
+test("L2-5 & P2-3: Copilot/Antigravity dedup uses refresh token + family alias, and resolveAgyBinary memoizes with cache clear", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-l25-"));
+  try {
+    const storeA = join(dir, "linux.json");
+    const storeB = join(dir, "wsl.json");
+    const NOW = 1_800_000_000_000;
+
+    writeFileSync(
+      storeA,
+      JSON.stringify({
+        "github-copilot": { type: "oauth", access: "tid=old_access", refresh: "ghu_SHARED_REFRESH", expires: NOW - 60_000 },
+        antigravity: { type: "oauth", access: "ya29.old_access", refresh: "1//SHARED_AGY_REFRESH", expires: NOW - 60_000 },
+      }),
+    );
+    writeFileSync(
+      storeB,
+      JSON.stringify({
+        copilot: { type: "oauth", access: "tid=new_access", refresh: "ghu_SHARED_REFRESH", expires: NOW + 3_600_000 },
+        antigravity: { type: "oauth", access: "ya29.new_access", refresh: "1//SHARED_AGY_REFRESH", expires: NOW + 3_600_000 },
+      }),
+    );
+
+    const loaded = loadPiCredentials({ paths: [storeA, storeB], now: NOW });
+    const copilots = loaded.credentials.filter((c) => c.family === "copilot");
+    const agys = loaded.credentials.filter((c) => c.family === "antigravity");
+    assert.equal(copilots.length, 1, "github-copilot and copilot aliases with same refresh token must deduplicate");
+    assert.equal(copilots[0].access, "tid=new_access");
+    assert.equal(agys.length, 1, "antigravity entries with same refresh token and rotated access must deduplicate");
+    assert.equal(agys[0].access, "ya29.new_access");
+
+    // P2-3: resolveAgyBinary caches misses/hits by (PATH, home, platform) and clearAgyBinaryCache invalidates.
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const opts = { env: { PATH: binDir }, home: dir, platform: "linux" };
+    assert.equal(resolveAgyBinary(opts), null);
+    const agyPath = join(binDir, "agy");
+    writeFileSync(agyPath, "#!/bin/sh\nexit 0\n");
+    chmodSync(agyPath, 0o755);
+    assert.equal(resolveAgyBinary(opts), null, "memoized miss should hold within TTL");
+    clearAgyBinaryCache();
+    assert.equal(resolveAgyBinary(opts), agyPath, "after clearAgyBinaryCache, newly installed agy is found");
+  } finally {
+    clearAgyBinaryCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /**

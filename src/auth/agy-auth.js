@@ -23,6 +23,18 @@ export const AGY_SOURCE_ENV = "PI_QUOTA_ANTIGRAVITY_SOURCE";
 
 const HOME_BIN_DIRS = [".local/bin", "bin", ".gemini/bin"];
 const SYSTEM_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+const AGY_BINARY_CACHE_TTL_MS = 30_000;
+const AGY_BINARY_CACHE_MAX_ENTRIES = 64;
+
+/** @type {Map<string, { value: string | null, expiresAt: number }>} */
+const agyBinaryCache = new Map();
+
+/**
+ * Clear the in-process `resolveAgyBinary()` memoization cache.
+ */
+export function clearAgyBinaryCache() {
+  agyBinaryCache.clear();
+}
 
 /**
  * @param {unknown} value
@@ -77,29 +89,47 @@ export function resolveAgyBinary(options = {}) {
   // spawn failure instead of silently falling back to another install.
   if (explicit) return explicit;
 
-  /** @type {Set<string>} */
-  const dirs = new Set();
-  for (const dir of String(env.PATH ?? "").split(delimiter)) {
-    if (dir) dirs.add(dir);
-  }
   const home = options.home ?? homedir();
-  for (const relative of HOME_BIN_DIRS) dirs.add(join(home, relative));
   // With a substituted `home` (tests, sandboxes), skip host system directories
   // unless `systemDirs` is passed explicitly so a developer's `/usr/bin/agy`
   // never leaks into hermetic tests.
   const systemDirs =
     options.systemDirs ??
     (options.home && options.home !== homedir() ? [] : SYSTEM_BIN_DIRS);
+  const pathEnv = String(env.PATH ?? "");
+  const cacheKey = `${platform}\u0000${home}\u0000${pathEnv}\u0000${systemDirs.join("\u0001")}`;
+  const now = Date.now();
+  const cached = agyBinaryCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+
+  /** @type {Set<string>} */
+  const dirs = new Set();
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir) dirs.add(dir);
+  }
+  for (const relative of HOME_BIN_DIRS) dirs.add(join(home, relative));
   for (const dir of systemDirs) dirs.add(dir);
 
+  let found = null;
   const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
   for (const dir of dirs) {
     for (const name of names) {
       const candidate = join(dir, name);
-      if (isExecutableFile(candidate, platform)) return candidate;
+      if (isExecutableFile(candidate, platform)) {
+        found = candidate;
+        break;
+      }
     }
+    if (found) break;
   }
-  return null;
+
+  if (agyBinaryCache.size >= AGY_BINARY_CACHE_MAX_ENTRIES) {
+    agyBinaryCache.clear();
+  }
+  agyBinaryCache.set(cacheKey, { value: found, expiresAt: now + AGY_BINARY_CACHE_TTL_MS });
+  return found;
 }
 
 /**

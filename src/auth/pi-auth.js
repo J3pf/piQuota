@@ -102,7 +102,6 @@ export function discoverWindowsAuthPaths(options = {}) {
   const platform = options.platform ?? process.platform;
   const usersRoot = options.usersRoot ?? WINDOWS_USERS_ROOT;
   if (platform === "win32") return [];
-  if (!existsSync(usersRoot)) return [];
 
   /** @type {string[]} */
   const found = [];
@@ -141,28 +140,34 @@ export function resolveAuthPaths(options = {}) {
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
   const explicit = explicitAuthPaths(env);
-  if (explicit.length > 0) return dedupePaths(explicit);
+  if (explicit.length > 0) return dedupePaths(explicit, { keepMissing: true });
 
   const candidates = [
     join(home, ".pi", "agent", "auth.json"),
     ...discoverWindowsAuthPaths({ platform: options.platform, usersRoot: options.usersRoot }),
   ];
-  return dedupePaths(candidates.filter((path) => existsSync(path)));
+  return dedupePaths(candidates);
 }
 
 /**
  * @param {string[]} paths
+ * @param {{ keepMissing?: boolean }} [options]
  * @returns {string[]}
  */
-function dedupePaths(paths) {
+function dedupePaths(paths, options = {}) {
+  const keepMissing = options.keepMissing === true;
   const seen = new Set();
   const out = [];
   for (const path of paths) {
     let key = path;
     try {
       key = realpathSync(path);
-    } catch {
-      // Keep the unresolved path when realpath fails; existsSync already ran.
+    } catch (error) {
+      const code = /** @type {{ code?: string }} */ (error)?.code;
+      if (!keepMissing && (code === "ENOENT" || code === "ENOTDIR")) {
+        continue;
+      }
+      // Keep the unresolved path for explicit overrides or non-ENOENT errors (e.g. EACCES).
     }
     if (seen.has(key)) continue;
     seen.add(key);
@@ -231,8 +236,14 @@ export function normalizeCredential(provider, raw, source) {
   const planType = text(raw.planType) ?? (accessPayload ? extractChatGptPlanType(accessPayload) : null);
   const expiresAtMs = epochMs(raw.expires) ?? (accessPayload ? extractExpiresAtMs(accessPayload) : null);
 
-  const secretMaterial = access ?? key ?? rawRefresh ?? "";
-  const identity = accountId ?? email ?? projectId ?? fingerprint([provider, secretMaterial]);
+  // For Copilot and Antigravity, prefer the stable refresh token over the
+  // ephemeral access token so multi-store (Linux + WSL) and alias
+  // (`github-copilot` vs `copilot`) entries deduplicate reliably.
+  const secretMaterial =
+    family === "copilot" || family === "antigravity"
+      ? rawRefresh ?? key ?? access ?? ""
+      : access ?? key ?? rawRefresh ?? "";
+  const identity = accountId ?? email ?? projectId ?? fingerprint([family, secretMaterial]);
   // Anthropic and OpenAI rotate refresh tokens, so piQuota never retains them in memory.
   const refresh = family === "claude" || family === "codex" ? null : rawRefresh;
 
@@ -480,7 +491,7 @@ export function loadCodexCliCredential(options = {}) {
     if (!planType) planType = extractChatGptPlanType(idPayload);
   }
   const expiresAtMs = extractExpiresAtMs(accessPayload);
-  const identity = accountId ?? email ?? fingerprint(["openai-codex", access]);
+  const identity = accountId ?? email ?? fingerprint(["codex", access]);
 
   return {
     provider: "openai-codex",

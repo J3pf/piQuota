@@ -11,7 +11,8 @@ import test from "node:test";
 
 import { collectQuota, enabledFamilies } from "../src/engine.js";
 import { fetchQuota as fetchCodex } from "../src/providers/codex.js";
-import { backoffKey, backoffState, clearBackoff, readBackoff, recordBackoff, resolveBackoffDir, resolveBackoffPath } from "../src/providers/backoff.js";
+import { backoffKey, backoffState, clearBackoff, createBackoffSnapshot, readBackoff, recordBackoff, resolveBackoffDir, resolveBackoffPath } from "../src/providers/backoff.js";
+import { computeWindowPace, humanReset, inferWindowSeconds, parseReset, parseResetSeconds, windowFromSeconds, windowRank } from "../src/model.js";
 import { clearCache, readCache, withCache, writeCache } from "../src/cache.js";
 import { parseAgyStatusline, parseClaudeStatusline, writeStatuslineSnapshot } from "../src/statusline/ingest.js";
 import {
@@ -2161,4 +2162,186 @@ test("collectQuota: agy-cli active backoff falls back to Pi OAuth in auto mode, 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("L2-1: collectQuota surfaces corrupt macOS Keychain Claude Code items instead of hiding them as notConfigured", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-l21-keychain-"));
+  const emptyAuth = join(dir, "auth.json");
+  writeFileSync(emptyAuth, "{}");
+  try {
+    // 1. Corrupt Keychain JSON -> surfaced as real error (notConfigured: false)
+    const corrupt = await collectQuota({
+      paths: [emptyAuth],
+      families: ["claude"],
+      home: dir,
+      platform: "darwin",
+      keychainReader: async () => "{corrupt-json",
+      now: NOW,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+      useStatusline: false,
+    });
+    assert.equal(corrupt.byFamily.claude[0].ok, false);
+    assert.equal(corrupt.byFamily.claude[0].notConfigured, false);
+    assert.match(corrupt.byFamily.claude[0].error ?? "", /not valid JSON/i);
+    assert.equal(corrupt.claudeSource?.mode, "claude-code");
+
+    // 2. Absent Keychain item (null) -> remains notConfigured: true
+    const absent = await collectQuota({
+      paths: [emptyAuth],
+      families: ["claude"],
+      home: dir,
+      platform: "darwin",
+      keychainReader: async () => null,
+      now: NOW,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+      useStatusline: false,
+    });
+    assert.equal(absent.byFamily.claude[0].ok, false);
+    assert.equal(absent.byFamily.claude[0].notConfigured, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L2-8 & P2-2: backoffState never emits secondsLeft: 0 when active, and createBackoffSnapshot matches disk", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-l28-backoff-"));
+  try {
+    // Active backoff with only 200ms remaining must report secondsLeft >= 1, never 0.
+    const recorded = recordBackoff("claude:pi", { retryAfterSec: 300, now: NOW, home: dir });
+    const subSecond = backoffState("claude:pi", { now: recorded.untilMs - 200, home: dir });
+    assert.equal(subSecond.active, true);
+    assert.equal(subSecond.secondsLeft, 1);
+
+    const snap = createBackoffSnapshot({ home: dir });
+    const fromSnap = backoffState("claude:pi", { now: recorded.untilMs - 200, home: dir, snapshot: snap });
+    assert.equal(fromSnap.active, true);
+    assert.equal(fromSnap.secondsLeft, 1);
+
+    const absentFromSnap = backoffState("codex:pi", { now: NOW, home: dir, snapshot: snap });
+    assert.equal(absentFromSnap.active, false);
+    assert.equal(absentFromSnap.untilMs, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P2-1: collectQuota overlaps --incidents Statuspage lookup for a fast failing family while slower siblings are in flight", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-p21-overlap-"));
+  const authPath = join(dir, "auth.json");
+  try {
+    writeFileSync(
+      authPath,
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "sk-ant-oat01-FAKE", expires: NOW + 3_600_000 },
+        "openai-codex": { type: "oauth", access: "eyJFAKE.eyJFAKE.SIG", expires: NOW + 3_600_000 },
+      }),
+    );
+
+    /** @type {() => void} */
+    let releaseSlowCodex = () => {};
+    const slowCodexGate = new Promise((resolve) => {
+      releaseSlowCodex = () => resolve(undefined);
+    });
+    let incidentStartedBeforeCodexFinished = false;
+    let codexFinished = false;
+
+    const fetchFn = /** @type {typeof fetch} */ (async (url) => {
+      const target = String(url);
+      if (target.includes("api.anthropic.com")) {
+        return jsonResponse({ error: "down" }, { status: 503 });
+      }
+      if (target.includes("status.anthropic.com")) {
+        incidentStartedBeforeCodexFinished = !codexFinished;
+        releaseSlowCodex();
+        return jsonResponse({ status: { indicator: "major", description: "Overlapped Incident" } });
+      }
+      if (target.includes("chatgpt.com")) {
+        // Fails if incident lookup waited for codex to finish first (would deadlock until safety timer).
+        await Promise.race([slowCodexGate, new Promise((r) => setTimeout(r, 1_000))]);
+        codexFinished = true;
+        return jsonResponse(codexUsageBody());
+      }
+      throw new Error(`unexpected URL: ${target}`);
+    });
+
+    const report = await collectQuota({
+      paths: [authPath],
+      claudeCodePaths: [],
+      codexAuthPath: join(dir, "missing-codex.json"),
+      families: ["claude", "codex"],
+      now: NOW,
+      home: dir,
+      checkIncidents: true,
+      fetchFn,
+      env: {},
+      stores: [],
+      allowBrowser: false,
+      useStatusline: false,
+    });
+
+    assert.equal(
+      incidentStartedBeforeCodexFinished,
+      true,
+      "Claude statuspage lookup must start while slower Codex fetch is still in flight",
+    );
+    assert.deepEqual(report.byFamily.claude[0].providerIncident, {
+      indicator: "major",
+      description: "Overlapped Incident",
+    });
+    assert.equal(report.byFamily.codex[0].ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L2-3, L2-6, L3-10 & L4-10: model math guards overflow dates, aligns resetsAt/now pace, fixes window inference/ranking and humanReset", () => {
+  // L2-3: extreme timestamps never throw RangeError
+  assert.deepEqual(parseReset(1e16, NOW), { resetsAt: null, resetsInSec: null });
+  assert.deepEqual(parseResetSeconds(1e14, NOW), { resetsAt: null, resetsInSec: null });
+
+  // L2-6: inferWindowSeconds checks daily/weekly/monthly before generic hour, and uses calendarMonthSeconds(now)
+  const jan1 = Date.parse("2026-01-01T00:00:00.000Z");
+  assert.equal(inferWindowSeconds({ id: "24-hour", label: "24-hour rolling", windowSeconds: null }), 86_400);
+  assert.equal(inferWindowSeconds({ id: "1-hour", label: "1-hour burst", windowSeconds: null }), 3_600);
+  assert.equal(inferWindowSeconds({ id: "5-hour", label: "5-hour session", windowSeconds: null }), 18_000);
+  assert.equal(inferWindowSeconds({ id: "monthly", label: "Monthly window", windowSeconds: null }, jan1), 31 * 86_400);
+
+  // L2-6: computeWindowPace derives resetsInSec from resetsAt + now consistently in calendar mode
+  // (ignoring stale resetsInSec) and computes pace on day 1 of a 31-day month without explicit windowSeconds.
+  const monthlyJan1 = computeWindowPace(
+    {
+      id: "monthly",
+      label: "Monthly window",
+      usedPercent: 10,
+      remainingPercent: 90,
+      resetsAt: "2026-02-01T00:00:00.000Z",
+      resetsInSec: 31 * 86_400,
+      windowSeconds: null,
+      note: null,
+    },
+    jan1 + 15.5 * 86_400 * 1000,
+  );
+  assert.ok(monthlyJan1 !== null);
+  assert.equal(monthlyJan1.elapsedPercent, 50);
+
+  // L2-6: windowRank ranks 7-day / seven_day as weekly (2), 30-day as monthly (3), 24-hour as daily (1)
+  assert.equal(windowRank({ id: "7-day", label: "7-day", windowSeconds: null }), 2);
+  assert.equal(windowRank({ id: "seven_day", label: "Seven day", windowSeconds: null }), 2);
+  assert.equal(windowRank({ id: "30-day", label: "30-day", windowSeconds: null }), 3);
+  assert.equal(windowRank({ id: "24-hour", label: "24-hour", windowSeconds: null }), 1);
+
+  // L3-10: windowFromSeconds daily tier and <= 0 guard
+  assert.deepEqual(windowFromSeconds(86_400), { id: "daily", label: "Daily window" });
+  assert.deepEqual(windowFromSeconds(18_000), { id: "5h", label: "5h window" });
+  assert.deepEqual(windowFromSeconds(604_800), { id: "weekly", label: "Weekly window" });
+  assert.deepEqual(windowFromSeconds(0), { id: "window", label: "Window" });
+
+  // L4-10: humanReset handles undefined and NaN without rendering "reset in unknown"
+  assert.equal(humanReset(undefined), "reset unknown");
+  assert.equal(humanReset(Number.NaN), "reset unknown");
+  assert.equal(humanReset(null), "reset unknown");
 });

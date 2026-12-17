@@ -175,3 +175,23 @@ test("errorKind and backoff classify transient OAuth refresh failures and 403 ra
     assert.equal(isRecoverableError(rateLimit403), true, `403 rate limit must be recoverable: ${rateLimit403}`);
   }
 });
+
+test("L2-2: errorKind classifies gh auth, billing access denial, claudeAiOauth/Keychain missing, and missing agy CLI", () => {
+  for (const authMsg of [
+    "GitHub Actions: gh CLI is not authenticated; run `gh auth login`",
+    "provider CLI is not logged in",
+    "GitHub denied organization billing access for org acme",
+  ]) {
+    assert.equal(errorKind(authMsg), "auth", `expected auth: ${authMsg}`);
+    assert.equal(isAuthFailure(authMsg), true, `expected isAuthFailure: ${authMsg}`);
+  }
+
+  for (const missingMsg of [
+    '/tmp/.credentials.json has no claudeAiOauth block; run `claude` once to sign in',
+    'no "Claude Code-credentials" item in the macOS Keychain (or access was denied)',
+    "agy CLI was not found on PATH",
+  ]) {
+    assert.equal(errorKind(missingMsg), "missing", `expected missing: ${missingMsg}`);
+    assert.equal(isAuthFailure(missingMsg), true, `expected isAuthFailure for missing: ${missingMsg}`);
+  }
+});

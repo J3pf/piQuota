@@ -167,3 +167,63 @@ test("checkProviderIncident degrades gracefully with 60s negative cache on faile
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("L2-7 & P2-6: concurrent checkIncidentsForFamilies merges incidents.json without clobbering sibling entries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-incidents-race-"));
+  try {
+    /** @type {() => void} */
+    let releaseCodex = () => {};
+    const codexGate = new Promise((resolve) => {
+      releaseCodex = () => resolve(undefined);
+    });
+    let codexStarted = false;
+
+    const fetchFn = /** @type {typeof fetch} */ (async (url) => {
+      const target = String(url);
+      if (target.includes("status.anthropic.com")) {
+        // Wait briefly until codex has also read the initial empty incidents.json
+        while (!codexStarted) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        return jsonResponse({ status: { indicator: "major", description: "Claude Outage" } });
+      }
+      if (target.includes("status.openai.com")) {
+        codexStarted = true;
+        await codexGate;
+        return jsonResponse({ status: { indicator: "minor", description: "OpenAI Degraded" } });
+      }
+      throw new Error(`unexpected URL: ${target}`);
+    });
+
+    const claudePromise = checkIncidentsForFamilies(["claude"], { home: dir, now: NOW, fetchFn });
+    const codexPromise = checkIncidentsForFamilies(["codex"], { home: dir, now: NOW + 10, fetchFn });
+
+    const claudeResult = await claudePromise;
+    assert.deepEqual(claudeResult.claude, { indicator: "major", description: "Claude Outage" });
+    releaseCodex();
+    const codexResult = await codexPromise;
+    assert.deepEqual(codexResult.codex, { indicator: "minor", description: "OpenAI Degraded" });
+
+    // Both entries must exist in incidents.json after concurrent writes.
+    const cachePath = resolveIncidentsCachePath({ home: dir });
+    const disk = JSON.parse(readFileSync(cachePath, "utf-8"));
+    assert.equal(disk["https://status.anthropic.com/api/v2/status.json"]?.incident?.indicator, "major");
+    assert.equal(disk["https://status.openai.com/api/v2/status.json"]?.incident?.indicator, "minor");
+
+    // Subsequent cached read hits memoized cache with zero network calls.
+    let repeatCalls = 0;
+    const cached = await checkIncidentsForFamilies(["claude", "codex"], {
+      home: dir,
+      now: NOW + 1_000,
+      fetchFn: async () => {
+        repeatCalls += 1;
+        return jsonResponse({});
+      },
+    });
+    assert.equal(repeatCalls, 0);
+    assert.equal(cached.claude?.indicator, "major");
+    assert.equal(cached.codex?.indicator, "minor");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

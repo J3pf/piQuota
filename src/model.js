@@ -196,7 +196,9 @@ export function parseReset(value, now = Date.now()) {
   if (numeric !== null) {
     if (numeric > 1e9) {
       const ms = numeric > SECONDS_EPOCH_CEILING ? numeric : numeric * 1000;
-      return { resetsAt: new Date(ms).toISOString(), resetsInSec: Math.max(0, Math.round((ms - now) / 1000)) };
+      const date = new Date(ms);
+      if (!Number.isFinite(date.getTime())) return { resetsAt: null, resetsInSec: null };
+      return { resetsAt: date.toISOString(), resetsInSec: Math.max(0, Math.round((ms - now) / 1000)) };
     }
     if (numeric >= 0) {
       return parseResetSeconds(numeric, now);
@@ -206,8 +208,11 @@ export function parseReset(value, now = Date.now()) {
   const text = stringValue(value);
   if (text) {
     const parsed = Date.parse(text);
-    if (!Number.isNaN(parsed)) {
-      return { resetsAt: new Date(parsed).toISOString(), resetsInSec: Math.max(0, Math.round((parsed - now) / 1000)) };
+    if (Number.isFinite(parsed)) {
+      const date = new Date(parsed);
+      if (Number.isFinite(date.getTime())) {
+        return { resetsAt: date.toISOString(), resetsInSec: Math.max(0, Math.round((parsed - now) / 1000)) };
+      }
     }
   }
   return { resetsAt: null, resetsInSec: null };
@@ -224,24 +229,41 @@ export function parseResetSeconds(seconds, now = Date.now()) {
   const numeric = finiteNumber(seconds);
   if (numeric === null || numeric < 0) return { resetsAt: null, resetsInSec: null };
   const rounded = Math.round(numeric);
-  return { resetsAt: new Date(now + rounded * 1000).toISOString(), resetsInSec: rounded };
+  const date = new Date(now + rounded * 1000);
+  if (!Number.isFinite(date.getTime())) return { resetsAt: null, resetsInSec: null };
+  return { resetsAt: date.toISOString(), resetsInSec: rounded };
 }
 
 /**
  * Estimate total window duration in seconds for pace (burn-rate) comparison.
  *
  * @param {QuotaWindow | null | undefined} window
+ * @param {number} [now]
  * @returns {number | null}
  */
-export function inferWindowSeconds(window) {
+export function inferWindowSeconds(window, now) {
   if (!window || typeof window !== "object") return null;
   const explicit = finiteNumber(window.windowSeconds);
   if (explicit !== null && explicit > 0) return explicit;
   const text = `${window.id ?? ""} ${window.label ?? ""}`;
-  if (window.id === "5h" || /5h|session|hour/i.test(text)) return 5 * 3600;
-  if (window.id === "weekly" || /week|7d|7-day|seven/i.test(text)) return 7 * 86_400;
-  if (window.id === "monthly" || /month|30d|30-day|thirty/i.test(text)) return 30 * 86_400;
-  if (window.id === "daily" || /\bdaily\b|\b24h\b|\b1-?day\b/i.test(text)) return 86_400;
+  if (window.id === "daily" || /\bdaily\b|\b24-?h(?:our)?s?\b|\b1-?day\b/i.test(text)) {
+    return 86_400;
+  }
+  if (window.id === "weekly" || /week|7d|7-day|seven[_\s-]?day|\bseven\b/i.test(text)) {
+    return 7 * 86_400;
+  }
+  if (window.id === "monthly" || /month|30d|30-day|thirty/i.test(text)) {
+    return typeof now === "number" && Number.isFinite(now) ? calendarMonthSeconds(now) : 30 * 86_400;
+  }
+  if (window.id === "5h" || /\b5-?h(?:our)?s?\b|session|\bfive[_\s-]?hour\b/i.test(text)) {
+    return 5 * 3600;
+  }
+  const hourMatch = text.match(/\b(\d+)-?h(?:our)?s?\b/i);
+  if (hourMatch) {
+    const hours = Number(hourMatch[1]);
+    if (Number.isFinite(hours) && hours > 0) return hours * 3600;
+  }
+  if (/\bhour(?:ly)?\b/i.test(text)) return 3600;
   return null;
 }
 
@@ -357,12 +379,26 @@ export function computeWindowPace(window, now = Date.now(), options = {}) {
   const rawUsed = clampPercent(window.usedPercent);
   const rawRemaining = clampPercent(window.remainingPercent);
   const usedPercent = rawUsed ?? (rawRemaining !== null ? 100 - rawRemaining : null);
-  const totalSec = inferWindowSeconds(window);
+  const totalSec = inferWindowSeconds(window, now);
 
-  let resetsInSec = finiteNumber(window.resetsInSec);
-  if (resetsInSec === null && window.resetsAt !== undefined && window.resetsAt !== null) {
-    resetsInSec = parseReset(window.resetsAt, now).resetsInSec;
+  let resetsAtMs = null;
+  if (window.resetsAt !== undefined && window.resetsAt !== null) {
+    const parsed = Date.parse(String(window.resetsAt));
+    if (Number.isFinite(parsed)) {
+      resetsAtMs = parsed;
+    } else {
+      const fromReset = parseReset(window.resetsAt, now);
+      if (fromReset.resetsAt !== null) {
+        const parsedIso = Date.parse(fromReset.resetsAt);
+        if (Number.isFinite(parsedIso)) resetsAtMs = parsedIso;
+      }
+    }
   }
+
+  const resetsInSec =
+    resetsAtMs !== null
+      ? Math.max(0, Math.round((resetsAtMs - now) / 1000))
+      : finiteNumber(window.resetsInSec);
   if (
     usedPercent === null ||
     totalSec === null ||
@@ -381,18 +417,11 @@ export function computeWindowPace(window, now = Date.now(), options = {}) {
       : isTruthyFlag(env?.PI_QUOTA_PACE_WORKDAYS);
 
   if (workdays && totalSec >= WORKDAYS_MIN_WINDOW_SEC) {
-    let resetsAtMs = null;
-    if (window.resetsAt !== undefined && window.resetsAt !== null) {
-      const parsed = Date.parse(String(window.resetsAt));
-      if (Number.isFinite(parsed)) resetsAtMs = parsed;
-    }
-    if (resetsAtMs === null) {
-      resetsAtMs = now + resetsInSec * 1000;
-    }
-    const startMs = resetsAtMs - totalSec * 1000;
-    const totalWorkSec = workingSecondsBetween(startMs, resetsAtMs);
+    const effectiveResetsAtMs = resetsAtMs ?? now + resetsInSec * 1000;
+    const startMs = effectiveResetsAtMs - totalSec * 1000;
+    const totalWorkSec = workingSecondsBetween(startMs, effectiveResetsAtMs);
     if (totalWorkSec > 0) {
-      const elapsedWorkSec = workingSecondsBetween(startMs, Math.min(now, resetsAtMs));
+      const elapsedWorkSec = workingSecondsBetween(startMs, Math.min(now, effectiveResetsAtMs));
       const remainingWorkSec = Math.max(0, totalWorkSec - elapsedWorkSec);
       return buildPaceResult(usedPercent, elapsedWorkSec, totalWorkSec, remainingWorkSec, "workdays");
     }
@@ -461,9 +490,12 @@ export function buildWindow(input) {
  * @returns {{ id: string, label: string }}
  */
 export function windowFromSeconds(seconds) {
-  if (seconds === null) return { id: "window", label: "Window" };
-  if (seconds <= 6 * 3600) return { id: "5h", label: "5h window" };
-  if (seconds <= 8 * 86400) return { id: "weekly", label: "Weekly window" };
+  if (seconds === null || typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return { id: "window", label: "Window" };
+  }
+  if (seconds <= 8 * 3600) return { id: "5h", label: "5h window" };
+  if (seconds <= 36 * 3600) return { id: "daily", label: "Daily window" };
+  if (seconds <= 14 * 86400) return { id: "weekly", label: "Weekly window" };
   if (seconds <= 31 * 86400) return { id: "monthly", label: "Monthly window" };
   return { id: "window", label: "Window" };
 }
@@ -515,7 +547,7 @@ export function humanDuration(seconds) {
  * @returns {string}
  */
 export function humanReset(seconds) {
-  if (seconds === null) return "reset unknown";
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "reset unknown";
   if (seconds <= 0) return "resetting now";
   return `reset in ${humanDuration(seconds)}`;
 }
@@ -588,10 +620,10 @@ export function windowRank(window) {
     if (seconds <= 31 * 86400) return 3;
   }
   const id = String(window?.id ?? "").toLowerCase();
+  if (id.includes("weekly") || id.includes("week") || /\b7-?d(?:ay)?\b|seven[_\s-]?day/.test(id)) return 2;
+  if (id.includes("monthly") || id.includes("month") || /\b30-?d(?:ay)?\b|thirty/.test(id)) return 3;
+  if (id.includes("daily") || /\b24-?h(?:our)?s?\b|\b1-?day\b/.test(id) || id.includes("day")) return 1;
   if (id.includes("5h") || id.includes("session") || id.includes("hour") || id.includes("rolling")) return 0;
-  if (id.includes("daily") || id.includes("day")) return 1;
-  if (id.includes("weekly") || id.includes("week") || id.includes("7d")) return 2;
-  if (id.includes("monthly") || id.includes("month") || id.includes("30d")) return 3;
   return 4;
 }
 

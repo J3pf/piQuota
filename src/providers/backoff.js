@@ -257,8 +257,37 @@ export function readBackoff(options = {}) {
 }
 
 /**
+ * Capture a lightweight per-run snapshot of the backoff directory and legacy
+ * `backoff.json` so `collectQuota()` can check multiple credentials without
+ * repeating `statSync` ENOENT probes for every key.
+ *
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @returns {{ backoffDir: string, keyFiles: Set<string> | null, legacyState: Record<string, number> }}
+ */
+export function createBackoffSnapshot(options = {}) {
+  const backoffDir = resolveBackoffDir(options);
+  const legacyState = readBackoffFile(resolveBackoffPath(options));
+  /** @type {Set<string> | null} */
+  let keyFiles = null;
+  try {
+    const entries = readdirSync(backoffDir);
+    keyFiles = new Set(entries.filter((name) => name.endsWith(".json")));
+  } catch {
+    keyFiles = null;
+  }
+  return { backoffDir, keyFiles, legacyState };
+}
+
+/**
  * @param {string} family
- * @param {{ now?: number, env?: Record<string, string | undefined>, home?: string, path?: string, backoffPath?: string }} [options]
+ * @param {{
+ *   now?: number,
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   path?: string,
+ *   backoffPath?: string,
+ *   snapshot?: { backoffDir: string, keyFiles: Set<string> | null, legacyState: Record<string, number> },
+ * }} [options]
  * @returns {{ active: boolean, untilMs: number | null, secondsLeft: number | null }}
  */
 export function backoffState(family, options = {}) {
@@ -267,6 +296,14 @@ export function backoffState(family, options = {}) {
   let rawUntil = null;
   if (explicit) {
     rawUntil = readBackoffFile(explicit)[family] ?? null;
+  } else if (options.snapshot) {
+    const fileName = safeKeyFilename(family);
+    if (options.snapshot.keyFiles?.has(fileName)) {
+      const perKey = readBackoffKeyFile(join(options.snapshot.backoffDir, fileName));
+      rawUntil = perKey ? perKey.untilMs : (options.snapshot.legacyState[family] ?? null);
+    } else {
+      rawUntil = options.snapshot.legacyState[family] ?? null;
+    }
   } else {
     const keyPath = join(resolveBackoffDir(options), safeKeyFilename(family));
     const perKey = readBackoffKeyFile(keyPath);
@@ -280,7 +317,7 @@ export function backoffState(family, options = {}) {
   if (untilMs === null || untilMs <= now) {
     return { active: false, untilMs, secondsLeft: null };
   }
-  return { active: true, untilMs, secondsLeft: Math.round((untilMs - now) / 1000) };
+  return { active: true, untilMs, secondsLeft: Math.max(1, Math.ceil((untilMs - now) / 1000)) };
 }
 
 /**

@@ -38,10 +38,10 @@ const THROTTLE_RE = /HTTP 429|rate limit(?:ed)?|backing off|throttle/i;
 const TRANSIENT_RE =
   /HTTP 5\d\d|timed out|timeout|ECONNRESET|socket|network|fetch failed|ENOTFOUND|ETIMEDOUT|EPIPE|ECONNREFUSED|aborted|hang up/i;
 const EXPLICIT_AUTH_RE =
-  /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|revoked|token rejected|not signed in|API key rejected|access token unusable/i;
+  /\bHTTP 40[13]\b|\bstatus 40[13]\b|\b40[13]\s+(?:unauthorized|forbidden)\b|unauthorized|forbidden|invalid_grant|revoked|token rejected|not signed in|not authenticated|not logged in|denied organization billing access|API key rejected|access token unusable/i;
 const REFRESH_FAILED_RE = /access token refresh failed/i;
 const MISSING_RE =
-  /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI/i;
+  /no [a-z-]+(?: [a-z-]+)? credential|has no (?:anthropic|openai-codex|antigravity|opencode-go|github-copilot|copilot|openrouter)?\s*(?:access |API )?(?:token|key)|Claude Code store has no access token|no Claude Code access token|access token is missing|no key stored|no (?:OpenCode session|"?__Host-console_session"?|"auth") cookie|no auth cookie:|no opencode\.ai session|Claude Code CLI has no readable credentials|requires the gh CLI|has no claudeAiOauth block|no "Claude Code-credentials" item|agy CLI was not found/i;
 
 /**
  * @param {string | null | undefined} error

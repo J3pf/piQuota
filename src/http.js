@@ -59,9 +59,11 @@ function cancelResponseBody(response) {
  *
  * @param {Response | { body?: ReadableStream<Uint8Array> | null, text: () => Promise<string> }} response
  * @param {number} maxBytes
+ * @param {{ discardOnTruncate?: boolean }} [options]
  * @returns {Promise<{ text: string, truncated: boolean }>}
  */
-async function readBoundedText(response, maxBytes) {
+async function readBoundedText(response, maxBytes, options = {}) {
+  const discardOnTruncate = options?.discardOnTruncate === true;
   const body = response?.body;
   if (body && typeof body.getReader === "function") {
     const reader = body.getReader();
@@ -76,7 +78,7 @@ async function readBoundedText(response, maxBytes) {
         if (!value || value.byteLength === 0) continue;
         const remaining = maxBytes - totalBytes;
         if (value.byteLength > remaining) {
-          if (remaining > 0) {
+          if (!discardOnTruncate && remaining > 0) {
             chunks.push(value.subarray(0, remaining));
             totalBytes += remaining;
           }
@@ -94,12 +96,18 @@ async function readBoundedText(response, maxBytes) {
         // Reader may already be released or closed.
       }
     }
+    if (truncated && discardOnTruncate) {
+      return { text: "", truncated: true };
+    }
     const text = totalBytes > 0 ? Buffer.concat(chunks, totalBytes).toString("utf-8") : "";
     return { text, truncated };
   }
 
   const raw = await response.text();
   if (Buffer.byteLength(raw, "utf-8") > maxBytes) {
+    if (discardOnTruncate) {
+      return { text: "", truncated: true };
+    }
     return {
       text: Buffer.from(raw, "utf-8").subarray(0, maxBytes).toString("utf-8"),
       truncated: true,
@@ -200,7 +208,9 @@ export async function requestJson(url, options = {}) {
       };
     }
 
-    const { text: raw, truncated } = await readBoundedText(response, MAX_OK_BODY_BYTES);
+    const { text: raw, truncated } = await readBoundedText(response, MAX_OK_BODY_BYTES, {
+      discardOnTruncate: true,
+    });
     if (truncated) {
       return {
         ok: false,
@@ -217,7 +227,7 @@ export async function requestJson(url, options = {}) {
       return {
         ok: false,
         status: response.status,
-        text: redact(raw).slice(0, MAX_ERROR_BODY_BYTES),
+        text: redact(raw.slice(0, MAX_ERROR_BODY_BYTES + 256)).slice(0, MAX_ERROR_BODY_BYTES),
         error: "response was not valid JSON",
       };
     }

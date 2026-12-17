@@ -6,7 +6,7 @@
  * throws; network or cache errors degrade cleanly to `null`.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveCacheDir, writeFileAtomically } from "../fs-utils.js";
@@ -80,16 +80,53 @@ export function parseStatuspageBody(body) {
  * @typedef {{ checkedAt: number, incident: import("../model.js").ProviderIncident | null, failed?: boolean }} CachedIncidentEntry
  */
 
+/** @type {Map<string, { mtimeMs: number, ctimeMs: number, ino: number, size: number, state: Record<string, CachedIncidentEntry> }>} */
+const incidentsCacheMem = new Map();
+
+/**
+ * Clone cached incident entries so callers cannot mutate the memoized copy.
+ *
+ * @param {Record<string, CachedIncidentEntry>} state
+ * @returns {Record<string, CachedIncidentEntry>}
+ */
+function cloneIncidentEntries(state) {
+  /** @type {Record<string, CachedIncidentEntry>} */
+  const copy = {};
+  for (const [url, entry] of Object.entries(state)) {
+    copy[url] = {
+      checkedAt: entry.checkedAt,
+      incident: entry.incident ? { ...entry.incident } : null,
+      ...(entry.failed === true ? { failed: true } : {}),
+    };
+  }
+  return copy;
+}
+
 /**
  * Read cached incident entries from disk, ignoring missing or corrupt files.
+ * Memoized by `(mtimeMs, ctimeMs, ino, size)` for long-lived `--watch`/`mcp`.
  *
  * @param {string} cachePath
  * @returns {Record<string, CachedIncidentEntry>}
  */
 function readIncidentsCache(cachePath) {
   try {
+    const stat = statSync(cachePath);
+    const cached = incidentsCacheMem.get(cachePath);
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size
+    ) {
+      return cloneIncidentEntries(cached.state);
+    }
     const parsed = asRecord(JSON.parse(readFileSync(cachePath, { encoding: "utf-8", flag: "r" })));
-    if (!parsed) return {};
+    if (!parsed) {
+      incidentsCacheMem.delete(cachePath);
+      return {};
+    }
     /** @type {Record<string, CachedIncidentEntry>} */
     const clean = {};
     for (const [url, rawEntry] of Object.entries(parsed)) {
@@ -109,8 +146,16 @@ function readIncidentsCache(cachePath) {
         ...(entry?.failed === true ? { failed: true } : {}),
       };
     }
+    incidentsCacheMem.set(cachePath, {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      ino: stat.ino,
+      size: stat.size,
+      state: cloneIncidentEntries(clean),
+    });
     return clean;
   } catch {
+    incidentsCacheMem.delete(cachePath);
     return {};
   }
 }
@@ -124,7 +169,20 @@ function readIncidentsCache(cachePath) {
 function writeIncidentsCache(cachePath, state) {
   try {
     writeFileAtomically(cachePath, JSON.stringify(state), { mode: 0o600, dirMode: 0o700 });
+    try {
+      const stat = statSync(cachePath);
+      incidentsCacheMem.set(cachePath, {
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        ino: stat.ino,
+        size: stat.size,
+        state: cloneIncidentEntries(state),
+      });
+    } catch {
+      incidentsCacheMem.delete(cachePath);
+    }
   } catch {
+    incidentsCacheMem.delete(cachePath);
     // Best-effort cache write; incident lookup never fails the caller.
   }
 }
@@ -204,7 +262,8 @@ export async function checkIncidentsForFamilies(families, options = {}) {
     }
   }
 
-  let cacheDirty = false;
+  /** @type {Record<string, CachedIncidentEntry>} */
+  const updatedEntries = {};
   if (urlsToFetch.length > 0) {
     await Promise.all(
       urlsToFetch.map(async (url) => {
@@ -217,25 +276,31 @@ export async function checkIncidentsForFamilies(families, options = {}) {
           });
           if (!response.ok) {
             resolvedByUrl.set(url, null);
-            cacheState[url] = { checkedAt: now, incident: null, failed: true };
-            cacheDirty = true;
+            updatedEntries[url] = { checkedAt: now, incident: null, failed: true };
             return;
           }
           const incident = parseStatuspageBody(response.body);
           resolvedByUrl.set(url, incident);
-          cacheState[url] = { checkedAt: now, incident };
-          cacheDirty = true;
+          updatedEntries[url] = { checkedAt: now, incident };
         } catch {
           resolvedByUrl.set(url, null);
-          cacheState[url] = { checkedAt: now, incident: null, failed: true };
-          cacheDirty = true;
+          updatedEntries[url] = { checkedAt: now, incident: null, failed: true };
         }
       }),
     );
   }
 
-  if (cacheDirty && cachePath) {
-    writeIncidentsCache(cachePath, cacheState);
+  if (cachePath && Object.keys(updatedEntries).length > 0) {
+    // Re-read the latest on-disk state right before writing so concurrent
+    // incident probes for different providers merge cleanly without clobbering.
+    const latestDisk = readIncidentsCache(cachePath);
+    for (const [url, entry] of Object.entries(updatedEntries)) {
+      const existing = latestDisk[url];
+      if (!existing || entry.checkedAt >= existing.checkedAt) {
+        latestDisk[url] = entry;
+      }
+    }
+    writeIncidentsCache(cachePath, latestDisk);
   }
 
   for (const [url, fams] of urlToFamilies) {

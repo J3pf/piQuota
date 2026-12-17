@@ -34,6 +34,7 @@ import {
   backoffKey,
   backoffState,
   clearBackoff,
+  createBackoffSnapshot,
   isAuthFailure,
   isThrottled,
   recordBackoff,
@@ -91,13 +92,15 @@ function planClaudeCredentials({ mode, fromPi, claudeCode, now }) {
     };
   }
 
+  const storeExisted = claudeCode.storeFound ?? claudeCode.paths.length > 0;
+
   if (mode === "claude-code") {
     return {
       credentials: [],
       fallbackCredentials: [],
       mode,
       unavailable: claudeCode.error,
-      notConfigured: claudeCode.paths.length === 0,
+      notConfigured: !storeExisted,
       claudeCodePaths: claudeCode.paths,
       recoveredLock: claudeCode.recoveredLock ?? null,
       staleLock: claudeCode.staleLock ?? null,
@@ -117,10 +120,10 @@ function planClaudeCredentials({ mode, fromPi, claudeCode, now }) {
     };
   }
 
-  // When a Claude Code credential file actually existed on disk but failed to
-  // load (corrupt JSON, empty token, etc.) and Pi has no Claude entry, preserve
-  // the real Claude Code error instead of hiding it behind a generic notConfigured.
-  const storeExisted = claudeCode.paths.length > 0;
+  // When a Claude Code store actually existed (file on disk or macOS Keychain
+  // item) but failed to load (corrupt JSON, empty token, Keychain timeout, etc.)
+  // and Pi has no Claude entry, preserve the real Claude Code error instead of
+  // hiding it behind a generic notConfigured.
   return {
     credentials: [],
     fallbackCredentials: [],
@@ -250,24 +253,29 @@ function isRefreshableCredential(family, credential, options) {
  *
  * @param {string} family
  * @param {string | undefined} sourceKind
- * @param {{ now: number, env: Record<string, string | undefined>, home?: string, bypassBackoff: boolean }} context
+ * @param {{
+ *   now: number,
+ *   env: Record<string, string | undefined>,
+ *   home?: string,
+ *   backoffSnapshot?: ReturnType<typeof createBackoffSnapshot>,
+ * }} context
  */
 function inspectCredentialBackoff(family, sourceKind, context) {
-  const { now, env, home, bypassBackoff } = context;
+  const { now, env, home, backoffSnapshot } = context;
   const scopedKey = backoffKey(family, sourceKind);
   const hasScoped = scopedKey !== family;
-  const scoped = backoffState(scopedKey, { now, env, home });
-  const legacy = hasScoped ? backoffState(family, { now, env, home }) : null;
+  const scoped = backoffState(scopedKey, { now, env, home, snapshot: backoffSnapshot });
+  const legacy = hasScoped ? backoffState(family, { now, env, home, snapshot: backoffSnapshot }) : null;
   let active = null;
   if (scoped.active) active = scoped;
   if (legacy?.active && (!active || (legacy.untilMs ?? 0) > (active.untilMs ?? 0))) {
     active = legacy;
   }
   const clear = () => {
-    if (scoped.untilMs !== null || bypassBackoff) {
+    if (scoped.untilMs !== null) {
       clearBackoff(scopedKey, { env, home });
     }
-    if (hasScoped && (legacy?.untilMs !== null || bypassBackoff)) {
+    if (hasScoped && legacy !== null && legacy.untilMs !== null) {
       clearBackoff(family, { env, home });
     }
   };
@@ -602,6 +610,7 @@ async function executeSingleCredential(family, credential, context) {
  *   env: Record<string, string | undefined>,
  *   options: Record<string, any>,
  *   bypassBackoff: boolean,
+ *   backoffSnapshot?: ReturnType<typeof createBackoffSnapshot>,
  *   claudeSource: { mode: string, paths: string[], unavailable: string | null },
  *   claimedFallbacks: Set<string>,
  *   backoffCoordinator: ReturnType<typeof createBackoffCoordinator>,
@@ -609,7 +618,7 @@ async function executeSingleCredential(family, credential, context) {
  * }} context
  */
 async function runFallbackChain(family, credential, credentials, initialOutcome, resolveFallbacks, context) {
-  const { now, env, options, bypassBackoff, claudeSource, claimedFallbacks, backoffCoordinator, credWarnList } = context;
+  const { now, env, options, bypassBackoff, backoffSnapshot, claudeSource, claimedFallbacks, backoffCoordinator, credWarnList } = context;
   let outcome = initialOutcome;
   const candidateFallbacks = resolveFallbacks ? resolveFallbacks() : [];
   /** @type {string[]} */
@@ -635,7 +644,7 @@ async function runFallbackChain(family, credential, credentials, initialOutcome,
       now,
       env,
       home: options.home,
-      bypassBackoff,
+      backoffSnapshot,
     });
     const fbExpired = !isRefreshableCredential(family, fallback, options) && !checkFreshness(fallback, now).fresh;
     if (fbExpired || bypassBackoff) {
@@ -690,6 +699,7 @@ async function runFallbackChain(family, credential, credentials, initialOutcome,
  *   options: Record<string, any>,
  *   now: number,
  *   bypassBackoff: boolean,
+ *   backoffSnapshot: ReturnType<typeof createBackoffSnapshot>,
  *   canReadStatusline: boolean,
  *   claudeSource: { mode: string, paths: string[], unavailable: string | null },
  *   hasOpenAi: boolean,
@@ -700,7 +710,7 @@ async function runFallbackChain(family, credential, credentials, initialOutcome,
  * @returns {Promise<{ results: import("./model.js").QuotaResult[], warnings: string[] }>}
  */
 async function collectFamily(family, context) {
-  const { loaded, env, options, now, bypassBackoff, claudeSource, hasOpenAi, hasOpenAiChatGptOAuth, codexSource, codexAuthDisplayPath } = context;
+  const { loaded, env, options, now, bypassBackoff, backoffSnapshot, claudeSource, hasOpenAi, hasOpenAiChatGptOAuth, codexSource, codexAuthDisplayPath } = context;
   /** @type {string[]} */
   const familyWarnList = [];
 
@@ -749,7 +759,7 @@ async function collectFamily(family, context) {
         now,
         env,
         home: options.home,
-        bypassBackoff,
+        backoffSnapshot,
       });
       const refreshable = isRefreshableCredential(family, credential, options);
       const isExpired = !refreshable && !checkFreshness(credential, now).fresh;
@@ -782,6 +792,7 @@ async function collectFamily(family, context) {
             env,
             options,
             bypassBackoff,
+            backoffSnapshot,
             claudeSource,
             claimedFallbacks,
             backoffCoordinator,
@@ -808,6 +819,7 @@ async function collectFamily(family, context) {
           env,
           options,
           bypassBackoff,
+          backoffSnapshot,
           claudeSource,
           claimedFallbacks,
           backoffCoordinator,
@@ -837,39 +849,76 @@ async function collectFamily(family, context) {
 }
 
 /**
- * Lazily attach public Statuspage.io incidents to transiently degraded providers.
+ * Per-run incident lookup coordinator that overlaps public Statuspage.io
+ * probes with slower sibling families while deduplicating shared status URLs
+ * (e.g. `copilot` and `github-actions`).
  *
- * @param {import("./model.js").QuotaResult[]} providers
  * @param {{ now: number, env: Record<string, string | undefined>, options: Record<string, any> }} context
  */
-async function enrichTransientIncidents(providers, { now, env, options }) {
-  const transientProviders = providers.filter(
-    (provider) => !provider.ok && errorKind(provider.error) === "transient",
-  );
-  if (transientProviders.length === 0) return;
-  const transientFamilies = Array.from(new Set(transientProviders.map((provider) => provider.family)));
+function createIncidentLookupCoordinator({ now, env, options }) {
+  /** @type {Promise<typeof import("./providers/incidents.js")> | null} */
+  let modPromise = null;
+  /** @type {Map<string, Promise<import("./model.js").ProviderIncident | null>>} */
+  const inFlightByUrl = new Map();
   const incidentTimeoutMs =
     typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.min(options.timeoutMs, 4_000)
       : 4_000;
-  try {
-    const { checkIncidentsForFamilies } = await import("./providers/incidents.js");
-    const incidents = await checkIncidentsForFamilies(transientFamilies, {
-      now,
-      env,
-      home: options.home,
-      fetchFn: options.fetchFn,
-      timeoutMs: incidentTimeoutMs,
-    });
-    for (const provider of transientProviders) {
-      const incident = incidents[provider.family];
-      if (incident) {
-        provider.providerIncident = incident;
-      }
+
+  const loadIncidentsMod = () => {
+    if (!modPromise) {
+      modPromise = import("./providers/incidents.js");
     }
-  } catch {
-    // Incident checks are strictly best-effort and never fail quota collection.
-  }
+    return modPromise;
+  };
+
+  /**
+   * @param {string} family
+   * @returns {Promise<import("./model.js").ProviderIncident | null>}
+   */
+  const lookupFamily = async (family) => {
+    try {
+      const mod = await loadIncidentsMod();
+      const url = mod.incidentEndpointFor(family);
+      if (!url) return null;
+      let pending = inFlightByUrl.get(url);
+      if (!pending) {
+        pending = mod
+          .checkIncidentsForFamilies([family], {
+            now,
+            env,
+            home: options.home,
+            fetchFn: options.fetchFn,
+            timeoutMs: incidentTimeoutMs,
+          })
+          .then(
+            (results) => results[family] ?? null,
+            () => null,
+          );
+        inFlightByUrl.set(url, pending);
+      }
+      const incident = await pending;
+      return incident ? { ...incident } : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * @param {string} family
+   * @param {import("./model.js").QuotaResult[]} results
+   */
+  const enrichFamilyResults = async (family, results) => {
+    const transient = results.filter((provider) => !provider.ok && errorKind(provider.error) === "transient");
+    if (transient.length === 0) return;
+    const incident = await lookupFamily(family);
+    if (!incident) return;
+    for (const provider of transient) {
+      provider.providerIncident = { ...incident };
+    }
+  };
+
+  return { enrichFamilyResults };
 }
 
 /**
@@ -973,12 +1022,15 @@ export async function collectQuota(options = {}) {
         ? join(env.CODEX_HOME.trim(), "auth.json")
         : "~/.codex/auth.json");
 
+  const backoffSnapshot = createBackoffSnapshot({ env, home: options.home });
+
   const familyContext = {
     loaded,
     env,
     options,
     now,
     bypassBackoff,
+    backoffSnapshot,
     canReadStatusline,
     claudeSource,
     hasOpenAi,
@@ -986,6 +1038,9 @@ export async function collectQuota(options = {}) {
     codexSource,
     codexAuthDisplayPath,
   };
+
+  const incidentLookup =
+    options.checkIncidents === true ? createIncidentLookupCoordinator({ now, env, options }) : null;
 
   /** @type {Record<string, import("./model.js").QuotaResult[]>} */
   const byFamily = {};
@@ -995,6 +1050,9 @@ export async function collectQuota(options = {}) {
   await Promise.all(
     families.map(async (family) => {
       const { results, warnings: famWarnings } = await collectFamily(family, familyContext);
+      if (incidentLookup) {
+        await incidentLookup.enrichFamilyResults(family, results);
+      }
       byFamily[family] = results;
       familyWarnings[family] = famWarnings;
     }),
@@ -1009,10 +1067,6 @@ export async function collectQuota(options = {}) {
   }
 
   const providers = families.flatMap((family) => byFamily[family] ?? []);
-
-  if (options.checkIncidents === true) {
-    await enrichTransientIncidents(providers, { now, env, options });
-  }
 
   // Stamp the primary window so the terminal, the Pi TUI and external JSON
   // consumers all agree on which window represents a provider, with no duplicated rules.

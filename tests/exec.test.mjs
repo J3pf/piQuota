@@ -113,3 +113,28 @@ test("runCommandAsync enforces maxBuffer and resolves cleanly without rejecting"
   assert.match(result.error ?? "", /maxBuffer/i);
   assert.ok(Buffer.byteLength(result.stdout, "utf-8") <= 1024);
 });
+
+test("L2-4: maxBuffer termination clears timeoutTimer so slow-dying child is never misreported as ETIMEDOUT", async () => {
+  // Child ignores SIGTERM and immediately overflows maxBuffer. Even though
+  // timeoutMs (120ms) is shorter than killGraceMs (300ms), timeoutTimer must be
+  // cancelled on maxBuffer so the error stays ERR_CHILD_PROCESS_STDIO_MAXBUFFER.
+  const result = await runCommandAsync(
+    process.execPath,
+    ["-e", 'process.on("SIGTERM", () => {}); process.stdout.write("B".repeat(16 * 1024)); setInterval(() => {}, 1000);'],
+    { timeoutMs: 120, maxBuffer: 512, killGraceMs: 300 },
+  );
+  assert.equal(result.status, null);
+  assert.equal(result.timedOut, false);
+  assert.match(result.error ?? "", /maxBuffer/i);
+  assert.doesNotMatch(result.error ?? "", /ETIMEDOUT/i);
+
+  // Invalid/non-positive timeoutMs falls back cleanly to default watchdog without failing.
+  const okWithZero = await runCommandAsync(
+    process.execPath,
+    ["-e", 'process.stdout.write("ok")'],
+    { timeoutMs: 0 },
+  );
+  assert.equal(okWithZero.status, 0);
+  assert.equal(okWithZero.stdout, "ok");
+  assert.equal(okWithZero.timedOut, false);
+});
