@@ -568,7 +568,10 @@ async function main() {
       import("../src/recommend.js"),
       import("../src/model.js"),
     ]);
-    const rec = recommendProvider(sanitizeReportForExport(report));
+    const rec = recommendProvider(
+      sanitizeReportForExport(report),
+      requestedFamilies ? { families: requestedFamilies } : undefined,
+    );
     if (args.json) {
       out(
         JSON.stringify(
@@ -628,7 +631,10 @@ async function main() {
         import("../src/recommend.js"),
       ]);
       const sanitized = sanitizeReportForExport(report);
-      const recommended = recommendProvider(sanitized);
+      const recommended = recommendProvider(
+        sanitized,
+        requestedFamilies ? { families: requestedFamilies } : undefined,
+      );
       return JSON.stringify(
         { ...sanitized, recommended, cache: { used: meta.cached, ageMs: meta.ageMs } },
         null,

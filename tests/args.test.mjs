@@ -1413,3 +1413,128 @@ test("L1-10 & L1-9: case-insensitive ALL, incompatible flag combination rejectio
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("CLI forwards explicit families into recommendProvider so explicit github-actions requests rank cleanly", () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-rec-gha-cli-"));
+  try {
+    const cacheDir = join(home, ".cache", "pi-quota");
+    mkdirSync(cacheDir, { recursive: true });
+    const now = Date.now();
+    const gha = {
+      family: "github-actions",
+      label: "GitHub Actions",
+      primaryWindowId: "monthly",
+      account: "my-org",
+      plan: "team",
+      ok: true,
+      error: null,
+      updatedAt: new Date(now).toISOString(),
+      expiresInMin: null,
+      windows: [
+        {
+          id: "monthly",
+          label: "Monthly minutes",
+          usedPercent: 10,
+          remainingPercent: 90,
+          resetsAt: new Date(now + 10 * 86_400_000).toISOString(),
+          resetsInSec: 10 * 86_400,
+          windowSeconds: 30 * 86_400,
+          note: null,
+        },
+      ],
+    };
+    const claude = {
+      family: "claude",
+      label: "Claude (Pi)",
+      primaryWindowId: "5h",
+      account: "acct",
+      plan: "pro",
+      ok: true,
+      error: null,
+      updatedAt: new Date(now).toISOString(),
+      expiresInMin: 60,
+      windows: [
+        {
+          id: "5h",
+          label: "5h window",
+          usedPercent: 40,
+          remainingPercent: 60,
+          resetsAt: new Date(now + 10_800_000).toISOString(),
+          resetsInSec: 10_800,
+          windowSeconds: 18_000,
+          note: null,
+        },
+      ],
+    };
+    const makeNc = (family) => ({
+      family,
+      label: family,
+      account: "unknown",
+      plan: null,
+      ok: false,
+      notConfigured: true,
+      error: `no ${family} credential`,
+      updatedAt: new Date(now).toISOString(),
+      expiresInMin: null,
+      windows: [],
+    });
+    const codexNc = makeNc("codex");
+    const agyNc = makeNc("antigravity");
+    const goNc = makeNc("opencode-go");
+
+    writeFileSync(
+      join(cacheDir, "usage.json"),
+      JSON.stringify({
+        savedAt: now,
+        partial: false,
+        familySavedAt: {
+          claude: now,
+          codex: now,
+          antigravity: now,
+          "opencode-go": now,
+          "github-actions": now,
+        },
+        report: {
+          engine: "pi-quota",
+          schemaVersion: 1,
+          readOnly: true,
+          generatedAt: new Date(now).toISOString(),
+          sources: [],
+          warnings: [],
+          providers: [claude, codexNc, agyNc, goNc, gha],
+          byFamily: {
+            claude: [claude],
+            codex: [codexNc],
+            antigravity: [agyNc],
+            "opencode-go": [goNc],
+            "github-actions": [gha],
+          },
+        },
+      }),
+    );
+
+    // Explicit `piquota recommend github-actions --json` ranks github-actions and exits 0.
+    const recGha = runCli(["recommend", "github-actions", "--json", "--no-history"], { home });
+    assert.equal(recGha.status, 0, `stderr was: ${recGha.stderr}`);
+    const recGhaJson = JSON.parse(recGha.stdout);
+    assert.equal(recGhaJson.best?.family, "github-actions");
+
+    // Explicit `piquota github-actions --json` also includes github-actions in `recommended`.
+    const jsonGha = runCli(["github-actions", "--json", "--no-history"], { home });
+    assert.equal(jsonGha.status, 0, `stderr was: ${jsonGha.stderr}`);
+    const jsonGhaData = JSON.parse(jsonGha.stdout);
+    assert.equal(jsonGhaData.recommended?.best?.family, "github-actions");
+
+    // Default `piquota recommend --json` (no explicit families) still excludes non-LLM github-actions.
+    const recDefault = runCli(["recommend", "--json", "--no-history"], {
+      home,
+      env: { PI_QUOTA_GITHUB_ACTIONS: "1" },
+    });
+    assert.equal(recDefault.status, 0, `stderr was: ${recDefault.stderr}`);
+    const recDefaultJson = JSON.parse(recDefault.stdout);
+    assert.equal(recDefaultJson.best?.family, "claude");
+    assert.equal(recDefaultJson.ranked.some((item) => item.family === "github-actions"), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
