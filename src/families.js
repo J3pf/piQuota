@@ -78,7 +78,7 @@ export function resolveFamilies(positionals) {
   /** @type {string[]} */
   const unknown = [];
   for (const positional of positionals) {
-    if (positional === "all") continue;
+    if (positional.toLowerCase() === "all") continue;
     const family = FAMILY_ALIASES[positional.toLowerCase()];
     if (!family) {
       unknown.push(positional);

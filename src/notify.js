@@ -26,6 +26,7 @@ const STATE_VERSION = 1;
 const RESET_SHIFT_MS = 60_000;
 const RECOVERY_USED_MAX = 10;
 const NOTIFY_TIMEOUT_MS = 5_000;
+const STALE_WINDOW_MS = 30 * 86_400_000;
 
 /**
  * Resolve the path to `notify-state.json`.
@@ -269,18 +270,36 @@ export async function notifyReport(report, options = {}) {
   const events = [];
   let stateChanged = false;
 
+  // Prune stale window entries older than 30 days so notify-state.json stays bounded.
+  for (const [winKey, entry] of Object.entries(state.windows)) {
+    if (now - entry.updatedAt > STALE_WINDOW_MS) {
+      delete state.windows[winKey];
+      stateChanged = true;
+    }
+  }
+
   const groupSuffixes = buildGroupAccountSuffixes(providers);
 
   for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
     const provider = providers[providerIndex];
-    if (!provider || provider.ok !== true || provider.notConfigured === true) continue;
+    if (
+      !provider ||
+      provider.ok !== true ||
+      provider.notConfigured === true ||
+      provider.provenance === "sticky-cache"
+    ) {
+      continue;
+    }
     const window = pickNotifyWindow(provider);
     if (!window || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
 
     const used = Math.min(100, Math.max(0, window.usedPercent));
-    const groupKey = `${provider.family}:${provider.sourceKind ?? "pi"}`;
+    const safeFamily = redact(String(provider.family || "unknown")).trim();
+    const safeSourceKind = redact(String(provider.sourceKind ?? "pi")).trim();
+    const safeWindowId = redact(String(window.id || "window")).trim();
+    const groupKey = `${safeFamily}:${safeSourceKind}`;
     const suffix = groupSuffixes.get(providerIndex);
-    const key = suffix ? `${groupKey}:${window.id}:${suffix}` : `${groupKey}:${window.id}`;
+    const key = suffix ? `${groupKey}:${safeWindowId}:${suffix}` : `${groupKey}:${safeWindowId}`;
     const prev = state.windows[key] ?? { lastThreshold: 0, resetsAt: null, updatedAt: 0 };
     const nextResetsAt = typeof window.resetsAt === "string" && window.resetsAt.trim() !== "" ? window.resetsAt : null;
 
@@ -323,6 +342,7 @@ export async function notifyReport(report, options = {}) {
       stateChanged = true;
     } else if (
       prev.lastThreshold > 0 &&
+      crossed === 0 &&
       (used <= RECOVERY_USED_MAX || (resetsAdvanced && used < prev.lastThreshold))
     ) {
       /** @type {NotifyEvent} */
@@ -358,8 +378,8 @@ export async function notifyReport(report, options = {}) {
     }
   }
 
-  for (const event of events) {
-    await dispatchDesktopNotification(event, options);
+  if (events.length > 0) {
+    await Promise.all(events.map((event) => dispatchDesktopNotification(event, options)));
   }
 
   return { events, statePath, stateChanged };

@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { clearCache, mergeReportIntoCache, readCache, resolveFetchLockPath, withCache, writeCache } from "../src/cache.js";
+import { clearCache, mergeReportIntoCache, readCache, resolveFetchLockPath, TRANSIENT_ONLY_TTL_MS, withCache, writeCache } from "../src/cache.js";
+import { enrichCachedTransientIncidents, isWarmHealthyReport, loadQuotaReport } from "../src/report.js";
 
 const NOW = 1_800_000_000_000;
 
@@ -818,11 +819,190 @@ test("withCache caps cache lifetime to 10s when every configured provider fails 
     };
 
     await withCache({ path, now: NOW, ttlMs: 60_000 }, async () => transientOnlyReport);
-    assert.ok(readCache({ path, now: NOW + 5_000, ttlMs: 60_000 }), "transient report stays warm within 10s");
+    const warm = readCache({ path, now: NOW + 5_000, ttlMs: 60_000 });
+    assert.ok(warm, "transient report stays warm within 10s");
+    assert.equal(warm.ageMs, 5_000, "transient cap must preserve accurate ageMs via maxTtlMs instead of backdating savedAt");
     assert.equal(
       readCache({ path, now: NOW + 11_000, ttlMs: 60_000 }),
       null,
       "transient-only report must expire after 10s instead of lingering for full 60s TTL",
+    );
+    assert.equal(
+      readCache({ path, now: NOW + 11_000, ttlMs: 300_000 }),
+      null,
+      "transient-only maxTtlMs cap must also apply to longer-TTL callers",
+    );
+    const envelope = JSON.parse(readFileSync(path, "utf-8"));
+    assert.equal(envelope.savedAt, NOW);
+    assert.equal(envelope.maxTtlMs, TRANSIENT_ONLY_TTL_MS);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L1-2: withCache with requiredFamilies: [] keeps auto-discovered families and never leaks github-actions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-l1-2-"));
+  const path = join(dir, "usage.json");
+  try {
+    writeCache(
+      makeReport(["claude", "codex", "antigravity", "opencode-go", "copilot", "github-actions"], [], NOW),
+      { path, now: NOW },
+    );
+    let loads = 0;
+    const hit = await withCache(
+      {
+        path,
+        now: NOW + 5_000,
+        ttlMs: 60_000,
+        excludeFamilies: new Set(["claude", "codex", "antigravity", "opencode-go"]),
+        requiredFamilies: [],
+      },
+      async () => {
+        loads += 1;
+        return makeReport(["copilot"]);
+      },
+    );
+    assert.equal(hit.cached, true);
+    assert.equal(loads, 0);
+    assert.deepEqual(Object.keys(hit.report.byFamily), ["copilot"]);
+    assert.deepEqual(hit.report.providers.map((p) => p.family), ["copilot"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L1-3: short-TTL partial withCache preserves still-fresh sibling families for default-TTL readers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-l1-3-"));
+  const path = join(dir, "usage.json");
+  try {
+    writeCache(makeReport(["claude", "codex", "antigravity", "opencode-go"], [], NOW), { path, now: NOW });
+    // 20s later, a --watch 5 claude partial refresh misses its 5s TTL and rewrites claude;
+    // codex/antigravity/opencode-go (20s old < 60s DEFAULT_TTL_MS) must be preserved!
+    const refreshed = await withCache(
+      { path, now: NOW + 20_000, ttlMs: 5_000, families: ["claude"] },
+      async () => makeReport(["claude"], [], NOW + 20_000),
+    );
+    assert.equal(refreshed.cached, false);
+
+    const fullHit = readCache({ path, now: NOW + 25_000, ttlMs: 60_000 });
+    assert.ok(fullHit);
+    assert.deepEqual(
+      Object.keys(fullHit.report.byFamily).sort(),
+      ["antigravity", "claude", "codex", "opencode-go"],
+      "short-TTL partial refresh must not evict still-fresh siblings",
+    );
+    assert.equal(fullHit.familySavedAt.claude, NOW + 20_000);
+    assert.equal(fullHit.familySavedAt.codex, NOW);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L1-8, P1-4, L1-10: readCache expires future-skewed caches, shares provider/byFamily refs, and mergeReportIntoCache preserves claudeSource", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-cache-l1-8-"));
+  const path = join(dir, "usage.json");
+  try {
+    // Future-dated cache (> 60s ahead of now) is treated as expired; small skew (< 60s) clamps ageMs to 0.
+    writeCache(makeReport(["claude", "codex"], [], NOW + 120_000), { path, now: NOW + 120_000 });
+    assert.equal(readCache({ path, now: NOW, ttlMs: 60_000 }), null, "cache >60s in the future must expire");
+
+    writeCache(makeReport(["claude", "codex"], [], NOW + 10_000), { path, now: NOW + 10_000 });
+    const slightSkew = readCache({ path, now: NOW, ttlMs: 60_000 });
+    assert.ok(slightSkew);
+    assert.equal(slightSkew.ageMs, 0, "ageMs must clamp to >= 0");
+    assert.strictEqual(
+      slightSkew.report.byFamily.claude[0],
+      slightSkew.report.providers[0],
+      "readCache must re-link byFamily to share provider object references",
+    );
+
+    const existing = { ...makeReport(["claude", "codex"], [], NOW), claudeSource: "claude-code" };
+    const partialCodex = { ...makeReport(["codex"], [], NOW + 5_000), claudeSource: null };
+    const merged = mergeReportIntoCache(existing, partialCodex);
+    assert.equal(merged.claudeSource, "claude-code", "partial merge without claude must preserve claudeSource");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-1, P1-5, P1-7: isWarmHealthyReport accepts notConfigured, skipCachedHistory skips cache hits only, and enrichCachedTransientIncidents fast-returns", async () => {
+  assert.equal(
+    isWarmHealthyReport({
+      providers: [
+        { family: "claude", ok: true },
+        { family: "opencode-go", ok: false, notConfigured: true },
+      ],
+    }),
+    true,
+    "notConfigured providers must still qualify for the warm-healthy fast path",
+  );
+  assert.equal(
+    isWarmHealthyReport({
+      providers: [
+        { family: "claude", ok: true },
+        { family: "codex", ok: false, notConfigured: false, error: "HTTP 503" },
+      ],
+    }),
+    false,
+  );
+
+  const healthyReport = makeReport(["claude"], [], NOW);
+  assert.strictEqual(
+    await enrichCachedTransientIncidents(healthyReport, { now: NOW }),
+    healthyReport,
+    "healthy report returns same reference immediately",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-report-p1-5-"));
+  try {
+    const historyPath = join(dir, ".local", "state", "pi-quota", "history.json");
+    let collectCalls = 0;
+    const collectFn = async () => {
+      collectCalls += 1;
+      return makeReport(["claude"], [], NOW);
+    };
+
+    // Cache miss with skipCachedHistory: true STILL records history.
+    const first = await loadQuotaReport({
+      home: dir,
+      env: {},
+      now: NOW,
+      families: ["claude"],
+      skipCachedHistory: true,
+      collectFn,
+    });
+    assert.equal(first.cached, false);
+    assert.equal(collectCalls, 1);
+    assert.equal(existsSync(historyPath), true, "cache miss must still record history");
+
+    // Seed a 2nd sample so sparkline would appear if history were attached on cache hit.
+    writeFileSync(
+      historyPath,
+      JSON.stringify({
+        version: 1,
+        series: {
+          "claude:pi:5h": [
+            { ts: NOW - 30 * 60_000, used: 10 },
+            { ts: NOW, used: 25 },
+          ],
+        },
+      }),
+    );
+
+    const second = await loadQuotaReport({
+      home: dir,
+      env: {},
+      now: NOW + 5_000,
+      families: ["claude"],
+      skipCachedHistory: true,
+      collectFn,
+    });
+    assert.equal(second.cached, true);
+    assert.equal(collectCalls, 1);
+    assert.equal(
+      second.report.providers[0].windows[0].sparkline,
+      undefined,
+      "warm cache hit with skipCachedHistory: true must skip history attachment",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

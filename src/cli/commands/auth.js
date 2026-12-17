@@ -10,6 +10,7 @@ import { loadAgyCredential } from "../../auth/agy-auth.js";
 import { describeClaudeCodeSource } from "../../auth/claude-code-auth.js";
 import { describeStore, loadCodexCliCredential, loadPiCredentials, resolveAuthPaths } from "../../auth/pi-auth.js";
 import { discoverCookieStores, findCookie, isSqliteAvailable } from "../../browser/cookies.js";
+import { redact } from "../../http.js";
 import { humanReset } from "../../model.js";
 import {
   OPENCODE_COOKIE_NAME,
@@ -136,26 +137,50 @@ export function openLogin(url, options = {}) {
 }
 
 /**
- * @param {{ stores?: import("../../browser/cookies.js").CookieStore[] }} [options]
+ * @param {{
+ *   stores?: import("../../browser/cookies.js").CookieStore[],
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   fetchFn?: typeof fetch,
+ * }} [options]
  * @returns {Promise<number>}
  */
 export async function verifyGoPlan(options = {}) {
-  const cookie = resolveCookie({ stores: options.stores, allowBrowser: true });
-  if (!cookie.found) {
-    err(`no opencode.ai session found (${cookie.detail})`);
+  const cookie = resolveCookie({
+    stores: options.stores,
+    env: options.env,
+    home: options.home,
+    allowBrowser: true,
+  });
+  if (!cookie.found || !cookie.value) {
+    err(`no opencode.ai session found (${redact(cookie.detail)})`);
     return 1;
   }
 
-  const workspace = await discoverWorkspaceId({ cookie: cookie.value, stores: options.stores });
+  const workspace = await discoverWorkspaceId({
+    cookie: cookie.value,
+    cookieName: cookie.name,
+    stores: options.stores,
+    env: options.env,
+    home: options.home,
+    fetchFn: options.fetchFn,
+  });
   if (!workspace.workspaceId) {
-    err(`session found but no workspace id (${workspace.error})`);
+    err(`session found but no workspace id (${redact(workspace.error ?? "unknown")})`);
     return 1;
   }
-  out(`  workspace: ${workspace.workspaceId}${workspace.origin ? ` (from ${workspace.origin})` : ""}`);
+  out(`  workspace: ${workspace.workspaceId}${workspace.origin ? ` (from ${redact(workspace.origin)})` : ""}`);
 
-  const plan = await readGoPlan({ cookie: cookie.value, workspaceId: workspace.workspaceId });
+  const plan = await readGoPlan({
+    cookie: cookie.value,
+    cookieName: cookie.name,
+    workspaceId: workspace.workspaceId,
+    env: options.env,
+    home: options.home,
+    fetchFn: options.fetchFn,
+  });
   if (!plan.ok) {
-    err(`  dashboard read failed: ${plan.error}`);
+    err(`  dashboard read failed: ${redact(plan.error ?? "unknown")}`);
     return 1;
   }
   out("  Go plan windows:");
@@ -196,7 +221,7 @@ export async function authOpenCode(argv, options = {}) {
 
   const paths = configPaths({ env: options.env, home: options.home });
   out("OpenCode Go session");
-  out(`  config file: ${paths.path}`);
+  out(`  config file: ${redact(paths.path)}`);
 
   if (paste) {
     const input = options.stdin ?? process.stdin;
@@ -223,11 +248,11 @@ export async function authOpenCode(argv, options = {}) {
     }
     const written = writeSecretFile(paths.path, value);
     if (!written.ok) {
-      err(`could not write ${paths.path}: ${written.error}`);
+      err(`could not write ${redact(paths.path)}: ${redact(written.error ?? "unknown")}`);
       return 2;
     }
-    out(`  stored (0600): ${paths.path}`);
-    return verifyGoPlan({});
+    out(`  stored (0600): ${redact(paths.path)}`);
+    return verifyGoPlan({ env: options.env, home: options.home });
   }
 
   const sqliteAvailable = options.sqliteAvailable ?? isSqliteAvailable();
@@ -282,7 +307,7 @@ export async function authOpenCode(argv, options = {}) {
     for (const name of OPENCODE_COOKIE_NAMES) {
       const hit = findCookie({ host: "opencode.ai", name, stores: readableStores });
       if (hit.found && hit.value) {
-        found = hit;
+        found = { ...hit, name, cookie: `${name}=${hit.value}` };
         break;
       }
     }
@@ -296,9 +321,13 @@ export async function authOpenCode(argv, options = {}) {
     return 1;
   }
 
-  out(`  session captured from ${found.store?.browser} ${found.store?.profile}`);
+  out(`  session captured from ${found.store?.browser} ${redact(found.store?.profile ?? "")}`);
   out("  the cookie is read live from the browser store; it is not copied anywhere");
-  const code = await verifyGoPlan({ stores: readableStores });
+  const code = await verifyGoPlan({
+    stores: readableStores,
+    home: options.home,
+    env: { ...(options.env ?? process.env), OPENCODE_GO_AUTH_COOKIE: found.cookie },
+  });
   if (code !== 0) {
     out("");
     out("If the workspace id could not be found, open https://opencode.ai/ once in your browser");
@@ -308,41 +337,48 @@ export async function authOpenCode(argv, options = {}) {
 }
 
 /**
+ * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
  * @returns {Promise<number>}
  */
-export async function authStatus() {
+export async function authStatus(options = {}) {
+  const env = options.env ?? process.env;
+  const home = options.home;
   out("Credential sources");
-  const paths = resolveAuthPaths({});
+  const paths = resolveAuthPaths({ env, home });
   for (const path of paths) {
     const store = describeStore(path);
-    out(`  pi store   ${path} (${store.sizeBytes ?? "?"} bytes)`);
+    out(`  pi store   ${redact(path)} (${store.sizeBytes ?? "?"} bytes)`);
   }
-  const loaded = loadPiCredentials({ paths });
+  const loaded = loadPiCredentials({ paths, env, home });
   if (loaded.credentials.length > 0) {
     out(`  pi entries ${loaded.credentials.map((c) => c.family).join(", ")}`);
   }
-  const claudeCode = describeClaudeCodeSource({});
-  out(`  claude cli ${claudeCode.ok && claudeCode.path ? `${claudeCode.path} (${claudeCode.plan ?? "oauth"})` : "not found"}`);
-  const codexCli = loadCodexCliCredential({});
-  out(`  codex cli  ${codexCli ? `${codexCli.source} (${codexCli.planType ?? "oauth"})` : "not found"}`);
-  const agyCli = loadAgyCredential({});
-  out(`  agy cli    ${agyCli ? agyCli.source : "not found"}`);
-  const hasOpenCodeKey = loaded.credentials.some((c) => c.family === "opencode-go" && Boolean(c.key || c.access)) || Boolean(process.env.OPENCODE_API_KEY);
-  const stores = discoverCookieStores({});
-  const cookie = resolveCookie({ stores });
+  const claudeCode = describeClaudeCodeSource({ env, home });
+  out(
+    `  claude cli ${claudeCode.ok && claudeCode.path ? `${redact(claudeCode.path)} (${claudeCode.plan ?? "oauth"})` : "not found"}`,
+  );
+  const codexCli = loadCodexCliCredential({ env, home });
+  out(`  codex cli  ${codexCli ? `${redact(codexCli.source)} (${codexCli.planType ?? "oauth"})` : "not found"}`);
+  const agyCli = loadAgyCredential({ env, home });
+  out(`  agy cli    ${agyCli ? redact(agyCli.source) : "not found"}`);
+  const hasOpenCodeKey =
+    loaded.credentials.some((c) => c.family === "opencode-go" && Boolean(c.key || c.access)) ||
+    Boolean(env.OPENCODE_API_KEY);
+  const stores = discoverCookieStores({ env, home });
+  const cookie = resolveCookie({ stores, env, home });
   out(
     `  opencode   ${hasOpenCodeKey ? "API key configured (GET /zen/go/v1/usage)" : "no API key"}` +
-      ` · ${cookie.found ? `cookie via ${cookie.origin} — ${cookie.detail}` : `no cookie (${cookie.detail})`}`,
+      ` · ${cookie.found ? `cookie via ${cookie.origin} — ${redact(cookie.detail)}` : `no cookie (${redact(cookie.detail)})`}`,
   );
-  const workspace = configPaths({}).workspacePath;
+  const workspace = configPaths({ env, home }).workspacePath;
   out(`  workspace  ${existsSync(workspace) ? "cached" : "not cached"}`);
 
   out("  browser stores:");
   for (const store of stores) {
     const statusLabel =
       store.readability === "plaintext" ? "readable " : store.readability === "unknown" ? "UNREADABLE" : "ENCRYPTED";
-    out(`    ${statusLabel} ${store.browser} ${store.profile}`);
-    if (store.readability !== "plaintext" && store.note) out(`              ${store.note}`);
+    out(`    ${statusLabel} ${store.browser} ${redact(store.profile)}`);
+    if (store.readability !== "plaintext" && store.note) out(`              ${redact(store.note)}`);
   }
   return 0;
 }

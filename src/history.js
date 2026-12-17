@@ -9,7 +9,7 @@
  * Never throws on unreadable/corrupt history files or unwritable state dirs.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveStateDir, writeFileAtomically } from "./fs-utils.js";
@@ -28,6 +28,100 @@ const BURN_MIN_SPAN_MS = 5 * 60_000;
 const FUTURE_SKEW_TOLERANCE_MS = 60_000;
 
 const SPARK_BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+const MAX_HISTORY_CACHE_ENTRIES = 16;
+
+/** @type {Map<string, { fingerprint: string, data: HistoryFile }>} */
+const historyFileCache = new Map();
+
+/**
+ * Defensive clone of a `HistoryFile` so callers mutating `series` never
+ * corrupt the stat-validated in-memory cache.
+ *
+ * @param {HistoryFile} data
+ * @returns {HistoryFile}
+ */
+function cloneHistoryFile(data) {
+  /** @type {Record<string, HistorySample[]>} */
+  const series = {};
+  for (const [key, list] of Object.entries(data.series)) {
+    series[key] = list.map((sample) => ({ ts: sample.ts, used: sample.used }));
+  }
+  return { version: data.version, series };
+}
+
+/**
+ * Store a parsed `HistoryFile` in the bounded stat-validated cache.
+ *
+ * @param {string} historyPath
+ * @param {string} fingerprint
+ * @param {HistoryFile} data
+ */
+function cacheHistoryFile(historyPath, fingerprint, data) {
+  if (!historyFileCache.has(historyPath) && historyFileCache.size >= MAX_HISTORY_CACHE_ENTRIES) {
+    const oldest = historyFileCache.keys().next().value;
+    if (oldest !== undefined) historyFileCache.delete(oldest);
+  }
+  historyFileCache.set(historyPath, { fingerprint, data });
+}
+
+/**
+ * Internal read-only lookup backed by a `(mtimeMs, ctimeMs, ino, size)`
+ * stat-validated cache. Callers MUST NOT mutate the returned object.
+ *
+ * @param {string} historyPath
+ * @returns {HistoryFile}
+ */
+function readHistoryCached(historyPath) {
+  let st;
+  try {
+    st = statSync(historyPath);
+  } catch {
+    historyFileCache.delete(historyPath);
+    return { version: HISTORY_VERSION, series: {} };
+  }
+  const fingerprint = `${st.mtimeMs}:${st.ctimeMs}:${st.ino}:${st.size}`;
+  const cached = historyFileCache.get(historyPath);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.data;
+  }
+
+  try {
+    const raw = readFileSync(historyPath, { encoding: "utf-8", flag: "r" });
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      historyFileCache.delete(historyPath);
+      return { version: HISTORY_VERSION, series: {} };
+    }
+    const rawSeries =
+      parsed.series && typeof parsed.series === "object" && !Array.isArray(parsed.series)
+        ? parsed.series
+        : {};
+    /** @type {Record<string, HistorySample[]>} */
+    const series = {};
+    for (const [key, list] of Object.entries(rawSeries)) {
+      if (!Array.isArray(list)) continue;
+      /** @type {HistorySample[]} */
+      const cleaned = [];
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const ts = finiteNumber(item.ts);
+        const used = clampPercent(item.used);
+        if (ts === null || ts <= 0 || used === null) continue;
+        cleaned.push({ ts: Math.round(ts), used: Math.round(used * 10) / 10 });
+      }
+      if (cleaned.length > 0) {
+        cleaned.sort((a, b) => a.ts - b.ts);
+        series[key] = cleaned.slice(-MAX_SAMPLES_PER_KEY);
+      }
+    }
+    const data = { version: HISTORY_VERSION, series };
+    cacheHistoryFile(historyPath, fingerprint, data);
+    return data;
+  } catch {
+    historyFileCache.delete(historyPath);
+    return { version: HISTORY_VERSION, series: {} };
+  }
+}
 
 /**
  * @typedef {Object} HistorySample
@@ -73,38 +167,7 @@ export function resolveHistoryPath(options = {}) {
  */
 export function readHistory(options = {}) {
   const historyPath = typeof options === "string" ? options : resolveHistoryPath(options);
-  try {
-    const raw = readFileSync(historyPath, { encoding: "utf-8", flag: "r" });
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { version: HISTORY_VERSION, series: {} };
-    }
-    const rawSeries =
-      parsed.series && typeof parsed.series === "object" && !Array.isArray(parsed.series)
-        ? parsed.series
-        : {};
-    /** @type {Record<string, HistorySample[]>} */
-    const series = {};
-    for (const [key, list] of Object.entries(rawSeries)) {
-      if (!Array.isArray(list)) continue;
-      /** @type {HistorySample[]} */
-      const cleaned = [];
-      for (const item of list) {
-        if (!item || typeof item !== "object") continue;
-        const ts = finiteNumber(item.ts);
-        const used = clampPercent(item.used);
-        if (ts === null || ts <= 0 || used === null) continue;
-        cleaned.push({ ts: Math.round(ts), used: Math.round(used * 10) / 10 });
-      }
-      if (cleaned.length > 0) {
-        cleaned.sort((a, b) => a.ts - b.ts);
-        series[key] = cleaned.slice(-MAX_SAMPLES_PER_KEY);
-      }
-    }
-    return { version: HISTORY_VERSION, series };
-  } catch {
-    return { version: HISTORY_VERSION, series: {} };
-  }
+  return cloneHistoryFile(readHistoryCached(historyPath));
 }
 
 /**
@@ -232,19 +295,29 @@ export function renderSparkline(samples, maxBars = 8) {
  *   now?: number,
  *   persist?: boolean,
  * }} [options]
- * @returns {{ historyPath: string, stateChanged: boolean, series: Record<string, HistorySample[]> }}
+ * @returns {{ historyPath: string, stateChanged: boolean, series: Record<string, HistorySample[]>, groupSuffixes: Map<number, string> }}
  */
 export function recordHistory(report, options = {}) {
   const now = Math.round(options.now ?? Date.now());
+  const futureCeiling = now + FUTURE_SKEW_TOLERANCE_MS;
   const historyPath = resolveHistoryPath(options);
-  const state = readHistory(historyPath);
+  const state = cloneHistoryFile(readHistoryCached(historyPath));
   const providers = Array.isArray(report?.providers) ? report.providers : [];
 
   let stateChanged = false;
 
-  // Prune stale keys whose most recent sample is older than 14 days.
+  // Trim future-skewed samples (backward clock jump) and prune stale keys older than 14 days.
   for (const [key, list] of Object.entries(state.series)) {
-    const latest = list[list.length - 1];
+    const trimmed = list.filter((sample) => sample.ts <= futureCeiling);
+    if (trimmed.length !== list.length) {
+      stateChanged = true;
+      if (trimmed.length === 0) {
+        delete state.series[key];
+        continue;
+      }
+      state.series[key] = trimmed;
+    }
+    const latest = trimmed[trimmed.length - 1];
     if (!latest || now - latest.ts > STALE_KEY_MS) {
       delete state.series[key];
       stateChanged = true;
@@ -263,6 +336,14 @@ export function recordHistory(report, options = {}) {
     ) {
       continue;
     }
+    let sampleTs = now;
+    if (provider.provenance === "statusline" && typeof provider.updatedAt === "string" && provider.updatedAt) {
+      const parsedUpdatedAt = Date.parse(provider.updatedAt);
+      if (Number.isFinite(parsedUpdatedAt) && parsedUpdatedAt > 0 && parsedUpdatedAt <= futureCeiling) {
+        sampleTs = Math.round(parsedUpdatedAt);
+      }
+    }
+    if (now - sampleTs > STALE_KEY_MS) continue;
     const windows = Array.isArray(provider.windows) ? provider.windows : [];
     const suffix = groupSuffixes.get(providerIndex);
     for (const win of windows) {
@@ -273,14 +354,14 @@ export function recordHistory(report, options = {}) {
       const existing = state.series[key] ?? [];
       const last = existing[existing.length - 1];
       if (last) {
-        if (now < last.ts) continue;
-        const ageMs = now - last.ts;
+        if (sampleTs < last.ts) continue;
+        const ageMs = sampleTs - last.ts;
         const diff = Math.abs(used - last.used);
         if (ageMs < MIN_SPACING_MS && diff < MIN_DELTA_PP) {
           continue;
         }
       }
-      const next = [...existing, { ts: now, used }];
+      const next = [...existing, { ts: sampleTs, used }];
       state.series[key] = next.length > MAX_SAMPLES_PER_KEY ? next.slice(-MAX_SAMPLES_PER_KEY) : next;
       stateChanged = true;
     }
@@ -292,12 +373,18 @@ export function recordHistory(report, options = {}) {
         mode: 0o600,
         dirMode: 0o700,
       });
+      try {
+        const st = statSync(historyPath);
+        cacheHistoryFile(historyPath, `${st.mtimeMs}:${st.ctimeMs}:${st.ino}:${st.size}`, cloneHistoryFile(state));
+      } catch {
+        historyFileCache.delete(historyPath);
+      }
     } catch {
       // Best-effort persistence: unwritable state dir must never break CLI or TUI.
     }
   }
 
-  return { historyPath, stateChanged, series: state.series };
+  return { historyPath, stateChanged, series: state.series, groupSuffixes };
 }
 
 /**
@@ -325,11 +412,16 @@ export function attachHistoryToReport(report, options = {}) {
   const providers = Array.isArray(report.providers) ? report.providers : null;
   if (!providers) return report;
 
-  const series =
-    options.record === false
-      ? readHistory(resolveHistoryPath(options)).series
-      : recordHistory(report, options).series;
-  const groupSuffixes = buildGroupAccountSuffixes(providers);
+  let series;
+  let groupSuffixes;
+  if (options.record === false) {
+    series = readHistoryCached(resolveHistoryPath(options)).series;
+    groupSuffixes = buildGroupAccountSuffixes(providers);
+  } else {
+    const recorded = recordHistory(report, options);
+    series = recorded.series;
+    groupSuffixes = recorded.groupSuffixes;
+  }
 
   /** @type {Map<object, import("./model.js").QuotaResult>} */
   const enrichedMap = new Map();

@@ -119,31 +119,26 @@ function sanitizeLastGoodState(state) {
   for (const [family, rawEntry] of Object.entries(state)) {
     const entry = asRecord(rawEntry);
     if (!entry) continue;
-    const nextResults = Array.isArray(entry.results)
-      ? entry.results
-          .map((item) => sanitizeOne(item))
-          .filter(/** @returns {r is import("./model.js").QuotaResult} */ (r) => r !== null)
-      : undefined;
-    const nextEntries = Array.isArray(entry.entries)
-      ? entry.entries
-          .map((rawItem) => {
-            const item = asRecord(rawItem);
-            if (!item) return null;
-            const cleanResult = sanitizeOne(item.result);
-            if (!cleanResult) return null;
-            const savedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? item.savedAt : 0;
-            return { result: cleanResult, savedAt };
-          })
-          .filter(/** @returns {e is StoredAccountEntry} */ (e) => e !== null)
-      : undefined;
-    const nextResult = sanitizeOne(entry.result) ?? nextResults?.[0] ?? nextEntries?.[0]?.result ?? null;
-    if (!nextResult) continue;
-    const savedAt = typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt) ? entry.savedAt : 0;
+    const normalizedEntries = storedEntriesFor(/** @type {StoredFamilyState} */ (/** @type {unknown} */ (entry)));
+    /** @type {StoredAccountEntry[]} */
+    const nextEntries = [];
+    for (const item of normalizedEntries) {
+      const cleanResult = sanitizeOne(item.result);
+      if (!cleanResult) continue;
+      const savedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? item.savedAt : 0;
+      nextEntries.push({ result: cleanResult, savedAt });
+    }
+    if (nextEntries.length === 0) continue;
+    const nextResults = nextEntries.map((item) => item.result);
+    const savedAt =
+      typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt)
+        ? entry.savedAt
+        : Math.max(...nextEntries.map((item) => item.savedAt));
     sanitized[family] = {
-      ...(nextResults && nextResults.length > 0 ? { results: nextResults } : {}),
-      result: nextResult,
+      results: nextResults,
+      result: nextResults[0],
       savedAt,
-      ...(nextEntries && nextEntries.length > 0 ? { entries: nextEntries } : {}),
+      entries: nextEntries,
     };
   }
   return sanitized;

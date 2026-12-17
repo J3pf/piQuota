@@ -316,3 +316,67 @@ test("attachHistoryToReport with record: false reads history strictly read-only 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P1-5 & L1-6: readHistory stat-cache clones safely, trims backward clock skew, and deduplicates statusline updatedAt", () => {
+  const dir = tempDir();
+  const historyPath = join(dir, "history.json");
+  try {
+    // 1. Stat-validated cache returns defensive clones so caller mutation never leaks.
+    const r0 = recordHistory(makeReport(20), { historyPath, now: BASE_NOW });
+    assert.ok(r0.groupSuffixes instanceof Map, "recordHistory returns groupSuffixes for reuse");
+    const firstRead = readHistory({ historyPath });
+    firstRead.series["claude:pi:5h"].push({ ts: BASE_NOW + 999_000, used: 99 });
+    const secondRead = readHistory({ historyPath });
+    assert.equal(secondRead.series["claude:pi:5h"].length, 1, "cached history must not be mutated by callers");
+
+    // 2. Backward clock skew: future-dated samples (> now + 60s) are trimmed so recording recovers.
+    writeFileSync(
+      historyPath,
+      JSON.stringify({
+        version: 1,
+        series: {
+          "claude:pi:5h": [
+            { ts: BASE_NOW - 60_000, used: 15 },
+            { ts: BASE_NOW + 600_000, used: 90 },
+          ],
+        },
+      }),
+    );
+    const recovered = recordHistory(makeReport(25), { historyPath, now: BASE_NOW });
+    assert.equal(recovered.stateChanged, true);
+    assert.deepEqual(recovered.series["claude:pi:5h"], [
+      { ts: BASE_NOW - 60_000, used: 15 },
+      { ts: BASE_NOW, used: 25 },
+    ]);
+
+    // 3. Statusline provenance uses provider.updatedAt so unchanged 180s snapshots don't append duplicate flat points.
+    const statuslinePath = join(dir, "statusline-history.json");
+    const snapTime = BASE_NOW;
+    const statuslineReport = makeReport(30, {
+      provenance: "statusline",
+      updatedAt: new Date(snapTime).toISOString(),
+    });
+    const s1 = recordHistory(statuslineReport, { historyPath: statuslinePath, now: snapTime + 10_000 });
+    assert.equal(s1.stateChanged, true);
+    assert.deepEqual(s1.series["claude:pi:5h"], [{ ts: snapTime, used: 30 }]);
+
+    // 70s later (past 60s cache TTL), exact same statusline snapshot must NOT append a duplicate sample.
+    const s2 = recordHistory(statuslineReport, { historyPath: statuslinePath, now: snapTime + 70_000 });
+    assert.equal(s2.stateChanged, false);
+    assert.equal(s2.series["claude:pi:5h"].length, 1);
+
+    // When a newer statusline snapshot arrives with a newer updatedAt, it DOES record.
+    const newerSnap = makeReport(35, {
+      provenance: "statusline",
+      updatedAt: new Date(snapTime + 90_000).toISOString(),
+    });
+    const s3 = recordHistory(newerSnap, { historyPath: statuslinePath, now: snapTime + 95_000 });
+    assert.equal(s3.stateChanged, true);
+    assert.deepEqual(s3.series["claude:pi:5h"], [
+      { ts: snapTime, used: 30 },
+      { ts: snapTime + 90_000, used: 35 },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -35,6 +35,7 @@ export const MAX_WATCH_INTERVAL_SEC = Math.floor(MAX_TIMER_MS / 1000);
  * @property {number} ttlMs
  * @property {number} timeoutMs
  * @property {string[]} unknown          Flags this parser does not own.
+ * @property {string[]} subcommandFlags  Subcommand-only flags encountered in argv.
  * @property {string[]} raw              Original argv.
  */
 
@@ -48,6 +49,8 @@ const SUBCOMMAND_VALUE_FLAGS = new Set(["--wait"]);
 
 /** Boolean flags owned by a subcommand. */
 const SUBCOMMAND_FLAGS = new Set(["--paste", "--no-browser", "--quiet", "-q"]);
+const AUTH_ONLY_FLAGS = new Set(["--wait", "--paste", "--no-browser"]);
+const INGEST_ONLY_FLAGS = new Set(["--quiet", "-q"]);
 
 /**
  * True when a token looks like an explicit numeric argument to `--watch`
@@ -115,6 +118,7 @@ export function parseArgs(argv, defaults = {}) {
     ttlMs: defaults.defaultTtlMs ?? 60_000,
     timeoutMs: defaults.defaultTimeoutMs ?? 15_000,
     unknown: [],
+    subcommandFlags: [],
     raw: [...argv],
   };
 
@@ -152,6 +156,7 @@ export function parseArgs(argv, defaults = {}) {
         parsed.unknown.push(...flagWithValue(arg, value));
         continue;
       }
+      parsed.subcommandFlags.push(arg);
       continue;
     }
 
@@ -239,11 +244,180 @@ export function parseArgs(argv, defaults = {}) {
         break;
       default:
         // Owned by a subcommand, which reads it from `raw` itself.
-        if (SUBCOMMAND_FLAGS.has(arg)) break;
+        if (SUBCOMMAND_FLAGS.has(arg)) {
+          parsed.subcommandFlags.push(arg);
+          break;
+        }
         if (arg.startsWith("-")) parsed.unknown.push(arg);
         else parsed.positionals.push(arg);
     }
   }
 
   return parsed;
+}
+
+/**
+ * Collect the CLI names of disallowed boolean flags currently enabled on `parsed`.
+ *
+ * @param {ParsedArgs} parsed
+ * @param {Array<[keyof ParsedArgs, string]>} disallowed
+ * @returns {string[]}
+ */
+function activeFlags(parsed, disallowed) {
+  /** @type {string[]} */
+  const hit = [];
+  for (const [prop, label] of disallowed) {
+    if (parsed[prop] === true) hit.push(label);
+  }
+  return hit;
+}
+
+/**
+ * Validate cross-flag and subcommand argument combinations after `parseArgs()`.
+ * Returns a human-readable error message for exit-code-2 rejection, or `null`
+ * when the invocation is valid.
+ *
+ * @param {ParsedArgs} parsed
+ * @returns {string | null}
+ */
+export function validateArgs(parsed) {
+  const command = parsed.positionals[0] ?? null;
+  const sub = parsed.positionals[1] ?? null;
+
+  for (const flag of parsed.subcommandFlags ?? []) {
+    if (AUTH_ONLY_FLAGS.has(flag)) {
+      if (command !== "auth" || sub !== "opencode") {
+        return `invalid flag combination: ${flag} is only supported with \`piquota auth opencode\``;
+      }
+    } else if (INGEST_ONLY_FLAGS.has(flag)) {
+      if (command !== "ingest") {
+        return `invalid flag combination: ${flag} is only supported with \`piquota ingest\``;
+      }
+    }
+  }
+
+  if (command === "mcp") {
+    if (parsed.positionals.length > 1) {
+      return `unexpected argument for mcp: ${parsed.positionals.slice(1).join(" ")}`;
+    }
+    const bad = activeFlags(parsed, [
+      ["watch", "--watch"],
+      ["json", "--json"],
+      ["waybar", "--waybar"],
+      ["compact", "--compact"],
+      ["status", "--status"],
+      ["box", "--box"],
+      ["notify", "--notify"],
+      ["syncOmarchy", "--sync-omarchy"],
+      ["incidents", "--incidents"],
+      ["all", "--all"],
+      ["explain", "--explain"],
+      ["force", "--force"],
+      ["noRefresh", "--no-refresh"],
+    ]);
+    if (bad.length > 0) {
+      return `invalid flag combination: ${bad.join(", ")} is not supported with \`piquota mcp\``;
+    }
+  }
+
+  if (command === "omarchy") {
+    if (parsed.positionals.length > 1) {
+      return `unexpected argument for omarchy: ${parsed.positionals.slice(1).join(" ")}`;
+    }
+    const bad = activeFlags(parsed, [
+      ["watch", "--watch"],
+      ["json", "--json"],
+      ["waybar", "--waybar"],
+      ["compact", "--compact"],
+      ["status", "--status"],
+      ["box", "--box"],
+      ["explain", "--explain"],
+      ["syncOmarchy", "--sync-omarchy"],
+    ]);
+    if (bad.length > 0) {
+      return `invalid flag combination: ${bad.join(", ")} is not supported with \`piquota omarchy\``;
+    }
+  }
+
+  if (command === "recommend") {
+    const bad = activeFlags(parsed, [
+      ["watch", "--watch"],
+      ["notify", "--notify"],
+      ["syncOmarchy", "--sync-omarchy"],
+      ["waybar", "--waybar"],
+      ["compact", "--compact"],
+      ["status", "--status"],
+      ["box", "--box"],
+      ["all", "--all"],
+      ["explain", "--explain"],
+    ]);
+    if (bad.length > 0) {
+      return `invalid flag combination: ${bad.join(", ")} is not supported with \`piquota recommend\``;
+    }
+  }
+
+  if (command === "auth") {
+    if (parsed.positionals.length > 2) {
+      return `unexpected argument for auth: ${parsed.positionals.slice(2).join(" ")}`;
+    }
+    const bad = activeFlags(parsed, [
+      ["watch", "--watch"],
+      ["json", "--json"],
+      ["waybar", "--waybar"],
+      ["compact", "--compact"],
+      ["status", "--status"],
+      ["box", "--box"],
+      ["notify", "--notify"],
+      ["syncOmarchy", "--sync-omarchy"],
+      ["incidents", "--incidents"],
+      ["all", "--all"],
+      ["explain", "--explain"],
+    ]);
+    if (bad.length > 0) {
+      return `invalid flag combination: ${bad.join(", ")} is not supported with \`piquota auth\``;
+    }
+  }
+
+  if (command === "gentle-pi") {
+    if (parsed.positionals.length > 2) {
+      return `unexpected argument for gentle-pi: ${parsed.positionals.slice(2).join(" ")}`;
+    }
+    const bad = activeFlags(parsed, [
+      ["watch", "--watch"],
+      ["json", "--json"],
+      ["waybar", "--waybar"],
+      ["compact", "--compact"],
+      ["status", "--status"],
+      ["box", "--box"],
+      ["notify", "--notify"],
+      ["syncOmarchy", "--sync-omarchy"],
+      ["incidents", "--incidents"],
+      ["all", "--all"],
+      ["explain", "--explain"],
+    ]);
+    if (bad.length > 0) {
+      return `invalid flag combination: ${bad.join(", ")} is not supported with \`piquota gentle-pi\``;
+    }
+  }
+
+  if (command === "ingest") {
+    const bad = activeFlags(parsed, [
+      ["watch", "--watch"],
+      ["json", "--json"],
+      ["waybar", "--waybar"],
+      ["compact", "--compact"],
+      ["status", "--status"],
+      ["box", "--box"],
+      ["notify", "--notify"],
+      ["syncOmarchy", "--sync-omarchy"],
+      ["incidents", "--incidents"],
+      ["all", "--all"],
+      ["explain", "--explain"],
+    ]);
+    if (bad.length > 0) {
+      return `invalid flag combination: ${bad.join(", ")} is not supported with \`piquota ingest\``;
+    }
+  }
+
+  return null;
 }

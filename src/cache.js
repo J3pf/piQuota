@@ -21,6 +21,9 @@ export const DEFAULT_LOCK_STALE_MS = 25_000;
 export const DEFAULT_LOCK_POLL_MS = 50;
 export const DEFAULT_LOCK_WAIT_MS = 3_000;
 
+const FUTURE_SKEW_TOLERANCE_MS = 60_000;
+const MAX_STEPPED_POLL_MS = 150;
+
 /** Extra families auto-discovered by collectQuota when no explicit family subset is requested. */
 const AUTO_DISCOVERED_FAMILIES = new Set(["copilot", "openrouter"]);
 
@@ -148,13 +151,17 @@ export function mergeReportIntoCache(existingReport, newReport) {
     }
   }
 
-  return {
+  const merged = {
     ...cleanExisting,
     ...cleanNew,
     providers,
     byFamily: mergedByFamily,
     warnings,
   };
+  if (!("claude" in newByFamily) && cleanExisting.claudeSource !== undefined) {
+    merged.claudeSource = cleanExisting.claudeSource;
+  }
+  return merged;
 }
 
 /**
@@ -216,13 +223,21 @@ export function readCache(options = {}) {
     return null;
   }
   if (!parsed || typeof parsed !== "object") return null;
-  const envelope = /** @type {{ report?: import("./engine.js").PiQuotaReport, savedAt?: unknown, partial?: unknown, excludedFamilies?: unknown, familySavedAt?: unknown }} */ (parsed);
+  const envelope = /** @type {{ report?: import("./engine.js").PiQuotaReport, savedAt?: unknown, maxTtlMs?: unknown, partial?: unknown, excludedFamilies?: unknown, familySavedAt?: unknown }} */ (parsed);
   const rawReport = envelope.report;
   if (!rawReport || !asRecord(rawReport) || !Array.isArray(rawReport.providers)) return null;
   const report = sanitizeCachedReportShape(rawReport);
 
-  const savedAt = typeof envelope.savedAt === "number" ? envelope.savedAt : null;
+  const savedAt = typeof envelope.savedAt === "number" && Number.isFinite(envelope.savedAt) ? envelope.savedAt : null;
   if (savedAt === null) return null;
+
+  const envelopeMaxTtlMs =
+    typeof envelope.maxTtlMs === "number" && Number.isFinite(envelope.maxTtlMs) && envelope.maxTtlMs > 0
+      ? envelope.maxTtlMs
+      : null;
+  const effectiveTtlMs = envelopeMaxTtlMs !== null ? Math.min(ttlMs, envelopeMaxTtlMs) : ttlMs;
+  /** @param {number} ts */
+  const isFreshTimestamp = (ts) => now - ts <= effectiveTtlMs && ts - now <= FUTURE_SKEW_TOLERANCE_MS;
 
   const excludedFamilies = Array.isArray(envelope.excludedFamilies)
     ? Array.from(
@@ -243,7 +258,8 @@ export function readCache(options = {}) {
   /** @type {Record<string, number>} */
   const allFamilySavedAt = {};
   for (const family of allFamilies) {
-    allFamilySavedAt[family] = typeof rawFamilySavedAt?.[family] === "number" ? rawFamilySavedAt[family] : savedAt;
+    const rawTs = rawFamilySavedAt?.[family];
+    allFamilySavedAt[family] = typeof rawTs === "number" && Number.isFinite(rawTs) ? rawTs : savedAt;
   }
 
   let effectiveReport = report;
@@ -253,9 +269,9 @@ export function readCache(options = {}) {
 
   if (!options.ignoreTtl) {
     if (allFamilies.length === 0) {
-      if (now - savedAt > ttlMs) return null;
+      if (!isFreshTimestamp(savedAt)) return null;
     } else {
-      const freshFamilies = allFamilies.filter((family) => now - allFamilySavedAt[family] <= ttlMs);
+      const freshFamilies = allFamilies.filter((family) => isFreshTimestamp(allFamilySavedAt[family]));
       if (freshFamilies.length === 0) return null;
       if (freshFamilies.length < allFamilies.length) {
         const freshSet = new Set(freshFamilies);
@@ -275,6 +291,31 @@ export function readCache(options = {}) {
           freshFamilies.map((family) => [family, allFamilySavedAt[family]]),
         );
         droppedExpired = true;
+      }
+    }
+  }
+
+  // Re-link deserialized `byFamily` buckets to share object references with
+  // `providers` so window refresh and downstream export sanitization do not
+  // recompute every window twice.
+  if (effectiveReport.byFamily && typeof effectiveReport.byFamily === "object") {
+    /** @type {Map<string, import("./model.js").QuotaResult[]>} */
+    const providersByFamily = new Map();
+    for (const provider of effectiveReport.providers) {
+      const fam = typeof provider.family === "string" ? provider.family : "";
+      let bucket = providersByFamily.get(fam);
+      if (!bucket) {
+        bucket = [];
+        providersByFamily.set(fam, bucket);
+      }
+      bucket.push(provider);
+    }
+    for (const [family, list] of Object.entries(effectiveReport.byFamily)) {
+      if (!Array.isArray(list)) continue;
+      const bucket = providersByFamily.get(family);
+      if (!bucket || bucket.length !== list.length) continue;
+      for (let i = 0; i < list.length; i += 1) {
+        list[i] = bucket[i];
       }
     }
   }
@@ -308,10 +349,12 @@ export function readCache(options = {}) {
   }
 
   const survivingTimestamps = Object.values(survivingFamilySavedAt);
-  const ageMs =
+  const ageMs = Math.max(
+    0,
     !options.ignoreTtl && survivingTimestamps.length > 0
       ? now - Math.min(...survivingTimestamps)
-      : now - savedAt;
+      : now - savedAt,
+  );
 
   return {
     report: effectiveReport,
@@ -329,6 +372,7 @@ export function readCache(options = {}) {
  *   path?: string,
  *   now?: number,
  *   ttlMs?: number,
+ *   maxTtlMs?: number,
  *   merge?: boolean,
  *   partial?: boolean,
  *   excludedFamilies?: Iterable<string>,
@@ -362,7 +406,7 @@ export function writeCache(report, options = {}) {
         familySavedAt: options.existingFamilySavedAt ?? {},
       };
     } else {
-      existing = readCache({ ...options, path, now, ttlMs, ignoreTtl: false });
+      existing = readCache({ ...options, path, now, ttlMs: Math.max(ttlMs, DEFAULT_TTL_MS), ignoreTtl: false });
     }
   }
 
@@ -411,8 +455,14 @@ export function writeCache(report, options = {}) {
     .filter((fam) => !finalFamilies.has(fam))
     .sort();
 
+  const maxTtlMs =
+    typeof options.maxTtlMs === "number" && Number.isFinite(options.maxTtlMs) && options.maxTtlMs > 0
+      ? options.maxTtlMs
+      : undefined;
+
   const payload = JSON.stringify({
     savedAt: now,
+    ...(maxTtlMs !== undefined ? { maxTtlMs } : {}),
     partial: finalPartial,
     excludedFamilies: finalExcludedFamilies,
     familySavedAt,
@@ -575,10 +625,23 @@ function registerAcquiredLock(lockPath, nonce) {
  *
  * @param {string} lockPath
  * @param {string} nonce
+ * @param {boolean} [ensureDir]
  */
-function createLockFile(lockPath, nonce) {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const fd = openSync(lockPath, "wx", 0o600);
+function createLockFile(lockPath, nonce, ensureDir = true) {
+  if (ensureDir) {
+    mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  }
+  let fd;
+  try {
+    fd = openSync(lockPath, "wx", 0o600);
+  } catch (error) {
+    if (!ensureDir && /** @type {{ code?: string }} */ (error)?.code === "ENOENT") {
+      mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+      fd = openSync(lockPath, "wx", 0o600);
+    } else {
+      throw error;
+    }
+  }
   let wrote = false;
   try {
     const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce });
@@ -595,16 +658,33 @@ function createLockFile(lockPath, nonce) {
 }
 
 /**
+ * Cheap stat fingerprint (`mtimeMs:size:ino`) for detecting external atomic
+ * updates to `usage.json` without re-reading and re-parsing JSON on every poll.
+ *
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+function statFingerprint(filePath) {
+  try {
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Try to acquire the single-flight fetch lock, evicting a stale or dead-PID lock once.
  *
  * @param {string} lockPath
  * @param {number} lockStaleMs
+ * @param {boolean} [ensureDir]
  * @returns {{ acquired: boolean, lockPath?: string, nonce?: string, busy?: boolean }}
  */
-function tryAcquireFetchLock(lockPath, lockStaleMs) {
+function tryAcquireFetchLock(lockPath, lockStaleMs, ensureDir = true) {
   const nonce = randomBytes(8).toString("hex");
   try {
-    createLockFile(lockPath, nonce);
+    createLockFile(lockPath, nonce, ensureDir);
     return registerAcquiredLock(lockPath, nonce);
   } catch (error) {
     if (/** @type {{ code?: string }} */ (error)?.code !== "EEXIST") {
@@ -615,7 +695,7 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
   const info = readLockInfo(lockPath);
   if (info === null) {
     try {
-      createLockFile(lockPath, nonce);
+      createLockFile(lockPath, nonce, false);
       return registerAcquiredLock(lockPath, nonce);
     } catch (error) {
       if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
@@ -638,7 +718,7 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
   /** @type {{ acquired: true, lockPath: string, nonce: string } | null} */
   let evictLock = null;
   try {
-    createLockFile(evictPath, evictNonce);
+    createLockFile(evictPath, evictNonce, false);
     evictLock = registerAcquiredLock(evictPath, evictNonce);
   } catch (error) {
     if (/** @type {{ code?: string }} */ (error)?.code !== "EEXIST") {
@@ -650,7 +730,7 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
         rmSync(evictPath, { force: true });
       } catch {}
       try {
-        createLockFile(evictPath, evictNonce);
+        createLockFile(evictPath, evictNonce, false);
         evictLock = registerAcquiredLock(evictPath, evictNonce);
       } catch (retryError) {
         if (/** @type {{ code?: string }} */ (retryError)?.code === "EEXIST") {
@@ -674,7 +754,7 @@ function tryAcquireFetchLock(lockPath, lockStaleMs) {
       } catch {}
     }
     try {
-      createLockFile(lockPath, nonce);
+      createLockFile(lockPath, nonce, false);
       return registerAcquiredLock(lockPath, nonce);
     } catch (error) {
       if (/** @type {{ code?: string }} */ (error)?.code === "EEXIST") {
@@ -760,7 +840,7 @@ function findMatchingCacheHit(options, query, now) {
       .filter((ts) => typeof ts === "number");
     const ageMs =
       requestedTimestamps.length > 0
-        ? now - Math.min(...requestedTimestamps)
+        ? Math.max(0, now - Math.min(...requestedTimestamps))
         : existingHit.ageMs;
     return { report: filteredReport, cached: true, ageMs };
   }
@@ -786,13 +866,16 @@ function findMatchingCacheHit(options, query, now) {
       byFamily: filteredByFamily,
       warnings: filterWarningsForFamilies(existingHit.report.warnings, allowedSet, cachedFamilies),
     };
-    const ageFamilies = query.hasRequired && query.required ? query.required : Object.keys(filteredByFamily);
+    const ageFamilies =
+      query.hasRequired && query.required && query.required.length > 0
+        ? query.required
+        : Object.keys(filteredByFamily);
     const requiredTimestamps = ageFamilies
       .map((fam) => existingHit.familySavedAt?.[fam])
       .filter((ts) => typeof ts === "number");
     const ageMs =
       requiredTimestamps.length > 0
-        ? now - Math.min(...requiredTimestamps)
+        ? Math.max(0, now - Math.min(...requiredTimestamps))
         : existingHit.ageMs;
     return { report: filteredReport, cached: true, ageMs };
   }
@@ -836,11 +919,10 @@ export async function withCache(options, loader) {
       : [],
   );
   const hasExclusions = excludeSet.size > 0;
-  const required =
-    Array.isArray(options.requiredFamilies) && options.requiredFamilies.length > 0
-      ? options.requiredFamilies.filter((fam) => !excludeSet.has(fam))
-      : null;
-  const hasRequired = Array.isArray(required) && required.length > 0;
+  const hasRequired = Array.isArray(options.requiredFamilies);
+  const required = hasRequired
+    ? options.requiredFamilies.filter((fam) => !excludeSet.has(fam))
+    : null;
   const query = { requested, isPartial, excludeSet, hasExclusions, required, hasRequired };
 
   if (!options.force) {
@@ -853,6 +935,7 @@ export async function withCache(options, loader) {
   let lock = null;
 
   if (useLock) {
+    const cachePath = options.path ?? resolveCachePath(options);
     const lockPath = resolveFetchLockPath(options);
     const lockStaleMs =
       typeof options.lockStaleMs === "number" && Number.isFinite(options.lockStaleMs) && options.lockStaleMs > 0
@@ -867,16 +950,33 @@ export async function withCache(options, loader) {
         ? options.lockWaitMs
         : DEFAULT_LOCK_WAIT_MS;
 
-    lock = tryAcquireFetchLock(lockPath, lockStaleMs);
+    try {
+      mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+    } catch {
+      // Fall through: tryAcquireFetchLock degrades gracefully when dir cannot be created.
+    }
+
+    lock = tryAcquireFetchLock(lockPath, lockStaleMs, false);
     if (!lock.acquired && lock.busy) {
+      let lastCacheFp = statFingerprint(cachePath);
+      const maxDelayMs = Math.max(MAX_STEPPED_POLL_MS, lockPollMs);
+      let attempt = 0;
       const deadline = Date.now() + lockWaitMs;
       while (Date.now() < deadline) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await sleepMs(Math.min(lockPollMs, remaining));
-        const polledHit = findMatchingCacheHit(options, query, options.now ?? Date.now());
-        if (polledHit) return polledHit;
-        const retry = tryAcquireFetchLock(lockPath, lockStaleMs);
+        const steppedDelayMs = Math.min(maxDelayMs, lockPollMs * Math.min(3, attempt + 1));
+        attempt += 1;
+        await sleepMs(Math.min(steppedDelayMs, remaining));
+        const nextCacheFp = statFingerprint(cachePath);
+        if (nextCacheFp !== lastCacheFp) {
+          lastCacheFp = nextCacheFp;
+          if (nextCacheFp !== null) {
+            const polledHit = findMatchingCacheHit(options, query, options.now ?? Date.now());
+            if (polledHit) return polledHit;
+          }
+        }
+        const retry = tryAcquireFetchLock(lockPath, lockStaleMs, false);
         if (retry.acquired) {
           lock = retry;
           const postAcquireHit = findMatchingCacheHit(options, query, options.now ?? Date.now());
@@ -900,18 +1000,18 @@ export async function withCache(options, loader) {
     const writeNow = options.now ?? Date.now();
     const effectiveTtlMs =
       typeof options.ttlMs === "number" && Number.isFinite(options.ttlMs) ? options.ttlMs : DEFAULT_TTL_MS;
-    const cacheWriteNow =
-      isAllTransientFailureReport(report) && effectiveTtlMs > TRANSIENT_ONLY_TTL_MS
-        ? writeNow - (effectiveTtlMs - TRANSIENT_ONLY_TTL_MS)
-        : writeNow;
     const shouldMerge = isPartial || hasExclusions || Boolean(options.merge);
     const isWritePartial = isPartial || Boolean(options.partial);
     const freshExisting = shouldMerge
-      ? readCache({ ...options, now: writeNow, ignoreTtl: false })
+      ? readCache({ ...options, now: writeNow, ttlMs: Math.max(effectiveTtlMs, DEFAULT_TTL_MS), ignoreTtl: false })
       : null;
+    const transientOnly =
+      isAllTransientFailureReport(report) &&
+      (!freshExisting?.report || isAllTransientFailureReport(freshExisting.report));
     writeCache(report, {
       ...options,
-      now: cacheWriteNow,
+      now: writeNow,
+      maxTtlMs: transientOnly ? TRANSIENT_ONLY_TTL_MS : undefined,
       merge: shouldMerge,
       partial: isWritePartial,
       excludedFamilies: hasExclusions ? excludeSet : undefined,

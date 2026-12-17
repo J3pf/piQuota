@@ -22,8 +22,8 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { runWatchLoop } from "../bin/piquota.js";
-import { MAX_TIMER_MS, MAX_WATCH_INTERVAL_SEC, parseArgs } from "../src/cli/args.js";
+import { runWatchLoop, tickReportCountdowns } from "../bin/piquota.js";
+import { MAX_TIMER_MS, MAX_WATCH_INTERVAL_SEC, parseArgs, validateArgs } from "../src/cli/args.js";
 import { authOpenCode, openLogin } from "../src/cli/commands/auth.js";
 import { FAMILIES, enabledFamilies } from "../src/engine.js";
 import { explainData, explainLines, resolveFamilies } from "../src/cli/explain.js";
@@ -34,7 +34,7 @@ import {
   resolveFamilies as coreResolveFamilies,
 } from "../src/families.js";
 import { FAMILY_ALIASES } from "../src/cli/explain.js";
-import { sanitizeReportForExport } from "../src/model.js";
+import { computeWindowPace, sanitizeReportForExport } from "../src/model.js";
 import { recordBackoff } from "../src/providers/backoff.js";
 import { ansiPalette } from "../src/render/theme.js";
 
@@ -1286,6 +1286,129 @@ test("openLogin validates URL scheme/metacharacters and authOpenCode --paste enf
     const crCookie = Readable.from(["session_part_1\rX-Injected: yes"]);
     const crCode = await authOpenCode(["auth", "opencode", "--paste"], { stdin: crCookie, home, env: {} });
     assert.equal(crCode, 2, "authOpenCode --paste must reject embedded CR in cookie");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("L1-7 & P1-3: tickReportCountdowns updates byFamily, runWatchLoop advances ageMs, guards slow ticks, and honors clearScreen: false", async () => {
+  const baseNow = 1_800_000_000_000;
+  const provider = {
+    family: "claude",
+    windows: [
+      {
+        id: "5h",
+        label: "5h window",
+        usedPercent: 40,
+        remainingPercent: 60,
+        resetsAt: new Date(baseNow + 3600_000).toISOString(),
+        resetsInSec: 3600,
+        windowSeconds: 18_000,
+      },
+    ],
+  };
+  const initialReport = {
+    providers: [provider],
+    byFamily: { claude: [provider] },
+  };
+  const ticked = tickReportCountdowns(initialReport, baseNow, baseNow + 60_000, computeWindowPace);
+  assert.equal(ticked.providers[0].windows[0].resetsInSec, 3540);
+  assert.equal(ticked.byFamily.claude[0].windows[0].resetsInSec, 3540, "byFamily must be rebuilt from ticked providers");
+  assert.strictEqual(ticked.byFamily.claude[0], ticked.providers[0]);
+
+  // runWatchLoop advances ageMs on countdown ticks and prevents overlapping slow renders.
+  let fakeNow = baseNow;
+  /** @type {number[]} */
+  const seenAges = [];
+  let inFlight = 0;
+  let maxOverlap = 0;
+  /** @type {string[]} */
+  const written = [];
+  const code = await runWatchLoop({
+    intervalSec: 0.12,
+    tickMs: 15,
+    maxTicks: 2,
+    isTty: true,
+    clearScreen: false,
+    handleSignals: false,
+    nowFn: () => fakeNow,
+    write: (chunk) => written.push(chunk),
+    fetchCycle: async () => ({ report: initialReport, cached: true, ageMs: 5_000 }),
+    renderFrame: async (_report, meta) => {
+      inFlight += 1;
+      maxOverlap = Math.max(maxOverlap, inFlight);
+      seenAges.push(meta.ageMs);
+      fakeNow += 2_000;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      inFlight -= 1;
+      return "ok";
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(maxOverlap, 1, "countdown renders must never overlap");
+  assert.ok(seenAges.some((age) => age > 5_000), `countdown tick must advance ageMs (saw ${seenAges.join(",")})`);
+  assert.equal(
+    written.some((chunk) => chunk.includes("\u001b[2J")),
+    false,
+    "clearScreen: false must suppress ANSI screen clear escapes",
+  );
+});
+
+test("L1-10 & L1-9: case-insensitive ALL, incompatible flag combination rejection (exit 2), and authStatus path redaction", async () => {
+  assert.deepEqual(resolveFamilies(["ALL"]), { families: [], unknown: [], explicit: false });
+  assert.deepEqual(resolveFamilies(["All", "claude"]), { families: ["claude"], unknown: [], explicit: true });
+
+  // Unit-check validateArgs on clearly incompatible combinations.
+  for (const argv of [
+    ["mcp", "--watch"],
+    ["mcp", "--json"],
+    ["mcp", "--waybar"],
+    ["omarchy", "--watch"],
+    ["omarchy", "--json"],
+    ["omarchy", "--waybar"],
+    ["recommend", "--notify"],
+    ["recommend", "--sync-omarchy"],
+    ["auth", "status", "extra"],
+    ["gentle-pi", "status", "extra"],
+    ["claude", "--paste"],
+    ["claude", "--no-browser"],
+    ["claude", "--wait", "10"],
+    ["claude", "--quiet"],
+    ["claude", "-q"],
+  ]) {
+    const errMsg = validateArgs(parseArgs(argv));
+    assert.ok(errMsg, `expected validateArgs to reject ${argv.join(" ")}`);
+  }
+
+  // Spot-check CLI exit 2 enforcement.
+  for (const argv of [
+    ["mcp", "--json"],
+    ["omarchy", "--waybar"],
+    ["recommend", "--notify"],
+    ["auth", "status", "extra"],
+    ["claude", "--paste"],
+    ["claude", "--quiet"],
+  ]) {
+    const res = runCli(argv);
+    assert.equal(res.status, 2, `CLI must exit 2 for ${argv.join(" ")}, got ${res.status}`);
+  }
+
+  // L1-9: authStatus redacts email-bearing store paths.
+  const home = mkdtempSync(join(tmpdir(), "pi-quota-auth-status-"));
+  try {
+    const emailHome = join(home, "alice@corp.example");
+    const piDir = join(emailHome, ".pi", "agent");
+    mkdirSync(piDir, { recursive: true });
+    writeFileSync(join(piDir, "auth.json"), JSON.stringify({}), "utf-8");
+
+    const statusRes = runCli(["auth", "status"], { home: emailHome });
+    assert.equal(statusRes.status, 0, `stderr was: ${statusRes.stderr}`);
+    assert.equal(
+      statusRes.stdout.includes("alice@corp.example"),
+      false,
+      "auth status must redact email-bearing paths",
+    );
+    assert.match(statusRes.stdout, /<email>/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

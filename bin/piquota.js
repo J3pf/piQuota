@@ -22,7 +22,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { MAX_TIMER_MS, parseArgs } from "../src/cli/args.js";
+import { MAX_TIMER_MS, parseArgs, validateArgs } from "../src/cli/args.js";
 import { err, out } from "../src/cli/output.js";
 import { readPackageVersion } from "../src/version.js";
 
@@ -139,32 +139,65 @@ Client config snippet (Claude Code / Codex / Cursor / Pi):
  * @param {number} fetchedAtMs
  * @param {number} nowMs
  */
-function tickReportCountdowns(report, fetchedAtMs, nowMs, computePace) {
+export function tickReportCountdowns(report, fetchedAtMs, nowMs, computePace) {
   if (!report || !Array.isArray(report.providers)) return report;
   const elapsedSec = Math.max(0, Math.floor((nowMs - fetchedAtMs) / 1000));
-  return {
-    ...report,
-    providers: report.providers.map((provider) => {
-      if (!provider || !Array.isArray(provider.windows)) return provider;
-      return {
-        ...provider,
-        windows: provider.windows.map((win) => {
-          if (!win || typeof win !== "object") return win;
-          if (typeof win.resetsAt === "string" && win.resetsAt) {
-            const target = Date.parse(win.resetsAt);
-            if (Number.isFinite(target)) {
-              const updated = { ...win, resetsInSec: Math.max(0, Math.round((target - nowMs) / 1000)) };
-              return { ...updated, pace: computePace(updated, nowMs) };
-            }
-          }
-          if (typeof win.resetsInSec === "number" && Number.isFinite(win.resetsInSec)) {
-            const updated = { ...win, resetsInSec: Math.max(0, win.resetsInSec - elapsedSec) };
+  /** @type {Map<object, any>} */
+  const tickedMap = new Map();
+  /** @type {Map<string, any[]>} */
+  const tickedByFamily = new Map();
+  const providers = report.providers.map((provider) => {
+    if (!provider || !Array.isArray(provider.windows)) return provider;
+    const next = {
+      ...provider,
+      windows: provider.windows.map((win) => {
+        if (!win || typeof win !== "object") return win;
+        if (typeof win.resetsAt === "string" && win.resetsAt) {
+          const target = Date.parse(win.resetsAt);
+          if (Number.isFinite(target)) {
+            const updated = { ...win, resetsInSec: Math.max(0, Math.round((target - nowMs) / 1000)) };
             return { ...updated, pace: computePace(updated, nowMs) };
           }
-          return win;
-        }),
-      };
-    }),
+        }
+        if (typeof win.resetsInSec === "number" && Number.isFinite(win.resetsInSec)) {
+          const updated = { ...win, resetsInSec: Math.max(0, win.resetsInSec - elapsedSec) };
+          return { ...updated, pace: computePace(updated, nowMs) };
+        }
+        return win;
+      }),
+    };
+    tickedMap.set(provider, next);
+    const fam = typeof next.family === "string" ? next.family : "";
+    let bucket = tickedByFamily.get(fam);
+    if (!bucket) {
+      bucket = [];
+      tickedByFamily.set(fam, bucket);
+    }
+    bucket.push(next);
+    return next;
+  });
+
+  const byFamily =
+    report.byFamily && typeof report.byFamily === "object"
+      ? Object.fromEntries(
+          Object.entries(report.byFamily).map(([family, list]) => {
+            if (!Array.isArray(list)) return [family, list];
+            const bucket = tickedByFamily.get(family) ?? [];
+            return [
+              family,
+              list.map((item, idx) => {
+                if (!item || typeof item !== "object") return item;
+                return tickedMap.get(item) ?? bucket[idx] ?? item;
+              }),
+            ];
+          }),
+        )
+      : report.byFamily;
+
+  return {
+    ...report,
+    providers,
+    byFamily,
   };
 }
 
@@ -181,6 +214,7 @@ function tickReportCountdowns(report, fetchedAtMs, nowMs, computePace) {
  *   renderFrame: (report: any, meta: { cached: boolean, ageMs: number }) => Promise<string> | string,
  *   onCycle?: (result: { report: any, cached: boolean, ageMs: number }) => Promise<void> | void,
  *   isTty?: boolean,
+ *   clearScreen?: boolean,
  *   write?: (chunk: string) => void,
  *   stdout?: NodeJS.EventEmitter,
  *   maxTicks?: number,
@@ -197,6 +231,7 @@ export async function runWatchLoop(options) {
   ]);
   const intervalMs = Math.min(MAX_TIMER_MS, Math.max(10, Math.round((options.intervalSec || 30) * 1000)));
   const isTty = options.isTty ?? Boolean(process.stdout.isTTY);
+  const clearScreen = options.clearScreen ?? isTty;
   const stdoutStream = options.stdout ?? process.stdout;
   const write = options.write ?? ((chunk) => process.stdout.write(chunk));
   const maxTicks = typeof options.maxTicks === "number" && options.maxTicks > 0 ? options.maxTicks : Infinity;
@@ -207,6 +242,10 @@ export async function runWatchLoop(options) {
   return new Promise((resolveLoop) => {
     let stopped = false;
     let ticks = 0;
+    let generation = 0;
+    let rendering = false;
+    /** @type {Promise<void> | null} */
+    let activeRender = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let refreshTimer = null;
     /** @type {ReturnType<typeof setInterval> | null} */
@@ -258,10 +297,10 @@ export async function runWatchLoop(options) {
       process.on("SIGTERM", onSignal);
     }
 
-    const emitFrame = async (report, meta) => {
+    const emitFrame = async (report, meta, expectedGeneration) => {
       const frame = await options.renderFrame(report, meta);
-      if (stopped) return;
-      if (isTty) {
+      if (stopped || (expectedGeneration !== undefined && expectedGeneration !== generation)) return;
+      if (clearScreen) {
         write("\u001b[2J\u001b[H");
       }
       write(frame.endsWith("\n") ? frame : `${frame}\n`);
@@ -269,6 +308,8 @@ export async function runWatchLoop(options) {
 
     const cycle = async () => {
       if (stopped) return;
+      generation += 1;
+      const cycleGen = generation;
       clearTimers();
       try {
         const result = await options.fetchCycle(ticks);
@@ -283,7 +324,11 @@ export async function runWatchLoop(options) {
           await options.onCycle(result);
         }
         if (stopped) return;
-        await emitFrame(result.report, { cached: result.cached, ageMs: result.ageMs });
+        if (activeRender) {
+          await activeRender;
+          if (stopped) return;
+        }
+        await emitFrame(result.report, { cached: result.cached, ageMs: result.ageMs }, cycleGen);
       } catch (error) {
         if (!stopped) {
           if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
@@ -301,16 +346,24 @@ export async function runWatchLoop(options) {
       }
       if (tickMs > 0 && lastSnapshot) {
         countdownTimer = setInterval(() => {
-          if (stopped || !lastSnapshot) return;
-          const ticked = tickReportCountdowns(lastSnapshot.report, lastSnapshot.fetchedAtMs, nowFn(), computeWindowPace);
-          emitFrame(ticked, { cached: lastSnapshot.cached, ageMs: lastSnapshot.ageMs }).catch((error) => {
-            if (stopped) return;
-            if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
-              stop(0);
-              return;
-            }
-            err(`watch render failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`);
-          });
+          if (stopped || !lastSnapshot || rendering) return;
+          rendering = true;
+          const nowMs = nowFn();
+          const ticked = tickReportCountdowns(lastSnapshot.report, lastSnapshot.fetchedAtMs, nowMs, computeWindowPace);
+          const liveAgeMs = lastSnapshot.ageMs + Math.max(0, nowMs - lastSnapshot.fetchedAtMs);
+          activeRender = emitFrame(ticked, { cached: lastSnapshot.cached, ageMs: liveAgeMs }, cycleGen)
+            .catch((error) => {
+              if (stopped) return;
+              if (/** @type {{ code?: string }} */ (error)?.code === "EPIPE") {
+                stop(0);
+                return;
+              }
+              err(`watch render failed: ${redact(/** @type {{ message?: string }} */ (error)?.message ?? error)}`);
+            })
+            .finally(() => {
+              rendering = false;
+              activeRender = null;
+            });
         }, tickMs);
         countdownTimer.unref?.();
       }
@@ -357,6 +410,13 @@ async function main() {
   if (args.unknown.length > 0) {
     err(`unknown flag: ${args.unknown.join(" ")}\n`);
     process.stdout.write(buildHelp());
+    return 2;
+  }
+
+  const validationError = validateArgs(args);
+  if (validationError) {
+    err(`${validationError}\n`);
+    process.stdout.write(command === "mcp" ? buildMcpHelp() : buildHelp());
     return 2;
   }
 
@@ -469,6 +529,10 @@ async function main() {
   const { loadQuotaReport } = await import("../src/report.js");
   const requestedFamilies = families.length > 0 ? selected : undefined;
 
+  const skipCachedHistory = Boolean(
+    !isRecommend && !args.json && !args.waybar && (args.status || args.compact || args.box),
+  );
+
   /**
    * Collect one report cycle (using cache + warm-cache incident enrichment +
    * sticky merge + rolling history via the shared pipeline).
@@ -487,6 +551,7 @@ async function main() {
       timeoutMs: args.timeoutMs,
       checkIncidents: args.incidents,
       noHistory: args.noHistory,
+      skipCachedHistory,
       explicit,
       refresh,
     });
@@ -553,7 +618,7 @@ async function main() {
    * Format a report according to the active output mode.
    *
    * @param {any} report
-   * @param {{ cached: boolean, ageMs: number }} meta
+   * @param {{ cached: boolean, ageMs: number, explain?: string[] | null }} meta
    * @returns {Promise<string>}
    */
   const renderOutput = async (report, meta) => {
@@ -596,8 +661,8 @@ async function main() {
       });
     }
     if (args.explain) {
-      const { explainLines } = await import("../src/cli/explain.js");
-      lines = [...lines, ...explainLines(selected)];
+      const extra = meta.explain ?? (await import("../src/cli/explain.js")).explainLines(selected);
+      lines = [...lines, ...extra];
     }
     return lines.join("\n");
   };
@@ -605,17 +670,28 @@ async function main() {
   if (args.watch) {
     const intervalSec = args.watchIntervalSec ?? 30;
     const watchTtlMs = Math.min(args.ttlMs, Math.max(500, Math.floor(intervalSec * 1000) - 500));
+    const machineOutput = Boolean(args.json || args.waybar);
+    /** @type {string[] | null} */
+    let cycleExplainLines = null;
     return runWatchLoop({
       intervalSec,
-      fetchCycle: (tickIndex) =>
-        collectCycle({
+      ...(machineOutput ? { tickMs: 0, clearScreen: false } : {}),
+      fetchCycle: async (tickIndex) => {
+        const result = await collectCycle({
           force: tickIndex === 0 ? args.force : false,
           ttlMs: tickIndex === 0 ? args.ttlMs : watchTtlMs,
-        }),
+        });
+        if (args.explain && !machineOutput && !args.status) {
+          const { explainLines } = await import("../src/cli/explain.js");
+          cycleExplainLines = explainLines(selected);
+        }
+        return result;
+      },
       onCycle: async ({ report }) => {
         await runSideEffects(report);
       },
-      renderFrame: (report, meta) => renderOutput(report, meta),
+      renderFrame: (report, meta) =>
+        renderOutput(report, cycleExplainLines ? { ...meta, explain: cycleExplainLines } : meta),
     });
   }
 

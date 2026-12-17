@@ -713,3 +713,49 @@ test("transient Antigravity OAuth refresh allows sticky recovery and buildGroupA
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P1-4: sanitizeLastGoodState normalizes untouched families once with redacted schema across result, results, and entries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-sticky-p1-4-"));
+  const path = join(dir, "last-good.json");
+  const baseNow = 1_800_000_000_000;
+  try {
+    const legacyUntouched = provider({
+      family: "claude",
+      label: "Claude (Pi)",
+      account: "untouched.secret@example.com",
+      updatedAt: new Date(baseNow).toISOString(),
+    });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        claude: {
+          result: legacyUntouched,
+          savedAt: baseNow,
+        },
+      }),
+    );
+
+    const freshCodex = provider({
+      family: "codex",
+      label: "Codex (Pi)",
+      account: "acct_codex",
+      updatedAt: new Date(baseNow + 60_000).toISOString(),
+    });
+    mergeLastGood(
+      { ...report([freshCodex]), byFamily: { codex: [freshCodex] } },
+      { path, now: baseNow + 60_000 },
+    );
+
+    const raw = readFileSync(path, "utf-8");
+    assert.equal(raw.includes("untouched.secret@example.com"), false, "untouched family must be redacted on rewrite");
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.claude.result.account, "<email>");
+    assert.equal(parsed.claude.results.length, 1);
+    assert.equal(parsed.claude.entries.length, 1);
+    assert.deepEqual(parsed.claude.results[0], parsed.claude.result);
+    assert.deepEqual(parsed.claude.entries[0].result, parsed.claude.result);
+    assert.equal(parsed.claude.entries[0].savedAt, baseNow);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

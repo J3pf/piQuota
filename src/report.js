@@ -26,7 +26,11 @@ export function isWarmHealthyReport(report) {
   return (
     Array.isArray(report?.providers) &&
     report.providers.length > 0 &&
-    report.providers.every((provider) => Boolean(provider && typeof provider === "object" && /** @type {{ ok?: unknown }} */ (provider).ok === true))
+    report.providers.every((provider) => {
+      if (!provider || typeof provider !== "object") return false;
+      const entry = /** @type {{ ok?: unknown, notConfigured?: unknown }} */ (provider);
+      return entry.ok === true || entry.notConfigured === true;
+    })
   );
 }
 
@@ -49,6 +53,16 @@ export function isWarmHealthyReport(report) {
 export async function enrichCachedTransientIncidents(report, options = {}) {
   const providers = Array.isArray(report?.providers) ? report.providers : null;
   if (!providers || providers.length === 0) return report;
+
+  const hasCandidate = providers.some(
+    (provider) =>
+      provider &&
+      typeof provider === "object" &&
+      provider.ok !== true &&
+      !provider.providerIncident &&
+      typeof provider.family === "string",
+  );
+  if (!hasCandidate) return report;
 
   const { errorKind } = await import("./providers/error-kind.js");
 
@@ -161,6 +175,7 @@ export async function enrichCachedTransientIncidents(report, options = {}) {
  *   checkIncidents?: boolean,
  *   noHistory?: boolean,
  *   skipHistory?: boolean,
+ *   skipCachedHistory?: boolean,
  *   env?: Record<string, string | undefined>,
  *   home?: string,
  *   now?: number,
@@ -238,7 +253,11 @@ export async function loadQuotaReport(options = {}) {
     restored = merged.restored;
   }
 
-  if (options.noHistory !== true && options.skipHistory !== true) {
+  if (
+    options.noHistory !== true &&
+    options.skipHistory !== true &&
+    !(cached && options.skipCachedHistory === true)
+  ) {
     try {
       const { attachHistoryToReport } = await import("./history.js");
       report = attachHistoryToReport(report, {

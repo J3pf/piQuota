@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -431,6 +431,113 @@ test("notifyReport persists notify-state.json before async dispatch and formats 
     assert.equal(concurrentEvents, 0, "concurrent caller during dispatch must not emit duplicate alert");
     assert.match(result.events[0].body, /resetting now/);
     assert.doesNotMatch(result.events[0].body, /resets in now/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L1-1: thresholds <= 10 never oscillate between alert and reset on repeated polls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-notify-l1-1-"));
+  const statePath = join(dir, "notify-state.json");
+  try {
+    const first = await notifyReport(makeReport(8), {
+      statePath,
+      now: NOW,
+      thresholds: [5, 50],
+      dispatch: () => {},
+    });
+    assert.equal(first.events.length, 1);
+    assert.equal(first.events[0].type, "threshold");
+    assert.equal(first.events[0].threshold, 5);
+
+    // Repeating at 8% (<= RECOVERY_USED_MAX=10, still >= threshold 5) must emit ZERO events.
+    const second = await notifyReport(makeReport(8), {
+      statePath,
+      now: NOW + 60_000,
+      thresholds: [5, 50],
+      dispatch: () => {},
+    });
+    assert.equal(second.events.length, 0, "must not falsely emit reset while threshold 5 is still crossed");
+    assert.equal(second.stateChanged, false);
+
+    // Dropping below the lowest threshold (used=2, crossed=0) DOES emit reset cleanly.
+    const reset = await notifyReport(makeReport(2), {
+      statePath,
+      now: NOW + 120_000,
+      thresholds: [5, 50],
+      dispatch: () => {},
+    });
+    assert.equal(reset.events.length, 1);
+    assert.equal(reset.events[0].type, "reset");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L1-5 & P1-6: notifyReport skips sticky-cache, redacts keys, prunes 30d stale entries, and dispatches concurrently", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-quota-notify-l1-5-"));
+  const statePath = join(dir, "notify-state.json");
+  try {
+    // 1. Seed a stale entry older than 30 days and verify it gets pruned.
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        windows: {
+          "ancient:pi:5h": { lastThreshold: 80, resetsAt: null, updatedAt: NOW - 35 * 86_400_000 },
+        },
+      }),
+    );
+
+    // 2. Sticky-cache snapshot above 80% must NEVER emit a notification.
+    const stickyReport = makeReport(96);
+    stickyReport.providers[0].provenance = "sticky-cache";
+    const stickyRes = await notifyReport(stickyReport, { statePath, now: NOW, dispatch: () => {} });
+    assert.equal(stickyRes.events.length, 0, "sticky-cache providers must never trigger alerts");
+    assert.equal(stickyRes.stateChanged, true, "pruning ancient entry persists cleaned state");
+    const prunedState = JSON.parse(readFileSync(statePath, "utf-8"));
+    assert.equal("ancient:pi:5h" in prunedState.windows, false, "entries older than 30 days must be pruned");
+
+    // 3. Key fields containing emails/tokens are redacted, and multiple events dispatch concurrently.
+    const multiReport = {
+      providers: [
+        {
+          family: "claude",
+          label: "Claude (Pi)",
+          account: "alice@example.com",
+          sourceKind: "pi",
+          primaryWindowId: "user@secret.io",
+          ok: true,
+          windows: [{ id: "user@secret.io", label: "5h", usedPercent: 90, remainingPercent: 10, resetsAt: null }],
+        },
+        {
+          family: "codex",
+          label: "Codex (Pi)",
+          account: "bob@example.com",
+          sourceKind: "pi",
+          primaryWindowId: "5h",
+          ok: true,
+          windows: [{ id: "5h", label: "5h", usedPercent: 95, remainingPercent: 5, resetsAt: null }],
+        },
+      ],
+    };
+    let activeDispatches = 0;
+    let maxConcurrent = 0;
+    const multiRes = await notifyReport(multiReport, {
+      statePath,
+      now: NOW + 1_000,
+      dispatch: async () => {
+        activeDispatches += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeDispatches);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        activeDispatches -= 1;
+      },
+    });
+    assert.equal(multiRes.events.length, 2);
+    assert.equal(maxConcurrent, 2, "multiple desktop notifications must dispatch concurrently via Promise.all");
+    const savedRaw = readFileSync(statePath, "utf-8");
+    assert.equal(savedRaw.includes("user@secret.io"), false, "window.id emails must be redacted in notify-state.json");
+    assert.equal(multiRes.events[0].key, "claude:pi:<email>");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
